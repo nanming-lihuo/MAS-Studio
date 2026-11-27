@@ -83,7 +83,11 @@ import LiveCallPreview from "./components/LiveCallPreview.vue";
 import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
+import DeliveryFields from "./components/DeliveryFields.vue";
+import { latestRequest, projectDraft, sameOrNewer } from "./workspaceState";
 import type {
+  DeliveryCheck,
+  ProjectDraft,
   ProjectDetail,
   RecordData,
   Graph,
@@ -160,13 +164,13 @@ async function refreshSkills() {
   boot.value.skills = await api("/skills");
 }
 const modal = ref(""),
-  draft = ref<any>({}),
+  draft = ref<ProjectDraft>(projectDraft()),
   feedback = ref(""),
   instruction = ref(""),
   documentForm = ref<any>({ name: "团队规范.md", text: "" }),
   folder = ref<any>(),
   folderInput = ref(""),
-  folderTarget = ref("source_directory");
+  folderTarget = ref<"source_directory" | "output_directory">("source_directory");
 const runtimeMode = ref(false),
   selectedRunRound = ref<number>(),
   graphJson = ref(""),
@@ -266,6 +270,11 @@ const canArchiveRun = computed(
 const stageRun = computed(() =>
   run.value?.nodes.filter((n) => n.data.stage_id === selected.value).at(-1),
 );
+const deliveryCheck = computed<DeliveryCheck | undefined>(() => run.value?.run.data.delivery_check);
+const projectRequest = latestRequest();
+const runRequest = latestRequest();
+const navigationRequest = latestRequest();
+const navigating = ref(false);
 const nodeMembers = computed(
   () =>
     run.value?.nodes.filter((n) => n.data.member_of === stageRun.value?.id) ||
@@ -309,6 +318,10 @@ function tell(text: string) {
   toastTimer = setTimeout(() => (notice.value = ""), 6500);
 }
 async function task(name: string, fn: () => Promise<void>) {
+  if (navigating.value) {
+    tell("正在打开项目，请稍候");
+    return;
+  }
   if (busy.value) {
     tell("当前正在" + busy.value + "，请稍候");
     return;
@@ -334,6 +347,21 @@ async function refreshProviders() {
   boot.value.providers = r.providers;
   boot.value.default_provider = r.default;
 }
+async function navigateProject(id: string) {
+  if (busy.value) {
+    tell("当前正在" + busy.value + "，请稍候");
+    return;
+  }
+  const current = navigationRequest.begin();
+  navigating.value = true;
+  try {
+    await choose(id);
+  } catch (error: unknown) {
+    if (current()) tell(error instanceof Error ? error.message : "项目打开失败");
+  } finally {
+    if (current()) navigating.value = false;
+  }
+}
 async function choose(id: string) {
   if (
     (graphDirty.value || filesDirty.value) &&
@@ -342,6 +370,9 @@ async function choose(id: string) {
     return;
   if (view.value === "settings") view.value = "overview";
   events?.close();
+  clearTimeout(refreshTimer);
+  const current = projectRequest.begin();
+  runRequest.begin();
   run.value = undefined;
   runtimeMode.value = false;
   callView.value = undefined;
@@ -350,7 +381,9 @@ async function choose(id: string) {
   validation.value = undefined;
   openPath.value = "";
   planningJobId.value = readDraft("planning." + id) || "";
-  detail.value = await api("/projects/" + id);
+  const loaded = await api<ProjectDetail>("/projects/" + id);
+  if (!current()) return;
+  detail.value = loaded;
   const planJobs = (detail.value?.assistant_jobs || []).filter(
     (j) => j.data.task_kind === "plan",
   );
@@ -369,10 +402,12 @@ async function choose(id: string) {
   graph.value = clone(detail.value!.graph.data.graph);
   graphDirty.value = false;
   await refreshFiles();
+  if (!current()) return;
   if (detail.value!.runs.length)
     await chooseRun(
       detail.value!.recommended_run_id || detail.value!.runs[0].id,
     );
+  if (!current()) return;
   const cached = readDraft("graph." + id);
   if (cached?.version === detail.value!.graph.version && !active.value) {
     graph.value = cached.graph;
@@ -397,12 +432,18 @@ async function reloadProject() {
   projects.value = await api("/projects");
 }
 async function refreshFiles() {
-  if (project.value)
-    files.value = await api("/projects/" + project.value.id + "/files");
+  const id = project.value?.id;
+  if (!id) return;
+  const updated = await api<FileEntry[]>("/projects/" + id + "/files");
+  if (project.value?.id === id) files.value = updated;
 }
 async function chooseRun(id: string) {
   events?.close();
-  run.value = await api("/runs/" + id);
+  clearTimeout(refreshTimer);
+  const current = runRequest.begin();
+  const loaded = await api<RunDetail>("/runs/" + id);
+  if (!current()) return;
+  run.value = loaded;
   selectedRunRound.value = undefined;
   selected.value = "";
   runtimeMode.value = true;
@@ -471,7 +512,7 @@ async function refreshRun(syncProject = false) {
   const projectId = project.value?.id;
   try {
     const result = await api<RunDetail>("/runs/" + id);
-    if (run.value?.run.id !== id || result.run.version < run.value.run.version)
+    if (!sameOrNewer(run.value?.run, result.run) || !run.value)
       return;
     const changed = result.run.data.status !== run.value.run.data.status;
     const wasActive = active.value;
@@ -489,28 +530,7 @@ async function refreshRun(syncProject = false) {
   }
 }
 function newProject() {
-  draft.value = {
-    name: "",
-    task: "",
-    standards:
-      "代码应清晰、可读，提供必要注释；接口与数据库设计保持一致；保留测试计划、用例、执行记录和各阶段报告。敏感配置从环境读取。",
-    executor: "python",
-    profile: "standard",
-    provider_id: boot.value.default_provider,
-    model: "",
-    reasoning_effort: "",
-    execution_mode: "sandbox",
-    source_directory: "",
-    output_directory: "",
-    budget: {
-      concurrency: 2,
-      max_rounds: 2,
-      max_calls: 60,
-      max_tokens: 300000,
-      output_tokens: 8192,
-      test_timeout: 120,
-    },
-  };
+  draft.value = projectDraft(boot.value.default_provider);
   modal.value = "project";
   const cached = readDraft("new-project");
   if (cached) draft.value = cached;
@@ -1049,7 +1069,7 @@ async function moreContext() {
   );
   c.content += next.content;
 }
-async function browse(target: string) {
+async function browse(target: "source_directory" | "output_directory") {
   folderTarget.value = target;
   folderInput.value = draft.value[target] || "";
   folder.value = await api(
@@ -1216,7 +1236,7 @@ watch(
           :key="p.id"
           class="project-link"
           :class="{ active: sameProjectGroup(p) }"
-          @click="task('打开项目', () => choose(p.id))"
+          @click="navigateProject(p.id)"
         >
           <span class="project-glyph"><Boxes :size="16" /></span
           ><span
@@ -1259,7 +1279,7 @@ watch(
             class="mobile-project-switch"
             aria-label="选择项目"
             :value="project?.id || ''"
-            @change="(e: any) => task('打开项目', () => choose(e.target.value))"
+            @change="navigateProject(($event.target as HTMLSelectElement).value)"
           >
             <option disabled value="">选择项目</option>
             <option v-for="p in projects" :value="p.id">
@@ -1375,9 +1395,7 @@ watch(
                 class="revision-switch"
                 aria-label="开发版本"
                 :value="project.id"
-                @change="
-                  (e: any) => task('切换开发版本', () => choose(e.target.value))
-                "
+                @change="navigateProject(($event.target as HTMLSelectElement).value)"
               >
                 <option v-for="r in detail.family.revisions" :value="r.id">
                   开发版本 v{{ r.number }} ·
@@ -1507,6 +1525,9 @@ watch(
             >
               <FileText :size="15" />查看运行总报告
             </button>
+            <button v-if="evidence?.delivery_overview" class="small" @click="openFile(evidence.delivery_overview!)">
+              项目交付总览
+            </button>
             <button
               v-if="projectActive && !active && detail?.recommended_run_id"
               class="small"
@@ -1557,6 +1578,9 @@ watch(
                 :class="evidence.tests.passed ? 'passed' : 'tests_failed'"
               >
                 {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
+              </span>
+              <span v-if="deliveryCheck" class="status-chip" :class="deliveryCheck.passed ? 'passed' : 'tests_failed'">
+                {{ deliveryCheck.passed ? "成果实跑通过" : "成果实跑未通过" }}
               </span>
             </div>
             <div class="button-row">
@@ -1758,7 +1782,7 @@ watch(
                     <span>{{
                       project.data.profile === "standard"
                         ? "完整工程文档"
-                        : "轻量文档"
+                        : project.data.profile === "patch" ? "小修复" : "轻量文档"
                     }}</span><span>{{
                       project.data.execution_mode === "trusted_local"
                         ? "可信本地执行"
@@ -1904,9 +1928,18 @@ watch(
                       <option value="light">
                         轻量 · 合并设计，保留评审与测试
                       </option>
+                      <option value="patch">小修复 · 复用已有契约，保留评审和回归</option>
                     </select></label
                   >
                 </div>
+                <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" :disabled="editLocked" />
+                <details>
+                  <summary>按需阅读资料的预算</summary>
+                  <div class="field-grid">
+                    <label>单个智能体正文字符数<input type="number" min="4000" max="160000" step="1000" v-model.number="draft.budget.max_resource_chars" :placeholder="'48000'" :disabled="editLocked" /></label>
+                    <label>单个智能体检索轮数<input type="number" min="1" max="12" v-model.number="draft.budget.max_resource_rounds" :placeholder="'4'" :disabled="editLocked" /></label>
+                  </div>
+                </details>
                 <div class="field-grid">
                   <label
                     >模型供应商<select
@@ -2558,6 +2591,7 @@ watch(
                     <summary>已读取的资料与文件</summary>
                     <p v-for="d in stageRun.data.context_documents">
                       {{ d.path }} · {{ d.characters }} 字符
+                      <span v-if="d.lines"> · 第 {{ d.lines[0] }}–{{ d.lines[1] }} 行</span>
                       {{
                         d.offset
                           ? " · 从第 " + (d.offset + 1) + " 字符开始"
@@ -2565,6 +2599,18 @@ watch(
                       }}
                       {{ d.truncated ? "（截取）" : "" }}
                     </p>
+                  </details>
+                  <details v-if="stageRun.data.required_unread?.length" open>
+                    <summary>尚未获得的必要资料</summary>
+                    <p v-for="item in stageRun.data.required_unread" :key="item">{{ item }}</p>
+                  </details>
+                  <details v-if="stageRun.data.development_checks?.length" open>
+                    <summary>实现草稿自检</summary>
+                    <div v-for="(check, index) in stageRun.data.development_checks" :key="index">
+                      <p>{{ check.action === 'syntax' ? '语法检查' : '回归试跑' }} · {{ check.passed ? '通过' : '未通过' }}</p>
+                      <p v-if="check.error">{{ check.error }}</p>
+                      <button v-if="check.log" class="small" @click="openFile(check.log)">查看自检日志</button>
+                    </div>
                   </details>
                   <p v-for="member in nodeMembers" class="member-status">
                     {{ member.data.definition.role }} ·
@@ -2911,9 +2957,11 @@ watch(
               >工程文档<select v-model="draft.profile">
                 <option value="standard">完整（默认）</option>
                 <option value="light">轻量（合并设计）</option>
+                <option value="patch">小修复（复用已有契约）</option>
               </select></label
             >
           </div>
+          <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" />
           <label
             >模型供应商<select
               v-model="draft.provider_id"
@@ -3140,6 +3188,16 @@ watch(
             {{ statusNames[currentStatus] || currentStatus }}
           </p>
           <p class="run-diagnostic-message">{{ run.run.data.message }}</p>
+          <section v-if="deliveryCheck">
+            <h3>交付入口实跑</h3>
+            <p><code>{{ deliveryCheck.entry }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
+            <p v-if="deliveryCheck.error">{{ deliveryCheck.error }}</p>
+            <p v-if="deliveryCheck.missing.length">缺失产物 {{ deliveryCheck.missing.join('、') }}</p>
+            <div class="button-row">
+              <button v-for="item in deliveryCheck.outputs" :key="item.path" @click="modal = ''; openFile(item.artifact)">{{ item.path }}</button>
+              <button v-if="deliveryCheck.log" @click="modal = ''; openFile(deliveryCheck.log!)">实跑原始日志</button>
+            </div>
+          </section>
           <ul v-if="evidence?.diagnostic?.length" class="run-diagnostic-lines">
             <li v-for="line in evidence.diagnostic" :key="line">
               <code>{{ line }}</code>

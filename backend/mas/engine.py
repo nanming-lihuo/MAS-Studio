@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import DomainError
 from .files import (
@@ -25,7 +26,7 @@ from .prompts import BASE, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import execute
-from . import acceptance, database
+from . import acceptance, database, delivery
 from .catalog import run_evidence, write_report_index
 from .resources import Resources
 from .skills import for_node
@@ -289,6 +290,31 @@ class Runner:
         self.event("snapshot.created", "候选代码快照已冻结", version=version)
         return version
 
+    def copy_candidate_suite(self, frozen, destination):
+        copy_text(frozen, destination)
+        for folder in ("tests", "src/test"):
+            source = self.work / folder
+            if source.is_dir():
+                copy_text(source, destination / folder)
+
+    def suite_manifest(self, root):
+        return {
+            p.relative_to(root).as_posix(): digest(
+                p.read_text(encoding="utf-8", errors="replace")
+            )
+            for p in text_files(root)
+            if p.relative_to(root).as_posix().startswith(("tests/", "src/test/"))
+        }
+
+    async def execute_frozen(self, frozen, *, include_new_tests=False, **options):
+        with TemporaryDirectory(prefix=".verification-", dir=self.root) as temporary:
+            scratch = Path(temporary)
+            if include_new_tests:
+                self.copy_candidate_suite(frozen, scratch)
+            else:
+                copy_text(frozen, scratch)
+            return await execute(self.project["data"]["executor"], scratch, **options)
+
     async def prepare_baseline(self):
         data = self.data()
         if not data.get("source_baseline_hash"):
@@ -320,12 +346,11 @@ class Runner:
             try:
                 result = await self.guarded(
                     record,
-                    execute(
-                        self.project["data"]["executor"],
-                        self.work,
-                        data["execution_mode"],
-                        data["budget"]["test_timeout"],
-                        lambda line: self.event(
+                    self.execute_frozen(
+                        Path(self.data()["source_baseline_snapshot"]),
+                        mode=data["execution_mode"],
+                        timeout=data["budget"]["test_timeout"],
+                        on_output=lambda line: self.event(
                             "test.output", line[:1500], record["id"]
                         ),
                         runtime_env=database.environment(self.store, self.id),
@@ -337,7 +362,9 @@ class Runner:
                         ),
                     ),
                 )
-                self.artifact(record, "logs/baseline-execution.txt", result["log"])
+                self.artifact(
+                    record, "logs/baseline-execution.txt", result["log"].encode("utf-8")
+                )
                 report = self.artifact(
                     record,
                     "docs/baseline.md",
@@ -382,6 +409,15 @@ class Runner:
             "工程约定：\n" + data["graph"].get("engineering_standards", ""),
             f"执行环境：{project['executor']}；文件根目录是当前工作区。",
         ]
+        if project.get("delivery_entry"):
+            parts.append(
+                "交付验收由平台运行冻结候选中的脚本。入口和必交产物路径：\n"
+                + json.dumps(
+                    [project["delivery_entry"], project["delivery_outputs"]],
+                    ensure_ascii=False,
+                )
+                + "\n入口须无需交互，运行后生成上述新文件。"
+            )
         if data.get("instruction"):
             parts.append("本轮追加指令（注意适用范围）：\n" + data["instruction"])
         parts.append(
@@ -395,7 +431,7 @@ class Runner:
                 ),
                 ensure_ascii=False,
             )
-            + "。以上由平台真实执行，无需实现者重复执行或等待人工冻结。新候选验证由后续测试节点执行；若任务可实施，当前实现节点须提交实际产品代码。"
+            + "。以上是平台真实执行。实现者可提交临时草稿并据实际自检结果修正；独立评审和测试仍验证冻结候选。"
         )
         if data.get("database_schema"):
             parts.append(
@@ -436,14 +472,34 @@ class Runner:
                 lambda: definition["fix_evidence"],
             )
         work = self.work
+        verified_suite = {}
         if definition["kind"] == "review" and data.get("candidate_snapshot"):
             snapshot_root = Path(data["candidate_snapshot"]).resolve()
             if snapshot_root.parent == self.root.resolve() / "snapshots":
                 work = snapshot_root
+                suite = self.suite_manifest(self.work)
+                suite_hash = digest(json.dumps(suite, sort_keys=True))
+                if any(
+                    r["data"].get("code_version") == data["candidate_version"]
+                    and r["data"].get("test_result")
+                    and r["data"].get("tests_hash") == suite_hash
+                    for r in latest.values()
+                ):
+                    verified_suite = suite
         priority = set(definition.get("review_sources", []))
-        paths = [p.relative_to(work).as_posix() for p in text_files(work)]
-        for path in sorted(paths, key=lambda name: name not in priority):
-            resources.file("file:" + path, work, path)
+        for stage_id in seen:
+            priority.update(
+                change["path"]
+                for change in latest[stage_id]["data"].get("file_changes", [])
+                if isinstance(change, dict) and "path" in change
+            )
+        paths = {
+            p.relative_to(work).as_posix() for p in text_files(work)
+        } | verified_suite.keys()
+        for path in sorted(paths, key=lambda name: (name not in priority, name)):
+            resources.file(
+                "file:" + path, self.work if path in verified_suite else work, path
+            )
         return resources
 
     async def model(self, record, system, prompt):
@@ -484,6 +540,7 @@ class Runner:
                     "offset": offset,
                     "characters": count,
                     "truncated": truncated,
+                    "lines": info.get("lines"),
                 }
                 if item not in documents:
                     self.store.patch(
@@ -498,9 +555,118 @@ class Runner:
                 characters=count,
             )
 
-        return await resources.complete(
-            call, prompt, record_read, self.providers.secrets()
+        def record_unread(missing):
+            self.store.patch(record["id"], {"required_unread": missing})
+
+        async def check_candidate(request):
+            return await self.check_development_draft(record, request)
+
+        value = await resources.complete(
+            call,
+            prompt,
+            record_read,
+            self.providers.secrets(),
+            char_budget=data["budget"].get("max_resource_chars", 48000),
+            rounds=data["budget"].get("max_resource_rounds", 4),
+            on_unread=record_unread,
+            on_check=(
+                check_candidate
+                if definition["kind"] == "implementation"
+                and not record["data"].get("member_of")
+                else None
+            ),
         )
+        if record["data"].get("required_unread"):
+            record_unread([])
+        return value
+
+    def validate_implementation_files(self, definition, files):
+        validate_files(files)
+        secrets = self.providers.secrets()
+        owned = definition.get("owned_files", [])
+        for path, content in files.items():
+            if any(secret and secret in content for secret in secrets):
+                raise DomainError("模型输出包含实际凭证，已拒绝写入")
+            if path.startswith(("tests/", "src/test/", "docs/")):
+                raise DomainError("实现者不得修改测试或阶段文档")
+            if owned and path not in owned:
+                raise DomainError("实现者越过 declared owned_files")
+
+    async def check_development_draft(self, record, request):
+        current = self.store.get(record["id"])["data"]
+        attempt = current.get("attempt", 0)
+        checks = current.get("development_checks", [])
+        count = sum(item["attempt"] == attempt for item in checks)
+        if count >= 2:
+            return {"error": "本次节点尝试的两次自检已用完"}
+        if not isinstance(request, dict) or request.get("action") not in (
+            "syntax",
+            "regression",
+        ):
+            return {"error": "自检只接受 syntax 或 regression"}
+        action = request["action"]
+        files = request.get("files")
+        executor = self.project["data"]["executor"]
+        data = self.data()
+        program = None
+        result = {"attempt": attempt, "action": action, "passed": False}
+        try:
+            self.validate_implementation_files(current["definition"], files)
+            if action == "syntax":
+                target = request.get("target")
+                if not isinstance(target, str) or target not in files:
+                    raise DomainError("语法检查须选择草稿中的一个源文件")
+                suffix = Path(target).suffix.lower()
+                if executor == "python" and suffix == ".py":
+                    program = ["python", "-m", "py_compile", "./" + target]
+                elif executor == "node" and suffix in {".js", ".mjs", ".cjs"}:
+                    program = ["node", "--check", "./" + target]
+                else:
+                    raise DomainError("当前语言的语法检查入口不适用，可使用 regression")
+            with TemporaryDirectory(prefix=".development-", dir=self.root) as temporary:
+                scratch = Path(temporary)
+                async with self.write_lock:
+                    copy_text(self.work, scratch)
+                write_batch(scratch, files)
+                self.event(
+                    "test.command_started",
+                    "实跑实现草稿自检",
+                    record["id"],
+                    action=action,
+                )
+                executed = await execute(
+                    executor,
+                    scratch,
+                    data["execution_mode"],
+                    min(60, data["budget"]["test_timeout"]),
+                    program=program,
+                )
+                log = executed.pop("log")
+                result.update(executed)
+                result["log"] = self.artifact(
+                    record,
+                    f"logs/development-check-{count + 1}.txt",
+                    log.encode("utf-8"),
+                )
+                result["excerpt"] = log[-6000:]
+        except (DomainError, OSError, asyncio.TimeoutError) as exc:
+            result["error"] = str(exc) or "草稿自检超时"
+        self.store.patch(
+            record["id"],
+            {
+                "development_checks": [
+                    *checks,
+                    {k: v for k, v in result.items() if k != "excerpt"},
+                ]
+            },
+        )
+        self.event(
+            "test.development_check",
+            "草稿自检通过" if result["passed"] else "草稿自检未通过",
+            record["id"],
+            action=action,
+        )
+        return result
 
     async def team(self, record, prompt):
         definition = record["data"]["definition"]
@@ -617,7 +783,14 @@ class Runner:
     def artifact(self, record, name, text):
         attempt = self.store.get(record["id"])["data"].get("attempt", 0)
         folder = self.root / "artifacts" / record["id"] / f"attempt-{attempt}"
-        write_batch(folder, {name: text})
+        if isinstance(text, bytes):
+            target = safe_path(folder, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_suffix(target.suffix + ".stage")
+            temp.write_bytes(text)
+            temp.replace(target)
+        else:
+            write_batch(folder, {name: text})
         path = (folder / name).relative_to(root_for(self.project)).as_posix()
         self.store.create(
             "artifact",
@@ -702,6 +875,8 @@ class Runner:
                             + "。只纠正输出格式和当前阶段交付，返回完整合法 JSON、非空 files 和 summary；不要仅复述计划或返回空文件。"
                         )
                 files = value["files"]
+                if kind == "implementation":
+                    self.validate_implementation_files(definition, files)
                 for path, content in files.items():
                     if any(
                         secret and secret in content
@@ -709,12 +884,8 @@ class Runner:
                     ):
                         raise DomainError("模型输出包含实际凭证，已拒绝写入")
                     if kind == "implementation":
-                        if path.startswith(("tests/", "src/test/", "docs/")):
-                            raise DomainError("实现者不得修改测试或阶段文档")
-                        owned = definition.get("owned_files", [])
-                        if owned and path not in owned:
-                            raise DomainError("实现者越过 declared owned_files")
-                    elif kind == "tests":
+                        continue
+                    if kind == "tests":
                         if not (
                             path.startswith(("tests/", "src/test/"))
                             or path in {"docs/test-plan.md", "docs/test-cases.md"}
@@ -847,28 +1018,17 @@ class Runner:
                     )
                 else:
                     test_root = self.work
-                    test = await execute(
-                        self.project["data"]["executor"],
-                        self.work,
-                        data["execution_mode"],
-                        data["budget"]["test_timeout"],
-                        test_output,
+                    test = await self.execute_frozen(
+                        Path(data["candidate_snapshot"]),
+                        include_new_tests=True,
+                        mode=data["execution_mode"],
+                        timeout=data["budget"]["test_timeout"],
+                        on_output=test_output,
                         runtime_env=database.environment(self.store, self.id),
                         on_command=test_started,
                     )
                 tests_hash = digest(
-                    json.dumps(
-                        {
-                            p.relative_to(test_root).as_posix(): digest(
-                                p.read_text(encoding="utf-8", errors="replace")
-                            )
-                            for p in text_files(test_root)
-                            if p.relative_to(test_root)
-                            .as_posix()
-                            .startswith(("tests/", "src/test/"))
-                        },
-                        sort_keys=True,
-                    )
+                    json.dumps(self.suite_manifest(test_root), sort_keys=True)
                 )
                 result.update(
                     test_result={k: v for k, v in test.items() if k != "log"},
@@ -878,7 +1038,9 @@ class Runner:
                 result["summary"] = (
                     f"实际运行 {test['total']} 条测试，跳过 {test['skipped']}，通过：{test['passed']}"
                 )
-                self.artifact(record, "logs/test-execution.txt", test["log"])
+                self.artifact(
+                    record, "logs/test-execution.txt", test["log"].encode("utf-8")
+                )
                 self.artifact(
                     record,
                     "docs/test-execution.md",
@@ -952,6 +1114,11 @@ class Runner:
             f"- 调用 ID：`{c}`（工作台可查看实际输入、可见输出和用量）"
             for c in data.get("calls", [])
         ]
+        if data.get("required_unread"):
+            lines += [
+                "## 缺少的必要资料",
+                *[f"- {item}" for item in data["required_unread"]],
+            ]
         self.artifact(record, "reports/stage.md", "\n\n".join(lines))
 
     async def repair(self):
@@ -988,8 +1155,32 @@ class Runner:
                         tests = [*tests, verified]
                 evidence = json.dumps(
                     {
-                        "reviews": [r["data"] for r in reviews],
-                        "tests": [r["data"] for r in tests],
+                        "reviews": [
+                            {
+                                k: r["data"].get(k)
+                                for k in (
+                                    "stage_id",
+                                    "summary",
+                                    "verdict",
+                                    "issues",
+                                    "code_version",
+                                )
+                            }
+                            for r in reviews
+                        ],
+                        "tests": [
+                            {
+                                k: r["data"].get(k)
+                                for k in (
+                                    "stage_id",
+                                    "summary",
+                                    "test_result",
+                                    "code_version",
+                                )
+                            }
+                            for r in tests
+                        ],
+                        "delivery_check": self.data().get("delivery_check"),
                     },
                     ensure_ascii=False,
                 )
@@ -1000,7 +1191,10 @@ class Runner:
                         observed["supplemental_checks"], ensure_ascii=False
                     )
                 can_review_candidate = bool(
-                    reviews and observed["tests"] and observed["tests"].get("passed")
+                    reviews
+                    and observed["tests"]
+                    and observed["tests"].get("passed")
+                    and self.data().get("delivery_check", {}).get("passed", True)
                 )
                 if test_log:
                     try:
@@ -1167,8 +1361,8 @@ class Runner:
                         and tests[-1]["data"].get("code_version")
                         == self.data()["candidate_version"]
                     ):
-                        await self.deliver()
-                        return
+                        if await self.deliver():
+                            return
                     continue
                 test_node = next(
                     r
@@ -1198,8 +1392,8 @@ class Runner:
                 and tests[-1]["data"].get("code_version")
                 == self.data()["candidate_version"]
             ):
-                await self.deliver()
-                return
+                if await self.deliver():
+                    return
         self.update(
             status="limit_reached",
             message="达到自动开发轮次上限；未通过的验收证据已保留",
@@ -1286,25 +1480,29 @@ class Runner:
         return True
 
     async def deliver(self):
+        if not await delivery.verify(self):
+            return False
         root = root_for(self.project)
-        version = self.data()["candidate_version"]
+        data = self.data()
+        version = data["candidate_version"]
+        frozen = Path(data["candidate_snapshot"])
         dest = root / "versions" / version
         if not dest.exists():
-            copy_text(self.work, dest)
+            self.copy_candidate_suite(frozen, dest)
         self.store.create(
             "version",
             {
                 "hash": version,
                 "path": str(dest),
                 "run_id": self.id,
-                "changes": diff_files(root / "workspace", self.work),
+                "changes": diff_files(root / "workspace", dest),
             },
             project_id=self.project["id"],
             parent_id=self.id,
         )
         # Only a passing candidate becomes the editable project baseline.
         root.joinpath("workspace").mkdir(exist_ok=True)
-        copy_text(self.work, root / "workspace")
+        self.copy_candidate_suite(frozen, root / "workspace")
         self.store.patch(
             self.project["id"],
             {
@@ -1320,6 +1518,7 @@ class Runner:
             finished_at=now(),
         )
         self.event("run.passed", "新版本已交付，旧版本与验收记录保留", version=version)
+        return True
 
     def report(self):
         data = self.data()
@@ -1336,6 +1535,9 @@ class Runner:
             "failed": "执行失败，尚未交付",
             "environment_required": "环境待配置，尚未交付",
         }.get(data["status"], data["status"])
+        if data.get("candidate_version"):
+            delivery.write_overview(self, data, evidence, status)
+            evidence["delivery_overview"] = f"runs/{self.id}/delivery.md"
         lines = [
             "# MAS Studio · 运行交付报告",
             f"**{status}**",
@@ -1351,6 +1553,31 @@ class Runner:
             )
         if evidence["review"] == "changes_requested":
             lines.append("代码评审要求修改。")
+        if check := data.get("delivery_check"):
+            lines.append("## 交付入口实跑")
+            lines.append(
+                f"入口 `{check['entry']}` · {'通过' if check['passed'] else '未通过'} · 退出码 `{check.get('exit_codes', [])}`"
+            )
+            for path in check.get("missing", []):
+                lines.append(f"- 缺少有效产物 `{path}`")
+            for item in [
+                *check["outputs"],
+                *(
+                    [{"path": "运行原始日志", "artifact": check["log"]}]
+                    if check.get("log")
+                    else []
+                ),
+            ]:
+                link = Path(
+                    os.path.relpath(
+                        root_for(self.project) / item["artifact"], self.root
+                    )
+                ).as_posix()
+                lines.append(f"- [{item['path']}]({link})")
+        elif not self.project["data"].get("delivery_entry"):
+            lines.append(
+                "此运行采用代码测试验收。需要实跑并生成数据的项目可以配置交付入口和必交产物。"
+            )
         if data["status"] == "needs_input":
             lines.append(
                 "在运行记录中选择「补充说明并继续」，填写待确认事项，平台会根据新说明重新判断修复范围。"

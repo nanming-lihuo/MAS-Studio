@@ -126,6 +126,7 @@ def run_evidence(project, run, nodes):
     return {
         "overall": existing(data.get("report") or f"runs/{run['id']}/report.md"),
         "delivery_overview": existing(f"runs/{run['id']}/delivery.md"),
+        "delivery_check": data.get("delivery_check"),
         "summary": report,
         "usage": usage,
         "test_log": logs,
@@ -201,6 +202,9 @@ def navigation(store, project):
                 elif suffix.startswith("logs/") or definition.get("kind") == "tests":
                     category = "tests"
                     display = f"测试与执行证据/{run}/{stage}/{attempt}/{suffix}"
+                elif definition.get("id", "").startswith("delivery_execution_r") and suffix.startswith("outputs/"):
+                    category = "tests"
+                    display = f"测试与执行证据/{run}/交付实跑产物/{suffix.removeprefix('outputs/')}"
                 else:
                     category = "documents"
                     display = f"设计与过程文档/{run}/{stage}/{attempt}/{suffix}"

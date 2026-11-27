@@ -307,6 +307,122 @@ def test_workflow_delivers_documents_and_real_test_evidence(store, tmp_path):
     assert command == test["data"]["test_result"]["commands"][0]
 
 
+@pytest.mark.parametrize("generates", [False, True])
+def test_delivery_requires_a_new_output_from_the_frozen_candidate(
+    store, tmp_path, generates
+):
+    class Experiment(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] == "implementation":
+                value["files"]["results.csv"] = "prefilled\n"
+                if generates:
+                    value["files"]["service.py"] += (
+                        "\nif __name__ == '__main__':\n"
+                        "    from pathlib import Path\n"
+                        "    Path('results.csv').write_bytes(b'total\\n5\\n')\n"
+                    )
+            return value
+
+    runner = build_runner(store, tmp_path, Experiment)
+    runner.project["data"].update(
+        delivery_entry="service.py", delivery_outputs=["results.csv"]
+    )
+    budget = runner.data()["budget"]
+    runner.update(budget={**budget, "max_rounds": 1})
+    asyncio.run(runner.run_job())
+    data = runner.data()
+    check = data["delivery_check"]
+    assert check["passed"] is generates and check["exit_codes"] == [0]
+    assert check["code_version"] == data["candidate_version"]
+    assert data["status"] == ("passed" if generates else "limit_reached")
+    if generates:
+        saved = tmp_path / "project" / check["outputs"][0]["artifact"]
+        assert saved.read_bytes() == b"total\n5\n"
+        assert check["outputs"][0]["sha256"] == digest(saved.read_bytes())
+    else:
+        assert check["missing"] == ["results.csv"] and check["outputs"] == []
+    assert "交付入口实跑" in (runner.root / "report.md").read_text(encoding="utf-8")
+    assert "项目交付总览" in (runner.root / "delivery.md").read_text(encoding="utf-8")
+
+
+def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(
+            n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+        )
+    )
+
+    async def run_checks():
+        request = {
+            "action": "syntax",
+            "target": "draft.py",
+            "files": {"draft.py": "def broken(\n"},
+        }
+        failed = await runner.check_development_draft(record, request)
+        assert not failed["passed"] and "SyntaxError" in failed["excerpt"]
+        request["files"]["draft.py"] = "def fixed():\n    return 2\n"
+        checked = await runner.check_development_draft(record, request)
+        assert checked["passed"]
+        assert (
+            "已用完" in (await runner.check_development_draft(record, request))["error"]
+        )
+
+    asyncio.run(run_checks())
+    assert not (runner.work / "draft.py").exists()
+    assert len(store.get(record["id"])["data"]["development_checks"]) == 2
+
+
+def test_acceptance_executes_a_disposable_copy_of_the_frozen_candidate(store, tmp_path):
+    class WritesTemporaryCode(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] == "tests":
+                value["files"]["tests/test_service.py"] += (
+                    " def test_temporary_write(self):\n"
+                    "    from pathlib import Path\n"
+                    "    Path('service.py').write_text('temporary test mutation')\n"
+                )
+            return value
+
+    runner = build_runner(store, tmp_path, WritesTemporaryCode)
+    asyncio.run(runner.run_job())
+    data = runner.data()
+    assert data["status"] == "passed"
+    root = tmp_path / "project"
+    original = (Path(data["candidate_snapshot"]) / "service.py").read_bytes()
+    assert (root / "workspace" / "service.py").read_bytes() == original
+    assert (
+        root / "versions" / data["candidate_version"] / "service.py"
+    ).read_bytes() == original
+
+
+def test_review_can_read_the_verified_suite_without_reading_mutated_tests(
+    store, tmp_path
+):
+    runner = build_runner(store, tmp_path)
+    runner.seal("candidate")
+    write_batch(runner.work, {"tests/test_added.py": "verified suite"})
+    graph = runner.data()["graph"]["nodes"]
+    review = runner.new_node(next(n for n in graph if n["kind"] == "review"))
+    test = runner.new_node(next(n for n in graph if n["kind"] == "tests"))
+    store.patch(
+        test["id"],
+        {
+            "status": "completed",
+            "code_version": runner.data()["candidate_version"],
+            "test_result": {"passed": True},
+            "tests_hash": digest(
+                json.dumps(runner.suite_manifest(runner.work), sort_keys=True)
+            ),
+        },
+    )
+    assert runner.resources(review, runner.data()).list("test_added.py")
+    write_batch(runner.work, {"tests/test_added.py": "mutated suite"})
+    assert not runner.resources(review, runner.data()).list("test_added.py")
+
+
 def test_failed_assertion_repairs_code_without_changing_tests(store, tmp_path):
     class BuggyFirst(FixtureRunner):
         def operator(self, stage):

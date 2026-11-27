@@ -442,6 +442,8 @@ class Assistant:
                 "standards": d.get("standards", ""),
                 "executor": d["executor"],
                 "budget": d["budget"],
+                "delivery_entry": d.get("delivery_entry", ""),
+                "delivery_outputs": d.get("delivery_outputs", []),
                 "reference": template(d["profile"]),
                 "current_graph": graph,
                 "question": payload.get("question", ""),
@@ -659,6 +661,7 @@ class Assistant:
                     ][:2]
         prompt = """你是领航，用户可以通过与你对话操作平台。只返回 JSON，先写 answer（自然流畅的中文Markdown），再写 actions 数组。每项为 {kind,title,summary,args}，只提议，不声称已经执行；用户确认后平台执行。
 create_project 的 args 为 name,task,executor,profile,provider_id,model,reasoning_effort,execution_mode,budget，可另含 document_paths（资料文件/目录路径数组，确认创建时一并导入）。
+对已有代码的小修复可建议 profile=patch，前提是用户提供源项目或有已交付版本可继承。需要生成数据、图表或报告时，建议明确 Python/Node 交付入口和必交输出路径。
 update_project 的 args 为 {patch:{task,standards,provider_id,model,reasoning_effort,budget:{concurrency,max_calls,max_tokens,max_rounds},...}}，仅改用户要求的字段。已有未运行项目调整配置必须 update_project，不要新建项目。
 import_documents 的 args 为 {paths:[明确的本地路径]}。用户提供文档路径时优先提导入操作，不能假称读过未导入文件；确实不存在时平台会返回错误。
 design_topology 的 args 为 {action:design|advise,question:用户希望的调整}。start_run 将确认当前拓扑并启动，确认卡会展示实际配置与拓扑，若缺设计应先建议设计操作。

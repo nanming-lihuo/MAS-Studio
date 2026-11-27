@@ -23,6 +23,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
 from .config import ROOT, DATA, DEMO, PORT, VERSION, DomainError
+from .delivery import validate_delivery
 from .store import Store, uid, now
 from .security import safe_path, digest, redact
 from .providers import Providers, public, json_output
@@ -215,6 +216,8 @@ async def bootstrap():
 
 
 class Budget(BaseModel):
+    max_resource_chars: int = Field(default=48000, ge=4000, le=160000)
+    max_resource_rounds: int = Field(default=4, ge=1, le=12)
     concurrency: int = Field(default=2, ge=1, le=16)
     max_rounds: int = Field(default=2, ge=1, le=20)
     max_calls: int | None = Field(default=60, ge=1, le=10000)
@@ -230,7 +233,9 @@ class ProjectInput(BaseModel):
     task: str = Field(min_length=5, max_length=30000)
     standards: str = Field(default="", max_length=100000)
     executor: str = Field(default="python", pattern="^(python|node|java)$")
-    profile: str = Field(default="standard", pattern="^(standard|light)$")
+    profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
+    delivery_entry: str = Field(default="", max_length=500)
+    delivery_outputs: list[str] = Field(default_factory=list, max_length=30)
     provider_id: str = ""
     model: str = ""
     reasoning_effort: str = Field(
@@ -328,6 +333,7 @@ async def create_project(body: ProjectInput):
         if body.output_directory
         else DATA / "projects" / id
     )
+    validate_delivery(base, body.delivery_entry, body.delivery_outputs, body.executor)
     if base.exists() and any(base.iterdir()):
         raise DomainError("输出目录须为空；已有项目请通过源项目导入创建副本")
     if body.source_directory:
@@ -456,6 +462,9 @@ async def update_project(id: str, body: ProjectInput):
             "该开发版本已交付，工程配置已冻结。请在同一项目创建下一开发版本后修改。",
             409,
         )
+    validate_delivery(
+        root_for(p), body.delivery_entry, body.delivery_outputs, body.executor
+    )
     store.create("project_revision", p["data"], project_id=id, parent_id=id)
     data = {
         **p["data"],
@@ -570,6 +579,8 @@ async def plan(id: str, body: dict):
             "executor": data["executor"],
             "budget": data["budget"],
             "reference": template(data["profile"]),
+            "delivery_entry": data.get("delivery_entry", ""),
+            "delivery_outputs": data.get("delivery_outputs", []),
             "current_graph": graph,
             "check": inspect(graph, data["profile"]),
             "question": question,
@@ -643,6 +654,12 @@ async def start_run(id: str, body: RunInput):
     if not g.get("approved") or g.get("signature") != signature(d, g["graph"]):
         raise DomainError("需求、资料、预算或拓扑已变化，请重新确认执行版本", 409)
     validate(g["graph"], d["profile"])
+    root = root_for(p)
+    validate_delivery(
+        root, d.get("delivery_entry", ""), d.get("delivery_outputs", []), d["executor"]
+    )
+    if d["profile"] == "patch" and not text_files(root / "workspace"):
+        raise DomainError("小修复流程需要先导入已有源码或继承已交付版本")
     provider = store.get(d["provider_id"], "provider")["data"]
     if not provider.get("secret") or not provider.get("enabled", True):
         raise DomainError("请先配置可用的模型供应商")

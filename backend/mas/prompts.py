@@ -10,6 +10,7 @@ PLAN = """你是领航（主控协调者），依据任务特色、风险、产�
 自定义 document 节点可位于实现前或实现后：实现前的设计/契约文档应为实现上游；依赖实现、评审或测试的文档属于后置记录（如冻结说明、执行证据），不可反向要求实现等待它。所有依赖必须保持无环。
 边意味着等待并读取上游交接，不是复制全部聊天历史。必要文档先于开发；独立工作包按精确文件归属并行；评审和测试验证同一候选版本。
 参考模板的 kind 语义与必需阶段不能丢失；可以改变依赖并增加最多32个节点。自定义实现节点必须声明互不重叠的 owned_files，所有实现完成后才能评审与测试。
+小修复流程复用已有源码、需求与契约，优先安排实现、独立评审、回归验收。若改动跨模块、涉及公共接口或数据库迁移，在说明里建议完整流程及独立验收证据。
 普通 CRUD 选 single；复杂可分工实现选 parallel（两个 work_packages，每个含 scope/files），复杂高风险实现选 challenge（实现者+有据审查者，上限两轮）。不要过度拆分或承诺省token。
 同一 agent_id 可跨阶段复用且串行调度，阶段上下文独立；开发、评审、测试应使用不同标识。每节点字段：id,kind,title,role,agent_id,depends_on,reason,mode,owned_files,position。
 返回完整 graph，含 complexity(simple|medium|complex),rationale,uses_database,engineering_standards,nodes。
@@ -23,7 +24,7 @@ def stage_instruction(node, executor, profile):
     if kind == "implementation":
         return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。返回 files 与 summary。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
     if kind == "review":
-        return "只读审查候选代码和需求/规范。返回 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、summary、files={'docs/code-review.md':完整评审报告}。阻断问题必须有原文证据和可复现后果，风格偏好仅作建议。"
+        return "只读审查冻结候选的产品代码和需求/规范。初轮测试可能并发执行，未生成的新用例由测试节点验收，无需为此阻断代码评审。复审可按需读取同一候选已执行的用例与证据。返回 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、summary、files={'docs/code-review.md':完整评审报告}。阻断问题必须有原文证据和可复现后果，风格偏好仅作建议。"
     if kind == "tests":
         language = {
             "python": "使用 unittest，测试置于 tests/test_*.py，可用 Python 标准库和已安装的 pymysql；不依赖额外 pip 包。",

@@ -55,6 +55,8 @@ export interface Project {
   standards: string;
   executor: string;
   profile: string;
+  delivery_entry?: string;
+  delivery_outputs?: string[];
   provider_id: string;
   model: string;
   reasoning_effort?: string;
@@ -67,12 +69,30 @@ export interface Project {
     max_tokens: number | null;
     output_tokens: number;
     test_timeout: number;
+    max_resource_chars?: number;
+    max_resource_rounds?: number;
   };
   graph_id: string;
   status: string;
   current_version?: string;
   dirty?: boolean;
   parent_project_id?: string;
+}
+export type ProjectDraft = Omit<Project, "root" | "status" | "graph_id"> & {
+  source_directory?: string;
+  output_directory?: string;
+  builtin_skills?: boolean;
+  skill_ids?: string[];
+  version?: number;
+};
+export interface DeliveryCheck {
+  entry: string;
+  passed: boolean;
+  missing: string[];
+  outputs: { path: string; artifact: string; bytes: number; sha256: string }[];
+  exit_codes?: number[];
+  error?: string;
+  log?: string;
 }
 export interface ProjectDetail {
   recommended_run_id?: string;
@@ -105,6 +125,7 @@ export interface RunDetail {
   artifacts: RecordData[];
   evidence?: {
     overall?: string;
+    delivery_overview?: string;
     summary?: string;
     usage?: string;
     test_log?: string;
