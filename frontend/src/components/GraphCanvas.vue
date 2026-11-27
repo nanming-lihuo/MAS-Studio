@@ -20,6 +20,7 @@ const props = defineProps<{
   runtime?: RecordData[];
   readonly?: boolean;
   selected?: string;
+  caption?: string;
 }>();
 const emit = defineEmits<{
   (e: "change", value: Graph): void;
@@ -115,7 +116,8 @@ function removeEdge() {
 <template>
   <div class="graph-canvas">
     <div class="canvas-badge">
-      <span class="live-dot"></span>{{ readonly ? "运行拓扑" : "工作流画布"
+      <span class="live-dot"></span
+      >{{ caption || (readonly ? "运行拓扑" : "工作流画布")
       }}<span class="divider">/</span>{{ graph.nodes.length }} 个阶段
     </div>
     <VueFlow

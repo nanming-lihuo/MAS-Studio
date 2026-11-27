@@ -141,17 +141,54 @@ const modal = ref(""),
   folderInput = ref(""),
   folderTarget = ref("source_directory");
 const runtimeMode = ref(false),
+  selectedRunRound = ref<number>(),
   graphJson = ref(""),
   versionView = ref<any>();
 const filesDirty = ref(false);
 const planningJobId = ref(""),
   trash = ref<any[]>([]),
   budgetDraft = ref<any>({});
+const runningStages = computed(() =>
+  (run.value?.nodes || []).filter(
+    (n) => !n.data.member_of && n.data.status === "running",
+  ),
+);
+const runRounds = computed(() =>
+  [
+    ...new Set(
+      (run.value?.nodes || [])
+        .filter((n) => !n.data.member_of)
+        .map((n) => Number(n.data.round) || 1),
+    ),
+  ].sort((a, b) => a - b),
+);
+const visibleRunRound = computed(
+  () =>
+    selectedRunRound.value ??
+    runningStages.value[0]?.data.round ??
+    runRounds.value.at(-1) ??
+    1,
+);
 const canvasGraph = computed(() => {
   if (!runtimeMode.value || !run.value) return graph.value;
   const g = clone(run.value.run.data.graph) as Graph;
+  const stages = run.value.nodes.filter(
+    (r) =>
+      !r.data.member_of &&
+      (Number(r.data.round) || 1) === visibleRunRound.value,
+  );
+  if (visibleRunRound.value > 1) {
+    // Repair rounds run successive attempts. These arrows show execution order.
+    g.nodes = stages.map(({ data }, index) => ({
+      ...data.definition,
+      id: data.stage_id,
+      position: undefined,
+      depends_on: index ? [stages[index - 1].data.stage_id] : [],
+    }));
+    return g;
+  }
   const ids = new Set(g.nodes.map((n) => n.id));
-  for (const r of run.value.nodes) {
+  for (const r of stages) {
     const d = r.data;
     if (!d.member_of && !ids.has(d.stage_id)) {
       g.nodes.push({
@@ -178,11 +215,6 @@ const project = computed(() => detail.value?.project),
   );
 const active = computed(() =>
   ["queued", "running", "paused"].includes(run.value?.run.data.status),
-);
-const runningStages = computed(() =>
-  (run.value?.nodes || []).filter(
-    (n) => !n.data.member_of && n.data.status === "running",
-  ),
 );
 const projectActive = computed(
   () =>
@@ -235,13 +267,14 @@ const evidence = computed(() => run.value?.evidence);
 const awaitingInput = computed(() => currentStatus.value === "needs_input");
 const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
 watch(runningStages, (stages) => {
-  if (
-    view.value === "graph" &&
-    runtimeMode.value &&
-    !selected.value &&
-    stages.length
-  )
-    selectNode(stages[0].data.stage_id);
+  const stage = stages.find(
+    (item) => item.data.round === visibleRunRound.value,
+  );
+  if (view.value === "graph" && runtimeMode.value && !selected.value && stage)
+    selectNode(stage.data.stage_id);
+});
+watch(visibleRunRound, () => {
+  if (runtimeMode.value && selected.value && !node.value) selected.value = "";
 });
 function tell(text: string) {
   notice.value = text;
@@ -343,6 +376,8 @@ async function refreshFiles() {
 async function chooseRun(id: string) {
   events?.close();
   run.value = await api("/runs/" + id);
+  selectedRunRound.value = undefined;
+  selected.value = "";
   runtimeMode.value = true;
   events = new EventSource("/api/runs/" + id + "/events");
   events.onmessage = () => {
@@ -831,6 +866,7 @@ async function control(action: string) {
         run.value = { ...run.value, run: result };
       view.value = "graph";
       runtimeMode.value = true;
+      selectedRunRound.value = undefined;
       selected.value = "";
       tell(`已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
     }
@@ -842,6 +878,9 @@ async function control(action: string) {
 function viewRunningStage(stageId: string) {
   view.value = "graph";
   runtimeMode.value = true;
+  selectedRunRound.value = run.value?.nodes.find(
+    (n) => n.data.stage_id === stageId,
+  )?.data.round;
   selectNode(stageId);
 }
 async function revise() {
@@ -1452,43 +1491,9 @@ watch(
               {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
             </span>
           </div>
-          <p>{{ run.run.data.message }}</p>
-          <ul v-if="evidence?.diagnostic?.length">
-            <li v-for="line in evidence.diagnostic" :key="line">
-              <code>{{ line }}</code>
-            </li>
-          </ul>
-          <div class="button-row">
-            <button
-              v-if="evidence?.summary"
-              class="quiet small"
-              @click="openFile(evidence.summary!)"
-            >
-              成果与阶段汇总
-            </button>
-            <button
-              v-if="evidence?.usage"
-              class="quiet small"
-              @click="openFile(evidence.usage!)"
-            >
-              {{ currentStatus === "passed" ? "使用说明" : "候选使用说明" }}
-            </button>
-            <button
-              v-if="evidence?.test_log"
-              class="quiet small"
-              @click="openFile(evidence.test_log!)"
-            >
-              测试原始日志
-            </button>
-            <button
-              v-for="report in evidence?.review_reports"
-              :key="report.path"
-              class="quiet small"
-              @click="openFile(report.path)"
-            >
-              {{ report.title }}报告
-            </button>
-          </div>
+          <button class="small" @click="modal = 'run-diagnostics'">
+            查看运行诊断
+          </button>
         </section>
         <div class="workspace-tabs">
           <button
@@ -2049,6 +2054,33 @@ watch(
                   >
                     自动布局
                   </button>
+                  <label
+                    v-if="runtimeMode && runRounds.length > 1"
+                    class="graph-round-picker"
+                  >
+                    <select
+                      aria-label="查看执行轮次"
+                      :value="visibleRunRound"
+                      @change="
+                        selectedRunRound = Number(
+                          ($event.target as HTMLSelectElement).value,
+                        );
+                        selected = '';
+                      "
+                    >
+                      <option
+                        v-for="round in runRounds"
+                        :key="round"
+                        :value="round"
+                      >
+                        {{
+                          round === 1
+                            ? "首轮 · 已确认拓扑"
+                            : "第 " + round + " 轮 · 修复记录"
+                        }}
+                      </option>
+                    </select>
+                  </label>
                 </div>
                 <div class="button-row">
                   <span
@@ -2104,8 +2136,16 @@ watch(
               </div>
               <GraphCanvas
                 v-if="canvasGraph"
+                :key="
+                  runtimeMode ? run?.run.id + ':' + visibleRunRound : 'design'
+                "
                 :graph="canvasGraph"
                 :runtime="runtimeMode ? run?.nodes : undefined"
+                :caption="
+                  runtimeMode && visibleRunRound > 1
+                    ? '第 ' + visibleRunRound + ' 轮修复流程'
+                    : undefined
+                "
                 :readonly="graphReadonly"
                 :selected="selected"
                 @change="changeGraph"
@@ -2113,16 +2153,21 @@ watch(
                 @edge="addEdge"
               />
               <div class="graph-bottom">
-                <span
-                  ><GitBranch :size="14" />{{
-                    graph?.complexity === "complex"
-                      ? "复杂任务"
-                      : graph?.complexity === "simple"
-                        ? "简单任务"
-                        : "一般任务"
-                  }}
-                  · {{ agentCount }} 个角色</span
-                ><span>{{ graph?.rationale }}</span>
+                <span v-if="runtimeMode && visibleRunRound > 1">
+                  <GitBranch :size="14" />本轮节点按实际执行顺序排列
+                </span>
+                <template v-else>
+                  <span
+                    ><GitBranch :size="14" />{{
+                      graph?.complexity === "complex"
+                        ? "复杂任务"
+                        : graph?.complexity === "simple"
+                          ? "简单任务"
+                          : "一般任务"
+                    }}
+                    · {{ agentCount }} 个角色</span
+                  ><span>{{ graph?.rationale }}</span>
+                </template>
               </div>
             </section>
             <FileWorkspace
@@ -2505,6 +2550,7 @@ watch(
           'document',
           'assistant',
           'planning',
+          'run-diagnostics',
         ].includes(modal),
       }"
     >
@@ -2532,6 +2578,7 @@ watch(
                   "archive-run": "移除当前运行",
                   "archived-runs": "已移除的运行",
                   "purge-run": "永久删除运行与文件",
+                  "run-diagnostics": "运行诊断",
                   document: "项目参考资料",
                   folder: "选择本地目录",
                   "project-folder": "选择本地目录",
@@ -2988,6 +3035,57 @@ watch(
         <template v-if="modal === 'cancel'"
           ><p>终止本次模型与测试任务，保留已完成的文档和执行记录。</p></template
         >
+        <template v-if="modal === 'run-diagnostics' && run">
+          <p>
+            运行 {{ run.run.id.slice(0, 8) }} ·
+            {{ statusNames[currentStatus] || currentStatus }}
+          </p>
+          <p class="run-diagnostic-message">{{ run.run.data.message }}</p>
+          <ul v-if="evidence?.diagnostic?.length" class="run-diagnostic-lines">
+            <li v-for="line in evidence.diagnostic" :key="line">
+              <code>{{ line }}</code>
+            </li>
+          </ul>
+          <div class="button-row">
+            <button
+              v-if="evidence?.summary"
+              @click="
+                modal = '';
+                openFile(evidence.summary!);
+              "
+            >
+              成果与阶段汇总
+            </button>
+            <button
+              v-if="evidence?.usage"
+              @click="
+                modal = '';
+                openFile(evidence.usage!);
+              "
+            >
+              {{ currentStatus === "passed" ? "使用说明" : "候选使用说明" }}
+            </button>
+            <button
+              v-if="evidence?.test_log"
+              @click="
+                modal = '';
+                openFile(evidence.test_log!);
+              "
+            >
+              测试原始日志
+            </button>
+            <button
+              v-for="report in evidence?.review_reports"
+              :key="report.path"
+              @click="
+                modal = '';
+                openFile(report.path);
+              "
+            >
+              {{ report.title }}报告
+            </button>
+          </div>
+        </template>
         <template v-if="modal === 'archive-run' && run">
           <p>
             移除 {{ run.run.id.slice(0, 8) }} ·
