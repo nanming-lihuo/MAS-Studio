@@ -19,11 +19,13 @@ STAGES = {
     "tests": "测试验收",
 }
 LIGHT = {"requirements", "architecture", "implementation", "review", "tests"}
+PATCH = {"implementation", "review", "tests"}
+REQUIRED = {"standard": set(STAGES), "light": LIGHT, "patch": PATCH}
 KINDS = set(STAGES) | {"document", "report"}
 
 
 def template(profile="standard"):
-    order = list(STAGES) if profile == "standard" else [k for k in STAGES if k in LIGHT]
+    order = [k for k in STAGES if k in REQUIRED[profile]]
     deps = {
         "requirements": [],
         "feasibility": ["requirements"],
@@ -37,9 +39,15 @@ def template(profile="standard"):
     }
     if profile == "light":
         deps.update(architecture=["requirements"], implementation=["architecture"])
+    if profile == "patch":
+        deps["implementation"] = []
     return {
-        "complexity": "medium",
-        "rationale": "以需求和契约为基线，设计分支并行，评审与测试验证同一版本。",
+        "complexity": "simple" if profile == "patch" else "medium",
+        "rationale": (
+            "复用已有契约和测试基线，修改后对同一候选执行独立评审和回归。"
+            if profile == "patch"
+            else "以需求和契约为基线，设计分支并行，评审与测试验证同一版本。"
+        ),
         "uses_database": False,
         "engineering_standards": "清晰命名、明确接口、必要注释；凭证来自环境；以真实构建/测试结果验收。",
         "nodes": [
@@ -68,8 +76,9 @@ def validate(graph, profile="standard"):
     if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
         raise DomainError("拓扑需要 nodes 数组")
     nodes = graph["nodes"]
-    if not 5 <= len(nodes) <= 32:
-        raise DomainError("阶段节点数量应在 5–32 之间")
+    minimum = 3 if profile == "patch" else 5
+    if not minimum <= len(nodes) <= 32:
+        raise DomainError(f"阶段节点数量应在 {minimum}–32 之间")
     if any(not isinstance(n, dict) for n in nodes):
         raise DomainError("阶段节点必须是对象")
     ids = [n.get("id") for n in nodes]
@@ -80,7 +89,7 @@ def validate(graph, profile="standard"):
         raise DomainError("节点标识不合法或重复")
     by = {n["id"]: n for n in nodes}
     counts = {k: sum(n.get("kind") == k for n in nodes) for k in KINDS}
-    required = LIGHT if profile == "light" else set(STAGES)
+    required = REQUIRED[profile]
     if any(not counts[k] for k in required):
         raise DomainError(
             "遗漏必要阶段：" + "、".join(STAGES[k] for k in required if not counts[k])
@@ -238,6 +247,11 @@ def signature(project, graph):
         )
     }
     fields["graph"] = semantic(graph)
+    if project.get("delivery_entry") or project.get("delivery_outputs"):
+        fields.update(
+            delivery_entry=project.get("delivery_entry"),
+            delivery_outputs=project.get("delivery_outputs"),
+        )
     for key in ("builtin_skills", "skill_ids"):
         if key in project:
             fields[key] = project[key]

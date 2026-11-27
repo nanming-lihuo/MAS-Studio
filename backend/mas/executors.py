@@ -1,8 +1,10 @@
 """Allowlisted build/test adapters. Local mode is trusted execution, never called a sandbox."""
 
 import asyncio
+import codecs
 import os
 import re
+import signal
 import shutil
 import sys
 import uuid
@@ -16,6 +18,38 @@ IMAGES = {
     "node": os.environ.get("MAS_DOCKER_NODE_IMAGE", "node:22-alpine"),
     "java": os.environ.get("MAS_DOCKER_JAVA_IMAGE", "maven:3.9-eclipse-temurin-21"),
 }
+LOG_LIMIT = 2_000_000
+
+
+async def read_output(process, callback, secrets):
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    output = []
+    pending = []
+    size = 0
+
+    def emit(text):
+        value = redact(text, secrets)
+        output.append(value)
+        if callback:
+            callback(value)
+
+    while chunk := await process.stdout.read(8192):
+        size += len(chunk)
+        if size > LOG_LIMIT:
+            raise DomainError("测试日志超过 2 MB 上限")
+        decoded = decoder.decode(chunk)
+        complete, sep, tail = decoded.rpartition("\n")
+        if sep:
+            pending.append(complete + sep)
+            emit("".join(pending))
+            pending.clear()
+            decoded = tail
+        pending.append(decoded)
+    pending.append(decoder.decode(b"", final=True))
+    if pending:
+        emit("".join(pending))
+    await process.wait()
+    return "".join(output)
 
 
 async def preflight(executor, mode):
@@ -48,9 +82,11 @@ async def preflight(executor, mode):
         )
 
 
-def container_commands(executor, workspace, name):
+def container_commands(executor, workspace, name, program=None):
     work = Path(workspace)
-    if executor == "python":
+    if program:
+        tests = [program]
+    elif executor == "python":
         if not list((work / "tests").glob("test*.py")):
             raise DomainError("没有可执行 Python unittest 用例")
         tests = [["python", "-m", "unittest", "discover", "-s", "tests", "-v"]]
@@ -180,6 +216,7 @@ async def execute(
     runtime_env=None,
     on_command=None,
     python_launch=None,
+    program=None,
 ):
     await preflight(executor, mode)
     if mode != "trusted_local" and runtime_env:
@@ -230,7 +267,13 @@ async def execute(
     )
     logs = []
     codes = []
-    if python_launch:
+    if program:
+        if container_name:
+            cmds = container_commands(executor, work, container_name, program)
+        else:
+            binary = sys.executable if executor == "python" else shutil.which("node")
+            cmds = [[binary, *program[1:]]]
+    elif python_launch:
         if executor != "python" or mode != "trusted_local":
             raise DomainError("自定义 Python 验收入口仅适用于可信本地执行")
         command, extra_env = python_launch
@@ -240,6 +283,12 @@ async def execute(
         cmds = container_commands(executor, work, container_name)
     else:
         cmds = commands(executor, work)
+    report_suffix = "mas-" + uuid.uuid4().hex if executor == "java" else None
+    if report_suffix:
+        cmds = [
+            command + ["-Dsurefire.reportNameSuffix=" + report_suffix]
+            for command in cmds
+        ]
     for command in cmds:
         # Windows .cmd execution is restricted to the resolved npm/mvn executable and fixed arguments.
         process = await asyncio.create_subprocess_exec(
@@ -248,27 +297,18 @@ async def execute(
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            **({"start_new_session": True} if os.name != "nt" else {}),
         )
         try:
             if on_command:
                 on_command(command)
 
-            async def read():
-                output = []
-                while line := await process.stdout.readline():
-                    value = redact(
-                        line.decode("utf-8", errors="replace"),
-                        [(runtime_env or {}).get("MYSQL_PASSWORD", "")],
-                    )
-                    output.append(value)
-                    if on_output:
-                        on_output(value)
-                    if sum(map(len, output)) > 2_000_000:
-                        raise DomainError("测试日志超过 2 MB 上限")
-                await process.wait()
-                return "".join(output)
-
-            log = await asyncio.wait_for(read(), timeout)
+            log = await asyncio.wait_for(
+                read_output(
+                    process, on_output, [(runtime_env or {}).get("MYSQL_PASSWORD", "")]
+                ),
+                timeout,
+            )
             code = process.returncode
         except BaseException:
             if os.name == "nt":
@@ -281,10 +321,21 @@ async def execute(
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                await killer.wait()
-            elif process.returncode is None:
-                process.kill()
-            await process.communicate()
+                try:
+                    await asyncio.wait_for(killer.wait(), 5)
+                except asyncio.TimeoutError:
+                    killer.kill()
+                    if process.returncode is None:
+                        process.kill()
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(process.communicate(), 5)
+            except asyncio.TimeoutError:
+                pass
             if container_name:
                 cleanup = await asyncio.create_subprocess_exec(
                     shutil.which("docker"),
@@ -294,7 +345,10 @@ async def execute(
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                await cleanup.wait()
+                try:
+                    await asyncio.wait_for(cleanup.wait(), 5)
+                except asyncio.TimeoutError:
+                    cleanup.kill()
             raise
         logs.append(log)
         codes.append(code)
@@ -303,23 +357,39 @@ async def execute(
     log = "\n".join(logs)
     count = 0
     skipped = 0
+    report_errors = 0
     if executor == "python":
         match = re.search(r"Ran (\d+) tests?", log)
         count = int(match[1]) if match else 0
         skip = re.search(r"skipped=(\d+)", log)
         skipped = int(skip[1]) if skip else 0
     elif executor == "node":
-        match = re.search(r"(?:#|ℹ) tests (\d+)", log) or re.search(
-            r"(\d+) passed", log
+        test_log = logs[-1] if len(codes) == len(cmds) else ""
+        match = re.search(r"(?:#|ℹ) tests (\d+)", test_log) or re.search(
+            r"(\d+) passed", test_log
         )
         count = int(match[1]) if match else 0
+        skip = re.search(r"(?:#|ℹ) skipped (\d+)", test_log)
+        skipped = int(skip[1]) if skip else 0
     elif executor == "java":
-        for p in work.glob("**/surefire-reports/TEST-*.xml"):
-            tree = ET.parse(p).getroot()
-            count += int(tree.get("tests", 0))
-            skipped += int(tree.get("skipped", 0))
+        for p in work.glob(f"**/TEST-*-{report_suffix}.xml"):
+            if not p.is_file() or not p.resolve().is_relative_to(work.resolve()):
+                continue
+            try:
+                tree = ET.parse(p).getroot()
+                count += int(tree.get("tests", 0))
+                skipped += int(tree.get("skipped", 0))
+                report_errors += int(tree.get("failures", 0)) + int(
+                    tree.get("errors", 0)
+                )
+            except (ET.ParseError, ValueError, OSError):
+                report_errors += 1
+                log += f"\n无法解析本次测试报告 {p.name}"
     return {
-        "passed": bool(codes) and all(c == 0 for c in codes) and count > skipped,
+        "passed": bool(codes)
+        and all(c == 0 for c in codes)
+        and (bool(program) or count > skipped)
+        and not report_errors,
         "exit_codes": codes,
         "total": count,
         "skipped": skipped,
