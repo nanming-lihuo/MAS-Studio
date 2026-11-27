@@ -18,6 +18,7 @@ from . import acceptance, attachments
 from .catalog import current_reviews, run_evidence
 from .security import safe_path, digest, redact
 from .telemetry import preferred_run
+from .resources import Resources
 from .prompts import BASE, PLAN
 from .graph import template, inspect, signature
 from .files import retrieve, root_for, text_files, extract_document
@@ -385,20 +386,42 @@ class Assistant:
         d = p["data"]
         from .skills import for_node
 
-        loaded = for_node(self.data.get("skill_snapshot", []), {"kind": "plan"})
         plan_system = BASE + PLAN
-        if loaded:
-            self.store.patch(
-                self.id,
-                {
-                    "skill_refs": [
-                        {k: s[k] for k in ("id", "name", "version")} for s in loaded
-                    ]
-                },
+        resources = Resources()
+        resources.skills(
+            for_node(self.data.get("skill_snapshot", []), {"kind": "plan"})
+        )
+        resources.documents(
+            latest_documents(self.store, p["id"], self.data.get("document_ids"))
+        )
+
+        async def ask(prompt, system, use_attachments=True):
+            async def call(message):
+                if use_attachments:
+                    return await self.model(message, system)
+                return await self.model(message, system, use_attachments=False)
+
+            def loaded(info, offset, count, truncated):
+                current = self.store.get(self.id)["data"]
+                if skill := info.get("skill"):
+                    refs = current.get("skill_refs", [])
+                    if skill not in refs:
+                        self.store.patch(self.id, {"skill_refs": [*refs, skill]})
+                self.store.event(
+                    self.id,
+                    "assistant.resource_read",
+                    {
+                        "message": "读取 " + info["name"],
+                        "ref": info["ref"],
+                        "offset": offset,
+                        "characters": count,
+                    },
+                )
+
+            return await resources.complete(
+                call, prompt, loaded, self.providers.secrets()
             )
-            plan_system += "\n工作 Skill：\n" + "\n".join(
-                s["name"] + "：" + s["content"] for s in loaded
-            )
+
         payload = self.data.get("payload", {})
         graph = (
             payload.get("graph")
@@ -421,13 +444,6 @@ class Assistant:
                 "budget": d["budget"],
                 "reference": template(d["profile"]),
                 "current_graph": graph,
-                "materials": retrieve(
-                    latest_documents(
-                        self.store, p["id"], self.data.get("document_ids")
-                    ),
-                    d["task"],
-                    22000,
-                ),
                 "question": payload.get("question", ""),
                 "recent_project_conversation": recent,
             },
@@ -447,7 +463,7 @@ class Assistant:
                 "errors": inspect(graph, d["profile"])["errors"],
                 "recent_decisions": recent[-4:],
             }
-            value = await self.model(
+            value = await ask(
                 json.dumps(compact, ensure_ascii=False)
                 + "\n仅返回 {summary:中文Markdown,graph_patch:{graph_fields:{},update_nodes:[仅含id及需修改字段],add_nodes:[],remove_nodes:[]}}。只修正校验错误，不改变任务、预算、平台权限和无关内容。",
                 plan_system,
@@ -455,7 +471,7 @@ class Assistant:
             )
             value["graph"] = apply_graph_patch(graph, value.get("graph_patch"))
         else:
-            value = await self.model(prompt + "\n" + instruction, plan_system)
+            value = await ask(prompt + "\n" + instruction, plan_system)
         if action == "advise":
             value = {
                 k: v
@@ -474,7 +490,7 @@ class Assistant:
                 + "；".join((check or {}).get("errors", ["缺少完整拓扑"]))
             )
             if candidate:
-                correction = await self.model(
+                correction = await ask(
                     json.dumps(
                         {
                             "graph": candidate,
@@ -494,7 +510,7 @@ class Assistant:
                     ),
                 }
             else:
-                value = await self.model(
+                value = await ask(
                     prompt
                     + "\n前次规划："
                     + json.dumps(value, ensure_ascii=False)

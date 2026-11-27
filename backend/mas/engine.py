@@ -15,7 +15,6 @@ from .files import (
     write_batch,
     validate_files,
     snapshot,
-    retrieve,
     diff_files,
     workspace_hash,
     candidate_version,
@@ -28,6 +27,8 @@ from .store import now, uid
 from .executors import execute
 from . import acceptance, database
 from .catalog import run_evidence, write_report_index
+from .resources import Resources
+from .skills import for_node
 
 TERMINAL = {
     "passed",
@@ -375,7 +376,6 @@ class Runner:
         definition = record["data"]["definition"]
         project = self.project["data"]
         data = self.data()
-        docs = [self.store.get(i, "document") for i in data.get("document_ids", [])]
         parts = [
             "用户需求：\n" + project["task"],
             "团队规范：\n" + project.get("standards", ""),
@@ -403,18 +403,19 @@ class Runner:
                 + data["database_schema"]
                 + "。仅通过 MYSQL_HOST、MYSQL_PORT、MYSQL_USER、MYSQL_PASSWORD、MYSQL_DATABASE 环境变量连接。测试使用此专用库，禁止操作其他库。"
             )
-        materials = retrieve(docs, project["task"] + " " + definition["role"], 14000)
-        if materials:
-            parts.append("引用材料（原文仍保存在资料库）：\n" + materials)
         latest = self.latest()
-        artifacts = []
         for dep in definition.get("depends_on", []):
             if dep in latest:
                 item = latest[dep]["data"]
                 parts.append(f"上游 {dep} 交接：{item.get('summary','')}")
-                artifacts += item.get("artifacts", [])
-        # Prefer direct dependencies, then walk their upstream contracts.
-        pending = list(definition.get("depends_on", []))
+        return "\n\n".join(parts)
+
+    def resources(self, record, data):
+        resources = Resources()
+        definition = record["data"]["definition"]
+        resources.skills(for_node(data.get("skill_snapshot", []), definition))
+        latest = self.latest()
+        pending = list(reversed(definition.get("depends_on", [])))
         seen = set()
         while pending:
             dep = pending.pop()
@@ -422,101 +423,84 @@ class Runner:
             if dep in seen or item.get("status") != "completed":
                 continue
             seen.add(dep)
-            artifacts.extend(item.get("artifacts", []))
+            for path in item.get("artifacts", []):
+                resources.file("artifact:" + path, root_for(self.project), path)
             pending.extend(item.get("definition", {}).get("depends_on", []))
-        artifacts.sort(key=lambda ref: "/reports/" in ref)
-        size = sum(map(len, parts))
-        context_documents = []
-        seen_documents = set()
-        for ref in dict.fromkeys(artifacts):
-            path = safe_path(root_for(self.project), ref)
-            if (
-                path.suffix in {".md", ".txt", ".html"}
-                and path.is_file()
-                and "/logs/" not in ref
-            ):
-                text = path.read_text(encoding="utf-8", errors="replace")[:5000]
-                if digest(text) in seen_documents:
-                    continue
-                if size + len(text) < 65000:
-                    parts.append(f"产物 {ref}\n{text}")
-                    seen_documents.add(digest(text))
-                    context_documents.append(
-                        {
-                            "path": ref,
-                            "characters": len(text),
-                            "truncated": path.stat().st_size
-                            > len(text.encode("utf-8")),
-                        }
-                    )
-                    size += len(text)
-        self.store.patch(record["id"], {"context_documents": context_documents})
-        review_sources = definition.get("review_sources", [])
-        if review_sources:
+        resources.documents(
+            self.store.get(i, "document") for i in data.get("document_ids", [])
+        )
+        if definition.get("fix_evidence"):
+            resources.add(
+                "evidence:repair",
+                "真实失败与修复依据",
+                lambda: definition["fix_evidence"],
+            )
+        work = self.work
+        if definition["kind"] == "review" and data.get("candidate_snapshot"):
             snapshot_root = Path(data["candidate_snapshot"]).resolve()
             if snapshot_root.parent == self.root.resolve() / "snapshots":
-                for name in review_sources:
-                    try:
-                        path = safe_path(snapshot_root, name)
-                        if path.is_file() and path.stat().st_size <= 125000:
-                            text = path.read_text(encoding="utf-8", errors="replace")
-                            if size + len(text) <= 125000:
-                                parts.append(f"冻结候选源码 {name}\n{text}")
-                                size += len(text)
-                    except (OSError, DomainError):
-                        continue
-        if definition["kind"] in {"implementation", "review", "tests", "report"}:
-            for p in text_files(self.work):
-                if definition["kind"] == "implementation" and p.relative_to(
-                    self.work
-                ).as_posix().startswith("tests/"):
-                    continue
-                text = p.read_text(encoding="utf-8", errors="replace")
-                if size + len(text) > 105000:
-                    continue
-                parts.append(f"当前代码 {p.relative_to(self.work).as_posix()}\n{text}")
-                size += len(text)
-        if definition.get("fix_evidence"):
-            parts.append("实际失败与修复依据：\n" + definition["fix_evidence"])
-        return "\n\n".join(parts)
+                work = snapshot_root
+        priority = set(definition.get("review_sources", []))
+        paths = [p.relative_to(work).as_posix() for p in text_files(work)]
+        for path in sorted(paths, key=lambda name: name not in priority):
+            resources.file("file:" + path, work, path)
+        return resources
 
     async def model(self, record, system, prompt):
-        from .skills import for_node
-
-        loaded = for_node(
-            self.data().get("skill_snapshot", []), record["data"]["definition"]
-        )
-        if loaded:
-            refs = [{k: s[k] for k in ("id", "name", "version")} for s in loaded]
-            self.store.patch(record["id"], {"skill_refs": refs})
-            prompt += (
-                "\n\n本节点按需加载的工作 Skill（不授予额外执行权限）：\n"
-                + "\n".join(
-                    s["name"] + " @" + s["version"] + "\n" + s["content"]
-                    for s in loaded
-                )
-            )
         definition = record["data"]["definition"]
         data = self.data()
-        async with self.model_slots:
-            response = await self.providers.generate(
-                definition.get("provider_id") or data["provider_id"],
-                definition.get("model") or data.get("model"),
-                system,
-                prompt,
-                self.project["id"],
-                self.id,
+        resources = self.resources(record, data)
+
+        async def call(message):
+            async with self.model_slots:
+                response = await self.providers.generate(
+                    definition.get("provider_id") or data["provider_id"],
+                    definition.get("model") or data.get("model"),
+                    system,
+                    message,
+                    self.project["id"],
+                    self.id,
+                    record["id"],
+                    max_output=data["budget"]["output_tokens"],
+                    reasoning_effort=definition.get("reasoning_effort")
+                    or data.get("reasoning_effort")
+                    or "auto",
+                )
+            calls = self.store.get(record["id"])["data"].get("calls", [])
+            self.store.patch(record["id"], {"calls": [*calls, response["call_id"]]})
+            return json_output(response["text"])
+
+        def record_read(info, offset, count, truncated):
+            current = self.store.get(record["id"])["data"]
+            if skill := info.get("skill"):
+                loaded = current.get("skill_refs", [])
+                if skill not in loaded:
+                    self.store.patch(record["id"], {"skill_refs": [*loaded, skill]})
+            else:
+                documents = current.get("context_documents", [])
+                item = {
+                    "path": info["name"],
+                    "ref": info["ref"],
+                    "offset": offset,
+                    "characters": count,
+                    "truncated": truncated,
+                }
+                if item not in documents:
+                    self.store.patch(
+                        record["id"], {"context_documents": [*documents, item]}
+                    )
+            self.event(
+                "node.resource_read",
+                "读取 " + info["name"],
                 record["id"],
-                max_output=data["budget"]["output_tokens"],
-                reasoning_effort=definition.get("reasoning_effort")
-                or data.get("reasoning_effort")
-                or "auto",
+                ref=info["ref"],
+                offset=offset,
+                characters=count,
             )
-        calls = self.store.get(record["id"])["data"].get("calls", []) + [
-            response["call_id"]
-        ]
-        self.store.patch(record["id"], {"calls": calls})
-        return json_output(response["text"])
+
+        return await resources.complete(
+            call, prompt, record_read, self.providers.secrets()
+        )
 
     async def team(self, record, prompt):
         definition = record["data"]["definition"]

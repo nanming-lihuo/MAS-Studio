@@ -1276,8 +1276,8 @@ def test_planning_repair_uses_project_history_and_only_applies_graph_patch(
         and requests[0][2] is False
     )
     assert (
-        "拓扑设计与校验" in requests[0][1]
+        "拓扑设计与校验" in requests[0][0]
         and "Require a concrete file" not in requests[0][1]
     )
     assert proposal["value"]["graph"] == template(project["data"]["profile"])
-    assert [s["id"] for s in job_data["skill_refs"]] == ["builtin-topology"]
+    assert not job_data.get("skill_refs")
