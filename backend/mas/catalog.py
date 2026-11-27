@@ -125,6 +125,7 @@ def run_evidence(project, run, nodes):
             pass
     return {
         "overall": existing(data.get("report") or f"runs/{run['id']}/report.md"),
+        "delivery_overview": existing(f"runs/{run['id']}/delivery.md"),
         "summary": report,
         "usage": usage,
         "test_log": logs,
@@ -235,6 +236,8 @@ def write_report_index(store, project):
         d = run["data"]
         total = root / "runs" / rid / "report.md"
         lines.append(f"## 运行 {rid} · {d.get('status','unknown')}")
+        if (total.parent / "delivery.md").is_file():
+            lines.append(f"[项目交付总览](../runs/{rid}/delivery.md)")
         if total.is_file():
             lines.append(f"[总体报告](../runs/{rid}/report.md)")
         else:
