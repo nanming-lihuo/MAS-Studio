@@ -2,6 +2,111 @@
 
 from pathlib import Path
 from .files import root_for
+from .config import DomainError
+from .security import safe_path
+
+
+def run_evidence(project, run, nodes):
+    root = root_for(project)
+    data = run["data"]
+    version = data.get("candidate_version")
+    stage_nodes = [n["data"] for n in nodes if not n["data"].get("member_of")]
+
+    def existing(path):
+        try:
+            return path if path and safe_path(root, path).is_file() else None
+        except (DomainError, OSError):
+            return None
+
+    def artifact(node, suffix):
+        return next(
+            (
+                p
+                for p in reversed(node.get("artifacts", []))
+                if p.endswith(suffix) and existing(p)
+            ),
+            None,
+        )
+
+    tests = next(
+        (
+            n
+            for n in reversed(stage_nodes)
+            if n.get("test_result") and n.get("code_version") == version
+        ),
+        {},
+    )
+    reviews = [
+        n for n in stage_nodes if n.get("verdict") and n.get("code_version") == version
+    ]
+    report = next(
+        (
+            doc
+            for n in reversed(stage_nodes)
+            if n.get("definition", {}).get("kind") == "report"
+            and (doc := artifact(n, "/docs/report.md"))
+        ),
+        None,
+    )
+    prefix = (
+        "workspace" if data.get("status") == "passed" else f"runs/{run['id']}/workspace"
+    )
+    candidates = ["README.md"]
+    candidates.extend(
+        change["path"]
+        for n in reversed(stage_nodes)
+        for change in n.get("file_changes", [])
+        if change["path"].split("/")[-1].lower() == "readme.md"
+    )
+    usage = next(
+        (p for name in candidates if (p := existing(f"{prefix}/{name}"))), None
+    )
+    logs = artifact(tests, "/logs/test-execution.txt")
+    diagnostic = []
+    if logs and not tests["test_result"].get("passed"):
+        try:
+            with safe_path(root, logs).open(encoding="utf-8", errors="replace") as log:
+                diagnostic = list(
+                    dict.fromkeys(
+                        line.strip()
+                        for line in log.read(20_000).splitlines()
+                        if line.strip().startswith(
+                            (
+                                "ModuleNotFoundError:",
+                                "ImportError:",
+                                "AssertionError:",
+                                "FAILED",
+                            )
+                        )
+                    )
+                )[:5]
+        except OSError:
+            pass
+    return {
+        "overall": existing(data.get("report") or f"runs/{run['id']}/report.md"),
+        "summary": report,
+        "usage": usage,
+        "test_log": logs,
+        "tests": tests.get("test_result"),
+        "review_reports": [
+            {"title": n["definition"]["title"], "path": path}
+            for n in reviews
+            if (
+                path := artifact(n, "/docs/code-review.md")
+                or artifact(n, "/reports/stage.md")
+            )
+        ],
+        "review": (
+            "changes_requested"
+            if any(n["verdict"] == "changes_requested" for n in reviews)
+            else (
+                "pass"
+                if reviews and all(n["verdict"] == "pass" for n in reviews)
+                else None
+            )
+        ),
+        "diagnostic": diagnostic,
+    }
 
 
 def navigation(store, project):

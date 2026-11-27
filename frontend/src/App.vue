@@ -55,7 +55,7 @@ import ModelActivity from "./components/ModelActivity.vue";
 import LiveCallPreview from "./components/LiveCallPreview.vue";
 import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
-import { stageNames, statusNames } from "./types";
+import { stageNames, statusNames, nodeRunStatus } from "./types";
 import type {
   ProjectDetail,
   RecordData,
@@ -92,6 +92,7 @@ const graph = ref<Graph>(),
   contextPart = ref("output");
 const rawContext = ref(false),
   purgePreview = ref<any>(),
+  runPurgePreview = ref<{ id: string; path: string; exists: boolean }>(),
   purgeMode = ref("records"),
   purgeName = ref("");
 function duration(value: any) {
@@ -225,6 +226,9 @@ const agentCount = computed(
 const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
+const evidence = computed(() => run.value?.evidence);
+const awaitingInput = computed(() => currentStatus.value === "needs_input");
+const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
 function tell(text: string) {
   notice.value = text;
   clearTimeout(toastTimer);
@@ -353,6 +357,33 @@ async function setRunArchived(id: string, archive: boolean) {
     projects.value = await api("/projects");
     if (archive) modal.value = "";
     tell(archive ? "运行已从列表移除" : "运行已恢复到列表");
+  });
+}
+async function previewRunPurge(id: string) {
+  await task("检查待删除运行", async () => {
+    runPurgePreview.value = await api("/runs/" + id + "/purge-preview");
+    modal.value = "purge-run";
+  });
+}
+async function purgeArchivedRun() {
+  const preview = runPurgePreview.value;
+  const projectId = project.value?.id;
+  if (!preview || !projectId) return;
+  await task("永久删除运行", async () => {
+    const result = await post("/runs/" + preview.id + "/purge", {
+      confirm: true,
+      path: preview.path,
+    });
+    runPurgePreview.value = undefined;
+    if (project.value?.id !== projectId) return;
+    modal.value = "archived-runs";
+    detail.value = await api("/projects/" + projectId);
+    await refreshFiles();
+    tell(
+      result.index_updated
+        ? "已永久删除运行及本地文件"
+        : "运行及文件已删除，报告总索引未能刷新",
+    );
   });
 }
 async function refreshRun() {
@@ -678,7 +709,7 @@ function openBudget() {
     max_calls: b.max_calls == null ? null : b.max_calls + 20,
     max_tokens: b.max_tokens == null ? null : b.max_tokens + 200000,
     max_rounds: b.max_rounds,
-    resume: !active.value,
+    resume: !active.value && !awaitingInput.value,
   };
   modal.value = "budget";
 }
@@ -1257,7 +1288,7 @@ watch(
             >
               删除项目</button
             ><button
-              v-if="!projectActive"
+              v-if="!projectActive && !awaitingInput"
               :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
               :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
               @click="start"
@@ -1282,7 +1313,11 @@ watch(
               class="primary"
               @click="modal = 'resume'"
             >
-              <RefreshCw :size="15" />恢复运行 {{ run.run.id.slice(0, 8) }}
+              <RefreshCw :size="15" />{{
+                awaitingInput
+                  ? "补充说明并继续"
+                  : "恢复运行 " + run.run.id.slice(0, 8)
+              }}
             </button>
           </div>
         </div>
@@ -1305,14 +1340,14 @@ watch(
               </option>
             </select></label
           >
-          <span v-if="run"
-            >已完成 {{ completed }} 个阶段 ·
-            {{
-              run.run.data.message ||
-              statusNames[currentStatus] ||
-              currentStatus
-            }}</span
+          <span v-if="run">已执行 {{ completed }} 个节点</span>
+          <button
+            v-if="evidence?.overall"
+            class="small"
+            @click="openFile(evidence.overall!)"
           >
+            <FileText :size="15" />查看运行总报告
+          </button>
           <button
             v-if="projectActive && !active && detail?.recommended_run_id"
             class="small"
@@ -1338,6 +1373,66 @@ watch(
             已移除的运行（{{ detail.archived_runs.length }}）
           </button>
         </div>
+        <section v-if="run && !active" class="run-outcome">
+          <div class="run-outcome-heading">
+            <strong>{{
+              currentStatus === "passed"
+                ? "验收通过 · 已交付"
+                : (statusNames[currentStatus] || currentStatus) + " · 尚未交付"
+            }}</strong>
+            <span
+              v-if="evidence?.review"
+              class="status-chip"
+              :class="evidence.review === 'pass' ? 'passed' : 'review_changes'"
+            >
+              {{ evidence.review === "pass" ? "评审通过" : "评审需修改" }}
+            </span>
+            <span
+              v-if="evidence?.tests"
+              class="status-chip"
+              :class="evidence.tests.passed ? 'passed' : 'tests_failed'"
+            >
+              {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
+            </span>
+          </div>
+          <p>{{ run.run.data.message }}</p>
+          <ul v-if="evidence?.diagnostic?.length">
+            <li v-for="line in evidence.diagnostic" :key="line">
+              <code>{{ line }}</code>
+            </li>
+          </ul>
+          <div class="button-row">
+            <button
+              v-if="evidence?.summary"
+              class="quiet small"
+              @click="openFile(evidence.summary!)"
+            >
+              成果与阶段汇总
+            </button>
+            <button
+              v-if="evidence?.usage"
+              class="quiet small"
+              @click="openFile(evidence.usage!)"
+            >
+              {{ currentStatus === "passed" ? "使用说明" : "候选使用说明" }}
+            </button>
+            <button
+              v-if="evidence?.test_log"
+              class="quiet small"
+              @click="openFile(evidence.test_log!)"
+            >
+              测试原始日志
+            </button>
+            <button
+              v-for="report in evidence?.review_reports"
+              :key="report.path"
+              class="quiet small"
+              @click="openFile(report.path)"
+            >
+              {{ report.title }}报告
+            </button>
+          </div>
+        </section>
         <div class="workspace-tabs">
           <button
             v-for="tab in [
@@ -2020,11 +2115,9 @@ watch(
                 <div class="node-detail-title">
                   <span class="section-eyebrow">{{ node.id }}</span>
                   <h3>{{ node.title }}</h3>
-                  <span
-                    class="status-chip"
-                    :class="stageRun?.data.status || 'pending'"
-                    >{{ statusNames[stageRun?.data.status || "pending"] }}</span
-                  >
+                  <span class="status-chip" :class="stageStatus">{{
+                    statusNames[stageStatus]
+                  }}</span>
                 </div>
                 <template v-if="!graphReadonly"
                   ><label
@@ -2205,9 +2298,7 @@ watch(
                           v-if="stageRun.data.telemetry.missing_reservations"
                         >
                           ·
-                          {{
-                            stageRun.data.telemetry.missing_reservations
-                          }}
+                          {{ stageRun.data.telemetry.missing_reservations }}
                           次历史请求缺少预留明细
                         </template>
                       </span>
@@ -2377,6 +2468,7 @@ watch(
                   cancel: "终止本次运行",
                   "archive-run": "移除当前运行",
                   "archived-runs": "已移除的运行",
+                  "purge-run": "永久删除运行与文件",
                   document: "项目参考资料",
                   folder: "选择本地目录",
                   "project-folder": "选择本地目录",
@@ -2544,7 +2636,7 @@ watch(
                 max="20"
             /></label>
           </div>
-          <label
+          <label v-if="!awaitingInput"
             ><input
               type="checkbox"
               v-model="budgetDraft.resume"
@@ -2802,22 +2894,28 @@ watch(
         </template>
         <template v-if="modal === 'resume'"
           ><p v-if="run">
-            <strong>恢复运行 {{ run.run.id.slice(0, 8) }}</strong
+            <strong
+              >{{ awaitingInput ? "补充说明后继续 " : "恢复运行 "
+              }}{{ run.run.id.slice(0, 8) }}</strong
             ><br />开始
             {{ timeLabel(run.telemetry?.started_at || run.run.created_at) }} ·
             已完成 {{ completed }} 个阶段<br />{{ run.run.data.message }}
           </p>
-          <p>
+          <p v-if="awaitingInput">
+            填写待确认事项后，领航会重新判断如何修复。已完成的阶段和原始验收记录会保留。
+          </p>
+          <p v-else>
             将沿用已确认的拓扑和已完成的阶段。失败或中断的节点会发起新的模型请求，之前的可见输出、耗时和预算记录会保留。
           </p>
           <p class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
           </p>
           <label
-            >本次追加指令（可选）<textarea
-              v-model="instruction"
-              rows="5"
-            /></label
+            >{{
+              awaitingInput
+                ? "待确认事项的答复（必填）"
+                : "本次追加指令（可选）"
+            }}<textarea v-model="instruction" rows="5" /></label
         ></template>
         <template v-if="modal === 'interrupt'"
           ><p>
@@ -2851,7 +2949,27 @@ watch(
             <button :disabled="!!busy" @click="setRunArchived(r.id, false)">
               恢复到列表
             </button>
+            <button
+              :disabled="!!busy"
+              class="quiet danger"
+              @click="previewRunPurge(r.id)"
+            >
+              永久删除…
+            </button>
           </div>
+        </template>
+        <template v-if="modal === 'purge-run' && runPurgePreview">
+          <p>
+            将永久删除运行
+            {{
+              runPurgePreview.id.slice(0, 8)
+            }}
+            的记录及其专用目录。此操作不可恢复。
+          </p>
+          <p class="purge-run-path">
+            <code>{{ runPurgePreview.path }}</code>
+          </p>
+          <p v-if="!runPurgePreview.exists">这个目录在本机已不存在。</p>
         </template>
         <template v-if="modal === 'document'"
           ><label
@@ -3008,10 +3126,17 @@ watch(
         ><button
           v-if="modal === 'resume'"
           class="primary"
-          :disabled="!!busy"
+          :disabled="!!busy || (awaitingInput && !instruction.trim())"
           @click="control('resume')"
         >
           继续运行</button
+        ><button
+          v-if="modal === 'purge-run'"
+          class="danger"
+          :disabled="!!busy"
+          @click="purgeArchivedRun"
+        >
+          永久删除运行与文件</button
         ><button
           v-if="modal === 'interrupt'"
           class="danger"

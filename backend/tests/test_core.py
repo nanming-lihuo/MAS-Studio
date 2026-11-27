@@ -325,6 +325,32 @@ def test_failed_assertion_repairs_code_without_changing_tests(store, tmp_path):
     assert len([r for r in runner.records() if r["data"]["stage_id"] == "fix_2"]) == 1
 
 
+def test_replan_reads_test_log_and_reevaluates_after_clarification(store, tmp_path):
+    class AwaitAnswer(FixtureRunner):
+        def operator(self, stage):
+            return "+" if stage.startswith("fix_") else "-"
+
+        async def model(self, record, system, prompt):
+            if record["data"]["stage_id"] == "replan_2":
+                assert "AssertionError:" in prompt
+                if "Confirmed addition" not in prompt:
+                    return {
+                        "action": "needs_input",
+                        "reason": "Confirm expected operation",
+                    }
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, AwaitAnswer)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "needs_input"
+    first_report = (runner.root / "report.md").read_text(encoding="utf-8")
+    assert "测试验收未通过" in first_report and "真实测试日志" in first_report
+    runner.update(status="queued", instruction="Confirmed addition", input_revision=1)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    assert runner.latest()["replan_2"]["data"]["attempt"] == 2
+
+
 def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_path):
     class MalformedFirst(FixtureRunner):
         attempts = 0

@@ -525,12 +525,16 @@ summary {
   background: #eff0fe;
 }
 .status-chip.passed,
+.status-chip.tests_passed,
+.status-chip.review_passed,
 .status-chip.completed,
 .status-chip.ready {
   color: #309b7c;
   background: #eaf7f1;
 }
 .status-chip.failed,
+.status-chip.tests_failed,
+.status-chip.review_changes,
 .status-chip.interrupted,
 .status-chip.budget_exhausted,
 .status-chip.limit_reached {
@@ -1228,10 +1232,14 @@ summary {
   box-shadow: 0 0 0 3px #7381ea15;
 }
 .node-dot.passed,
+.node-dot.tests_passed,
+.node-dot.review_passed,
 .node-dot.completed {
   background: #5bb699;
 }
 .node-dot.failed,
+.node-dot.tests_failed,
+.node-dot.review_changes,
 .node-dot.interrupted {
   background: #e19aa1;
 }
@@ -3164,6 +3172,25 @@ summary {
   width: auto;
   max-width: 100%;
   padding: 4px 8px;
+}
+.run-outcome {
+  border-bottom: 1px solid #dfe5f1;
+  padding: 12px 24px;
+  color: #566582;
+  font-size: 12px;
+}
+.run-outcome-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.run-outcome p,
+.run-outcome ul {
+  margin: 6px 0;
+}
+.purge-run-path {
+  overflow-wrap: anywhere;
 }
 .history-item[aria-pressed="true"] {
   background: #edf1ff;
