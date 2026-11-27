@@ -1120,6 +1120,13 @@ summary {
   font-size: 10px;
   padding: 7px 9px;
 }
+.graph-round-picker {
+  margin: 0;
+}
+.graph-round-picker select {
+  padding: 6px 9px;
+  font-size: 11px;
+}
 .approval-state {
   font-size: 10px;
   color: #acb3c5;
@@ -3180,8 +3187,13 @@ summary {
   gap: 6px;
 }
 .run-outcome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   border-bottom: 1px solid #dfe5f1;
-  padding: 12px 24px;
+  padding: 7px 24px;
   color: #566582;
   font-size: 12px;
 }
@@ -3191,9 +3203,9 @@ summary {
   flex-wrap: wrap;
   gap: 8px;
 }
-.run-outcome p,
-.run-outcome ul {
-  margin: 6px 0;
+.run-diagnostic-message,
+.run-diagnostic-lines code {
+  overflow-wrap: anywhere;
 }
 .purge-run-path {
   overflow-wrap: anywhere;
