@@ -425,7 +425,12 @@ class Runner:
                     [project["delivery_entry"], project["delivery_outputs"]],
                     ensure_ascii=False,
                 )
-                + "\n入口须无需交互，运行后生成上述新文件。"
+                + "\n入口须无需交互，运行后生成上述新文件。请勿把必交产物直接放进 files 源码映射。"
+            )
+        if definition.get("removable_outputs") and record["data"]["round"] > 1:
+            parts.append(
+                "可在最终 JSON 的 delete_files 中显式删除以下同名成果。若无需写文件，files 返回空对象；保留其他现有文件。允许删除的路径："
+                + json.dumps(definition["removable_outputs"], ensure_ascii=False)
             )
         if data.get("instruction"):
             parts.append("本轮追加指令（注意适用范围）：\n" + data["instruction"])
@@ -866,7 +871,7 @@ class Runner:
                                     or value.get("summary", "需求存在歧义")
                                 )
                             )
-                        validate_files(value.get("files"))
+                        self.stage_deletions(definition, record["data"]["round"], value)
                         break
                     except ProviderFailure:
                         raise
@@ -884,8 +889,12 @@ class Runner:
                             + "。只纠正输出格式和当前阶段交付，返回完整合法 JSON、非空 files 和 summary；不要仅复述计划或返回空文件。"
                         )
                 files = value["files"]
+                deletions = self.stage_deletions(
+                    definition, record["data"]["round"], value
+                )
                 if kind == "implementation":
-                    self.validate_implementation_files(definition, files)
+                    if files:
+                        self.validate_implementation_files(definition, files)
                 for path, content in files.items():
                     if any(
                         secret and secret in content
@@ -942,7 +951,7 @@ class Runner:
                     if kind == "implementation"
                     or not p.startswith(("docs/", "assets/"))
                 }
-                if products:
+                if products or deletions:
                     async with self.write_lock:
                         import difflib
 
@@ -972,11 +981,45 @@ class Runner:
                                         "diff": diff[:100000],
                                     }
                                 )
-                        write_batch(self.work, products)
+                        targets = [
+                            (name, safe_path(self.work, name)) for name in deletions
+                        ]
+                        project_work = root_for(self.project) / "workspace"
+                        if any(
+                            safe_path(project_work, name).exists() for name in deletions
+                        ):
+                            raise DomainError(
+                                "需要用户确认：项目工作目录出现同名成果文件，请先处理冲突"
+                            )
+                        if any(
+                            not target.is_file() or target != self.work.resolve() / name
+                            for name, target in targets
+                        ):
+                            raise DomainError("只允许删除本轮候选中的普通成果文件")
+                        if products:
+                            write_batch(self.work, products)
+                        for name, target in targets:
+                            old = target.read_text(encoding="utf-8", errors="replace")
+                            target.unlink()
+                            diff = "".join(
+                                difflib.unified_diff(
+                                    old.splitlines(True),
+                                    [],
+                                    fromfile="a/" + name,
+                                    tofile="/dev/null",
+                                )
+                            )
+                            changes.append(
+                                {
+                                    "path": name,
+                                    "status": "deleted",
+                                    "diff": diff[:100000],
+                                }
+                            )
                         self.store.patch(record["id"], {"file_changes": changes})
                         self.event(
                             "files.written",
-                            "已实际写入 " + str(len(changes)) + " 个变更文件",
+                            "已记录 " + str(len(changes)) + " 个文件变更",
                             record["id"],
                         )
                 if value.get("requirements") and kind == "requirements":
@@ -1135,6 +1178,34 @@ class Runner:
             ]
         self.artifact(record, "reports/stage.md", "\n\n".join(lines))
 
+    def stage_deletions(self, definition, round_number, value):
+        files, deletions = value.get("files"), value.get("delete_files", [])
+        if not isinstance(deletions, list) or not all(
+            isinstance(name, str) for name in deletions
+        ):
+            raise DomainError("delete_files 须为相对路径列表")
+        if files != {} or not deletions:
+            validate_files(files)
+        if deletions and (
+            round_number < 2 or definition.get("id") != f"fix_{round_number}"
+        ):
+            raise DomainError("只有平台安排的返工节点可以删除已授权成果文件")
+        allowed = set(definition.get("removable_outputs", [])) & set(
+            self.project["data"].get("delivery_outputs", [])
+        )
+        owned = definition.get("owned_files", [])
+        if owned:
+            allowed.intersection_update(owned)
+        folded = {name.casefold() for name in files}
+        if len(deletions) != len(set(deletions)) or any(
+            name not in allowed
+            or name.casefold() in folded
+            or name.casefold().startswith(("tests/", "src/test/", "docs/"))
+            for name in deletions
+        ):
+            raise DomainError("仅允许修复节点显式删除已授权的同名成果文件")
+        return deletions
+
     async def repair(self):
         data = self.data()
         graph = data["graph"]
@@ -1260,6 +1331,8 @@ class Runner:
                     prompt = "根据真实证据决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
                     if can_review_candidate:
                         prompt += "当前冻结候选已有通过的测试。如果新增证据足以复审，且没有需要先改代码的缺陷，选择 action=review_candidate。在原候选上复审和沿用同版通过的测试。用户已经明确允许暂缓的独立范围按约定记录。\n"
+                    if self.data().get("delivery_check", {}).get("candidate_conflicts"):
+                        prompt += "若冲突仅来自候选副本中的同名成果，选择 repair_code，修复节点可显式删除这些结果文件并重新验收。\n"
                     if guidance:
                         prompt += "\n用户追加的说明：\n" + guidance + "\n"
                     try:
@@ -1330,10 +1403,16 @@ class Runner:
                         "challenge"
                         if decision.get("mode") == "challenge"
                         and graph.get("complexity") == "complex"
+                        and not self.data()
+                        .get("delivery_check", {})
+                        .get("candidate_conflicts")
                         else "single"
                     ),
                     "fix_evidence": evidence,
                     "owned_files": [],
+                    "removable_outputs": self.data()
+                    .get("delivery_check", {})
+                    .get("candidate_conflicts", []),
                 }
                 if not review_only:
                     f = self.ensure_node(fix, round)
@@ -1380,7 +1459,9 @@ class Runner:
                         and tests[-1]["data"].get("code_version")
                         == self.data()["candidate_version"]
                     ):
-                        if await self.deliver():
+                        if await self.deliver() or self.data().get(
+                            "delivery_check", {}
+                        ).get("workspace_conflicts"):
                             return
                     continue
                 test_node = next(
@@ -1411,7 +1492,9 @@ class Runner:
                 and tests[-1]["data"].get("code_version")
                 == self.data()["candidate_version"]
             ):
-                if await self.deliver():
+                if await self.deliver() or self.data().get("delivery_check", {}).get(
+                    "workspace_conflicts"
+                ):
                     return
         self.update(
             status="limit_reached",
@@ -1513,27 +1596,39 @@ class Runner:
         data = self.data()
         version = data["candidate_version"]
         frozen = Path(data["candidate_snapshot"])
-        dest = root / "versions" / version
-        if not dest.exists():
-            self.copy_candidate_suite(frozen, dest)
-        self.store.create(
-            "version",
-            {
-                "hash": version,
-                "path": str(dest),
-                "run_id": self.id,
-                "changes": diff_files(root / "workspace", dest),
-            },
-            project_id=self.project["id"],
-            parent_id=self.id,
-        )
+        snapshot_id = "run-" + self.id
+        dest = root / "versions" / snapshot_id
+        dest.parent.mkdir(exist_ok=True)
+        with TemporaryDirectory(prefix=".publish-", dir=dest.parent) as temporary:
+            staged = Path(temporary) / "snapshot"
+            self.copy_candidate_suite(frozen, staged)
+            snapshot_hash = workspace_hash(staged)
+            if not dest.exists():
+                staged.rename(dest)
+            elif workspace_hash(dest) != snapshot_hash:
+                raise DomainError("交付快照已存在且内容不同，无法覆盖")
+        if not self.store.list("version", parent_id=self.id, limit=1):
+            self.store.create(
+                "version",
+                {
+                    "hash": version,
+                    "delivery_snapshot_id": snapshot_id,
+                    "delivery_snapshot_sha256": snapshot_hash,
+                    "path": str(dest),
+                    "run_id": self.id,
+                    "changes": diff_files(root / "workspace", dest),
+                },
+                project_id=self.project["id"],
+                parent_id=self.id,
+            )
         # Only a passing candidate becomes the editable project baseline.
         root.joinpath("workspace").mkdir(exist_ok=True)
-        self.copy_candidate_suite(frozen, root / "workspace")
+        copy_text(dest, root / "workspace")
         self.store.patch(
             self.project["id"],
             {
                 "current_version": version,
+                "current_delivery_id": snapshot_id,
                 "status": "ready",
                 "dirty": False,
                 "workspace_hash": workspace_hash(root / "workspace"),
@@ -1541,6 +1636,8 @@ class Runner:
         )
         self.update(
             status="passed",
+            delivery_snapshot_id=snapshot_id,
+            delivery_snapshot_sha256=snapshot_hash,
             message="当前候选版本通过全部评审和真实测试",
             finished_at=now(),
         )

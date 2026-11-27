@@ -1177,15 +1177,20 @@ async def revise(id: str, body: dict):
         }
     )
     data = {k: v for k, v in p["data"].items() if k in ProjectInput.model_fields}
+    delivery_dir = (
+        root_for(p)
+        / "versions"
+        / (p["data"].get("current_delivery_id") or p["data"]["current_version"])
+    )
+    if p["data"].get("current_delivery_id") and not delivery_dir.is_dir():
+        raise DomainError("当前交付快照已缺失，无法从该版本创建修改", 409)
     data.update(
         name=f["name"],
         task=(
             p["data"]["task"] + "\n\n本轮修改（优先于旧需求冲突描述）：\n" + feedback
         )[-30000:],
         source_directory=str(
-            (root_for(p) / "versions" / p["data"]["current_version"])
-            if (root_for(p) / "versions" / p["data"]["current_version"]).is_dir()
-            else root_for(p) / "workspace"
+            delivery_dir if delivery_dir.is_dir() else root_for(p) / "workspace"
         ),
         output_directory=str(root_for(store.get(f["id"])) / "iterations" / uid()),
     )

@@ -28,14 +28,19 @@ class LogLimitExceeded(DomainError):
         super().__init__("执行日志超过 2 MB 上限")
 
 
-def execution_manifest(work, permitted=()):
+def execution_manifest(work, permitted=(), protected=None):
     """Track files outside tool caches and explicitly designated output paths."""
     entries = {}
     root = work.resolve()
+    cache_parents = {
+        parent.as_posix() for name in (protected or {}) for parent in Path(name).parents
+    }
     for directory, folders, files in os.walk(work, followlinks=False):
         for name in folders[:]:
             path = Path(directory) / name
-            if name.casefold() in IGNORE:
+            key = path.relative_to(work).as_posix()
+            cache_name = name if protected is None else name.casefold()
+            if cache_name in IGNORE and key not in cache_parents:
                 folders.remove(name)
             elif path.is_symlink() or not path.resolve().is_relative_to(root):
                 entries[path.relative_to(work).as_posix()] = ("link",)
@@ -43,7 +48,11 @@ def execution_manifest(work, permitted=()):
         for name in files:
             path = Path(directory) / name
             relative = path.relative_to(work).as_posix()
-            if relative in permitted:
+            if (
+                protected is not None
+                and relative in permitted
+                and relative not in protected
+            ):
                 continue
             if path.is_symlink() or not path.is_file():
                 entries[relative] = ("nonregular",)
@@ -409,7 +418,7 @@ async def execute(
         logs.append(log)
         codes.append(code)
         if protect_workspace:
-            after = execution_manifest(work, permitted_outputs)
+            after = execution_manifest(work, permitted_outputs, protected=before)
             integrity_changes = sorted(
                 path
                 for path in before.keys() | after.keys()
