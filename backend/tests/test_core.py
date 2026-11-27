@@ -298,7 +298,7 @@ def test_workflow_delivers_documents_and_real_test_evidence(store, tmp_path):
         c["path"] == "service.py" and c["status"] == "added" and "def add" in c["diff"]
         for c in implementation["file_changes"]
     )
-    assert any("/docs/" in d["path"] for d in implementation["context_documents"])
+    assert not implementation.get("context_documents")
     command = next(
         e["data"]["command"]
         for e in store.events(runner.id)
@@ -406,8 +406,6 @@ def test_review_only_round_keeps_candidate_and_passing_test_evidence(store, tmp_
             if record["data"]["stage_id"] == "review":
                 value["verdict"] = "changes_requested"
                 value["issues"] = [{"file": "service.py"}]
-            if record["data"]["stage_id"] == "review_r2":
-                assert "冻结候选源码 service.py" in prompt
             return value
 
     runner = build_runner(store, tmp_path, NeedsReview)
@@ -420,6 +418,54 @@ def test_review_only_round_keeps_candidate_and_passing_test_evidence(store, tmp_
     assert "fix_2" not in runner.latest() and "retest_2" not in runner.latest()
     report = (runner.root / "report.md").read_text(encoding="utf-8")
     assert "代码评审要求修改。" not in report
+
+
+def test_node_reads_only_requested_snapshot_file_and_skill(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    (runner.work / "service.py").write_text("FROZEN_FILE_MARKER", encoding="utf-8")
+    (runner.work / "unrelated.py").write_text("UNRELATED_FILE_MARKER", encoding="utf-8")
+    runner.seal("resources")
+    (runner.work / "service.py").write_text("MUTABLE_FILE_MARKER", encoding="utf-8")
+    runner.update(
+        skill_snapshot=[
+            {
+                "id": "review-fixture",
+                "name": "Review evidence",
+                "roles": ["review"],
+                "version": "v1",
+                "content": "SKILL_BODY_MARKER",
+            }
+        ]
+    )
+    node = runner.new_node({"id": "review", "kind": "review"})
+    requests = []
+
+    async def generate(_provider, _model, _system, prompt, *_args, **_kwargs):
+        requests.append(prompt)
+        if len(requests) == 1:
+            return {
+                "call_id": "call-1",
+                "text": '{"read":[{"ref":"file:service.py"},{"ref":"skill:review-fixture"},{"ref":"file:../outside.py"}]}',
+            }
+        return {"call_id": "call-2", "text": '{"summary":"reviewed"}'}
+
+    runner.providers.generate = generate
+    assert asyncio.run(Runner.model(runner, node, "", "Review")) == {
+        "summary": "reviewed"
+    }
+    assert (
+        "FROZEN_FILE_MARKER" not in requests[0]
+        and "SKILL_BODY_MARKER" not in requests[0]
+    )
+    assert "FROZEN_FILE_MARKER" in requests[1] and "SKILL_BODY_MARKER" in requests[1]
+    assert (
+        "MUTABLE_FILE_MARKER" not in requests[1]
+        and "UNRELATED_FILE_MARKER" not in requests[1]
+    )
+    assert "不在允许范围" in requests[1]
+    data = store.get(node["id"])["data"]
+    assert [x["ref"] for x in data["context_documents"]] == ["file:service.py"]
+    assert [x["id"] for x in data["skill_refs"]] == ["review-fixture"]
 
 
 def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_path):

@@ -2555,9 +2555,14 @@ watch(
                     </p>
                   </details>
                   <details v-if="stageRun.data.context_documents?.length">
-                    <summary>已读取过程文档</summary>
+                    <summary>已读取的资料与文件</summary>
                     <p v-for="d in stageRun.data.context_documents">
                       {{ d.path }} · {{ d.characters }} 字符
+                      {{
+                        d.offset
+                          ? " · 从第 " + (d.offset + 1) + " 字符开始"
+                          : ""
+                      }}
                       {{ d.truncated ? "（截取）" : "" }}
                     </p>
                   </details>
