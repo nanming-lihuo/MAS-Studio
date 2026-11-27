@@ -1,0 +1,107 @@
+"""Readable file navigation over existing, provenance-preserving physical paths."""
+
+from pathlib import Path
+from .files import root_for
+
+
+def navigation(store, project):
+    runs = list(reversed(store.list("run", project_id=project["id"], limit=1000)))
+    run_names = {r["id"]: f"运行 {i+1} · {r['id'][:6]}" for i, r in enumerate(runs)}
+    nodes = {
+        r["id"]: r["data"]
+        for r in store.list("node", project_id=project["id"], limit=10000)
+    }
+
+    def describe(path):
+        parts = path.split("/")
+        name = parts[-1]
+        category = "history"
+        display = "项目配置与其他/" + path
+        report_type = None
+        if path == "reports/index.md":
+            category = "reports"
+            display = "报告中心/报告总索引.md"
+            report_type = "index"
+        elif parts[0] == "workspace":
+            relative = "/".join(parts[1:])
+            head = parts[1] if len(parts) > 1 else ""
+            if head in ("tests", "test", "__tests__"):
+                category = "tests"
+                display = "测试与执行证据/交付测试/" + relative
+            elif head in ("docs", "doc"):
+                category = "documents"
+                display = "设计与过程文档/交付文档/" + relative
+            else:
+                category = "code"
+                display = "交付代码与使用说明/" + relative
+        elif parts[0] == "runs" and len(parts) > 2:
+            run = run_names.get(parts[1], "运行 · " + parts[1][:6])
+            if len(parts) == 3 and name == "report.md":
+                category = "reports"
+                display = f"报告中心/{run}/总体报告.md"
+                report_type = "overall"
+            elif len(parts) > 5 and parts[2] == "artifacts":
+                node = nodes.get(parts[3], {})
+                definition = node.get("definition", {})
+                stage = f"第{node.get('round',1)}轮 · {definition.get('title',parts[3][:6])} · {parts[3][:6]}"
+                attempt = parts[4].replace("attempt-", "尝试 ")
+                suffix = "/".join(parts[5:])
+                if suffix == "reports/stage.md":
+                    category = "reports"
+                    display = f"报告中心/{run}/{stage}/{attempt} · 阶段报告.md"
+                    report_type = "stage"
+                elif suffix.startswith("logs/") or definition.get("kind") == "tests":
+                    category = "tests"
+                    display = f"测试与执行证据/{run}/{stage}/{attempt}/{suffix}"
+                else:
+                    category = "documents"
+                    display = f"设计与过程文档/{run}/{stage}/{attempt}/{suffix}"
+            else:
+                display = f"执行历史与配置/{run}/" + "/".join(parts[2:])
+        elif parts[0] == "inputs":
+            category = "documents"
+            display = "设计与过程文档/导入原文/" + "/".join(parts[1:])
+        elif name == "report.md":
+            category = "reports"
+            display = "报告中心/历史报告/" + path
+            report_type = "overall"
+        return {
+            "category": category,
+            "display_path": display,
+            "report_type": report_type,
+        }
+
+    return describe
+
+
+def write_report_index(store, project):
+    root = root_for(project)
+    folder = root / "reports"
+    folder.mkdir(exist_ok=True)
+    lines = [
+        "# 项目报告总索引",
+        "本页链接到实际生成的总体报告、阶段报告及其执行证据。未生成报告的阶段不记为完成。",
+        "代码与测试在 `workspace/`，运行报告及历史证据在 `runs/`；此索引不移动或覆盖历史产物。",
+    ]
+    for run in store.list("run", project_id=project["id"], limit=1000):
+        rid = run["id"]
+        d = run["data"]
+        total = root / "runs" / rid / "report.md"
+        lines.append(f"## 运行 {rid} · {d.get('status','unknown')}")
+        if total.is_file():
+            lines.append(f"[总体报告](../runs/{rid}/report.md)")
+        else:
+            lines.append("总体报告尚未生成。")
+        for node in reversed(store.list("node", parent_id=rid, limit=1000)):
+            n = node["data"]
+            if n.get("member_of"):
+                continue
+            for path in n.get("artifacts", []):
+                if path.endswith("/reports/stage.md") and (root / path).is_file():
+                    attempt = next(
+                        (p for p in path.split("/") if p.startswith("attempt-")), ""
+                    )
+                    lines.append(
+                        f"- [{n['definition']['title']} · 第{n.get('round',1)}轮 · {attempt}](../{path}) · {n.get('status','unknown')}"
+                    )
+    (folder / "index.md").write_text("\n\n".join(lines) + "\n", encoding="utf-8")

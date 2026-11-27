@@ -1,0 +1,620 @@
+"""Server-side provider registry and protocol-correct visible streaming adapters."""
+
+import asyncio
+import json
+import re
+import time
+from contextvars import ContextVar
+from pathlib import Path
+from urllib.parse import urlparse
+
+import aiohttp
+from dotenv import dotenv_values
+from .config import DEMO, DomainError
+from .security import protect, reveal, redact
+from .store import now
+from .model_options import validate_effort, request_parameters
+
+operation_context = ContextVar("mas_assistant_operation", default=None)
+image_context = ContextVar("mas_assistant_images", default=None)
+
+
+class ProviderFailure(DomainError):
+    pass
+
+
+def public(record):
+    result = {**record, "data": dict(record["data"])}
+    secret = result["data"].pop("secret", "")
+    result["data"]["has_key"] = bool(secret)
+    result["data"]["key_mask"] = "•••••••• 已保存" if secret else "未配置"
+    return result
+
+
+class Providers:
+    def __init__(self, store):
+        self.store = store
+
+    def import_legacy(self):
+        if self.store.list("provider"):
+            return
+        env = dotenv_values(DEMO / ".env")
+        profiles = []
+        if env.get("API_KEY"):
+            profiles.append(
+                {
+                    "id": "sensenova",
+                    "name": "SenseNova",
+                    "base_url": env.get("BASE_URL", ""),
+                    "protocol": "chat",
+                    "model": env.get("MODEL", "sensenova-6.8-flash-lite"),
+                    "api_key": env["API_KEY"],
+                    "fallback_model": env.get("FALLBACK_MODEL", ""),
+                    "enabled": True,
+                    "stream": True,
+                }
+            )
+        path = DEMO / ".providers.json"
+        if path.exists():
+            profiles += json.loads(path.read_text(encoding="utf-8")).get("profiles", [])
+        profiles.append(
+            {
+                "id": "gemini",
+                "name": "Gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "protocol": "gemini",
+                "model": "",
+                "api_key": "",
+                "enabled": False,
+                "stream": True,
+            }
+        )
+        ids = set()
+        for p in profiles:
+            if p["id"] in ids:
+                continue
+            ids.add(p["id"])
+            key = p.pop("api_key", "")
+            p["secret"] = protect(key) if key else ""
+            self.store.create("provider", p, id=p["id"])
+        default = "sharesai" if "sharesai" in ids else next(iter(ids), "")
+        self.store.create("settings", {"default_provider": default}, id="settings")
+
+    def save(self, id, data, version=None):
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", id):
+            raise DomainError("供应商标识不合法")
+        base_url = data.get("base_url", "")
+        if not isinstance(base_url, str) or base_url.count("://") != 1:
+            raise DomainError("请填写正确服务地址，不要重复 http:// 或 https://")
+        parsed = urlparse(base_url)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+        ):
+            raise DomainError("需要不含凭证和查询参数的 HTTP(S) 服务地址")
+        if parsed.scheme == "http" and parsed.hostname not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            raise DomainError("远程 API 必须使用 HTTPS，本机网关可使用 HTTP")
+        if data.get("protocol") not in {"chat", "responses", "gemini"}:
+            raise DomainError("协议不受支持")
+        old = None
+        try:
+            old = self.store.get(id, "provider")
+        except DomainError:
+            pass
+        if old and old["data"].get("deleted"):
+            raise DomainError("该供应商已删除，请新建其他配置标识", 409)
+        allowed = {
+            k: data[k]
+            for k in (
+                "name",
+                "base_url",
+                "protocol",
+                "model",
+                "fallback_id",
+                "fallback_model",
+                "enabled",
+                "stream",
+                "reasoning_effort",
+            )
+            if k in data
+        }
+        allowed["base_url"] = allowed["base_url"].rstrip("/")
+        allowed["reasoning_effort"] = validate_effort(
+            data.get("reasoning_effort") or "auto"
+        )
+        if allowed.get("model"):
+            request_parameters(
+                allowed["protocol"], allowed["model"], allowed["reasoning_effort"]
+            )
+        if (
+            old
+            and old["data"].get("base_url") == allowed["base_url"]
+            and old["data"].get("protocol") == allowed["protocol"]
+            and not data.get("api_key")
+        ):
+            for field in ("model_catalog", "models_fetched_at"):
+                if field in old["data"]:
+                    allowed[field] = old["data"][field]
+        key = data.get("api_key", "")
+        allowed["secret"] = (
+            protect(key) if key else (old["data"].get("secret", "") if old else "")
+        )
+        if data.get("clear_key"):
+            allowed["secret"] = ""
+        record = (
+            self.store.update(
+                id, allowed, version if version is not None else old["version"]
+            )
+            if old
+            else self.store.create("provider", allowed, id=id)
+        )
+        return public(record)
+
+    def default(self):
+        return self.store.get("settings")["data"].get("default_provider", "")
+
+    def secrets(self):
+        result = []
+        for r in self.store.list("provider"):
+            try:
+                result.append(reveal(r["data"].get("secret", "")))
+            except Exception:
+                pass
+        try:
+            result.append(
+                reveal(self.store.get("database_settings")["data"].get("secret", ""))
+            )
+        except Exception:
+            pass
+        return result
+
+    @staticmethod
+    def endpoint(p, operation="generate"):
+        base = p["base_url"].rstrip("/")
+        if p["protocol"] == "gemini":
+            return (
+                base + "/models"
+                if operation == "models"
+                else base + "/models/" + p["model"] + ":streamGenerateContent?alt=sse"
+            )
+        base = re.sub(r"/(?:chat/completions|responses)$", "", base)
+        if not base.endswith("/v1"):
+            base += "/v1"
+        return base + (
+            "/models"
+            if operation == "models"
+            else "/responses" if p["protocol"] == "responses" else "/chat/completions"
+        )
+
+    async def models(self, id, refresh=True):
+        p = self.store.get(id, "provider")["data"]
+        if p.get("deleted"):
+            raise DomainError("供应商已删除，请重新选择", 404)
+        if not refresh and p.get("model_catalog"):
+            return p["model_catalog"]
+        key = reveal(p.get("secret", ""))
+        if not key:
+            raise DomainError("请先保存 API 密钥")
+        headers = (
+            {"x-goog-api-key": key}
+            if p["protocol"] == "gemini"
+            else {"Authorization": "Bearer " + key}
+        )
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=30)
+            ) as client:
+                async with client.get(
+                    self.endpoint(p, "models"), headers=headers
+                ) as response:
+                    if response.status != 200:
+                        raise ProviderFailure(
+                            f"模型列表请求返回 HTTP {response.status}", 502
+                        )
+                    payload = await response.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise ProviderFailure("模型列表连接失败或超时", 502) from None
+        items = payload.get("data", payload.get("models", []))
+        models = sorted(
+            set(
+                i.get("id", i.get("name", "")).removeprefix("models/")
+                for i in items
+                if isinstance(i, dict)
+                and isinstance(i.get("id", i.get("name")), str)
+                and i.get("id", i.get("name"))
+            )
+        )
+        self.store.patch(id, {"model_catalog": models, "models_fetched_at": now()})
+        return models
+
+    async def generate(
+        self,
+        provider_id,
+        model,
+        system,
+        prompt,
+        project_id=None,
+        run_id=None,
+        node_id=None,
+        max_output=8192,
+        reasoning_effort=None,
+    ):
+        visited = set()
+        last_error = None
+        while provider_id and provider_id not in visited and len(visited) < 3:
+            visited.add(provider_id)
+            p = dict(self.store.get(provider_id, "provider")["data"])
+            p["reasoning_effort"] = (
+                reasoning_effort or p.get("reasoning_effort") or "auto"
+            )
+            if not p.get("enabled", True) or not p.get("secret"):
+                last_error = ProviderFailure("供应商未启用或未配置密钥", 502)
+            else:
+                p["model"] = model or p.get("model", "")
+                if not p["model"]:
+                    raise ProviderFailure("请先选择模型", 422)
+                for attempt in range(2):
+                    try:
+                        return await self._call(
+                            provider_id,
+                            p,
+                            system,
+                            prompt,
+                            project_id,
+                            run_id,
+                            node_id,
+                            max_output,
+                        )
+                    except ProviderFailure as e:
+                        last_error = e
+                        if (
+                            "输出达到上限" in e.message
+                            and p.get("fallback_model")
+                            and p["model"] != p["fallback_model"]
+                        ):
+                            p["model"] = p["fallback_model"]
+                            continue
+                        if (
+                            any(
+                                c in e.message
+                                for c in ("429", "502", "503", "504", "超时", "连接")
+                            )
+                            and attempt == 0
+                        ):
+                            await asyncio.sleep(2)
+                            continue
+                        break
+            if run_id:
+                self.store.event(
+                    run_id,
+                    "provider.error",
+                    {"provider": provider_id, "message": str(last_error)},
+                    node_id,
+                )
+            provider_id = p.get("fallback_id")
+            model = None
+        raise last_error or ProviderFailure("没有可用的模型配置", 502)
+
+    async def _call(
+        self, id, p, system, prompt, project_id, run_id, node_id, max_output
+    ):
+        run_id = run_id or operation_context.get()
+        images = image_context.get() or []
+        node_attempt = (
+            self.store.get(node_id, "node")["data"].get("attempt", 0)
+            if node_id
+            else None
+        )
+        key = reveal(p["secret"])
+        protocol = p["protocol"]
+        stream = p.get("stream", True)
+        parameters = request_parameters(
+            protocol, p["model"], p.get("reasoning_effort", "auto")
+        )
+        # UTF-8 bytes bound ordinary byte-level tokenization more conservatively than chars/3,
+        # especially for Chinese requirements. Actual supplier usage replaces the reservation.
+        reservation = (
+            max_output
+            + len((system + prompt).encode("utf-8"))
+            + 128
+            + 16000 * len(images)
+        )
+        if run_id:
+            self.store.reserve_call(run_id, reservation)
+        system, prompt = redact(system, self.secrets()), redact(prompt, self.secrets())
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        call = self.store.create(
+            "call",
+            {
+                "provider_id": id,
+                "model": p["model"],
+                "protocol": protocol,
+                "messages": messages,
+                "status": "running",
+                "output": "",
+                "usage": {},
+                "usage_known": False,
+                "reservation_tokens": reservation,
+                "started_at": now(),
+                "node_id": node_id,
+                "node_attempt": node_attempt,
+                "reasoning_effort": p.get("reasoning_effort", "auto"),
+                "request_parameters": parameters,
+                "image_attachments": [
+                    {"id": i["id"], "mime": i["mime"]} for i in images
+                ],
+            },
+            project_id=project_id,
+            parent_id=run_id or project_id,
+        )
+        call_id = call["id"]
+        started = time.monotonic()
+        text = ""
+        usage = {}
+        finished = False
+        last_flush = 0
+        if run_id:
+            self.store.event(
+                run_id,
+                "call.started",
+                {"call_id": call_id, "provider_id": id, "model": p["model"]},
+                node_id,
+            )
+        if protocol == "responses":
+            body = {
+                "model": p["model"],
+                "instructions": system,
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": prompt}],
+                    }
+                ],
+                "stream": stream,
+                "store": False,
+                "max_output_tokens": max_output,
+            }
+        elif protocol == "gemini":
+            body = {
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"maxOutputTokens": max_output},
+            }
+            stream = True
+        else:
+            body = {
+                "model": p["model"],
+                "messages": messages,
+                "stream": stream,
+                "max_tokens": max_output,
+            }
+            if stream:
+                body["stream_options"] = {"include_usage": True}
+        if protocol == "gemini":
+            body["generationConfig"].update(parameters)
+        else:
+            body.update(parameters)
+        if images:
+            if protocol == "responses":
+                body["input"][0]["content"].extend(
+                    {
+                        "type": "input_image",
+                        "image_url": "data:" + i["mime"] + ";base64," + i["data"],
+                    }
+                    for i in images
+                )
+            elif protocol == "gemini":
+                body["contents"][0]["parts"].extend(
+                    {"inlineData": {"mimeType": i["mime"], "data": i["data"]}}
+                    for i in images
+                )
+            else:
+                body["messages"] = [
+                    messages[0],
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": prompt}]
+                        + [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:" + i["mime"] + ";base64," + i["data"]
+                                },
+                            }
+                            for i in images
+                        ],
+                    },
+                ]
+        headers = (
+            {"x-goog-api-key": key}
+            if protocol == "gemini"
+            else {"Authorization": "Bearer " + key}
+        )
+
+        def flush(force=False):
+            nonlocal last_flush
+            if force or time.monotonic() - last_flush > 0.4:
+                clean = redact(text, self.secrets())
+                self.store.patch(call_id, {"output": clean, "characters": len(text)})
+                if run_id:
+                    self.store.event(
+                        run_id,
+                        "call.delta",
+                        {
+                            "call_id": call_id,
+                            "characters": len(text),
+                            "preview": clean[-400:],
+                        },
+                        node_id,
+                    )
+                last_flush = time.monotonic()
+
+        def consume(value):
+            nonlocal text, usage, finished
+            if protocol == "responses":
+                kind = value.get("type", "")
+                if kind == "response.output_text.delta":
+                    text += value.get("delta", "")
+                if kind in {"response.failed", "response.incomplete", "error"}:
+                    raise ProviderFailure("模型输出达到上限或服务未完成响应", 502)
+                response = value.get("response", value)
+                if kind == "response.completed" or (not kind and "output" in value):
+                    if not text:
+                        text = "".join(
+                            part.get("text", "")
+                            for item in response.get("output", [])
+                            if item.get("type") == "message"
+                            for part in item.get("content", [])
+                            if part.get("type") == "output_text"
+                        )
+                    usage = response.get("usage", {})
+                    finished = response.get("status", "completed") == "completed"
+            elif protocol == "gemini":
+                for candidate in value.get("candidates", []):
+                    text += "".join(
+                        part.get("text", "")
+                        for part in candidate.get("content", {}).get("parts", [])
+                        if not part.get("thought")
+                    )
+                    if candidate.get("finishReason") == "MAX_TOKENS":
+                        raise ProviderFailure("模型输出达到上限", 502)
+                    if candidate.get("finishReason"):
+                        finished = True
+                usage = value.get("usageMetadata", usage)
+            else:
+                usage = value.get("usage") or usage
+                for choice in value.get("choices", []):
+                    content = (choice.get("delta") or choice.get("message") or {}).get(
+                        "content"
+                    )
+                    if isinstance(content, str):
+                        text += content
+                    if choice.get("finish_reason") == "length":
+                        raise ProviderFailure("模型输出达到上限", 502)
+                    if choice.get("finish_reason"):
+                        finished = True
+            if len(text) > 1_500_000:
+                raise ProviderFailure("单次输出超出平台处理规模", 502)
+            flush()
+
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=240, connect=20, sock_read=90)
+            ) as client:
+                async with client.post(
+                    self.endpoint(p), headers=headers, json=body
+                ) as response:
+                    if response.status != 200:
+                        note = (
+                            f"；所请求的思考强度为 {p.get('reasoning_effort')}，请检查模型/网关是否支持该参数"
+                            if response.status == 400 and parameters
+                            else ""
+                        )
+                        raise ProviderFailure(
+                            f"模型服务 HTTP {response.status}" + note, 502
+                        )
+                    if "text/event-stream" in response.headers.get("Content-Type", ""):
+                        event = []
+                        async for raw in response.content:
+                            line = raw.decode("utf-8").rstrip("\r\n")
+                            if line.startswith("data:"):
+                                event.append(line[5:].lstrip())
+                            elif not line and event:
+                                payload = "\n".join(event)
+                                event = []
+                                if payload != "[DONE]":
+                                    consume(json.loads(payload))
+                        if event and "\n".join(event) != "[DONE]":
+                            consume(json.loads("\n".join(event)))
+                    else:
+                        consume(await response.json())
+            if not finished:
+                raise ProviderFailure("响应流中断，未收到完成事件，保留部分输出", 502)
+            if not text.strip():
+                raise ProviderFailure("模型未返回可见正文", 502)
+            flush(True)
+            actual = usage.get("total_tokens", usage.get("totalTokenCount"))
+            self.store.patch(
+                call_id,
+                {
+                    "status": "completed",
+                    "usage": usage,
+                    "usage_known": actual is not None,
+                    "ended_at": now(),
+                    "seconds": round(time.monotonic() - started, 2),
+                },
+            )
+            if run_id:
+                self.store.settle_tokens(
+                    run_id,
+                    reservation,
+                    int(actual) if actual is not None else reservation,
+                )
+                self.store.event(
+                    run_id,
+                    "call.completed",
+                    {
+                        "call_id": call_id,
+                        "usage": usage,
+                        "usage_known": actual is not None,
+                    },
+                    node_id,
+                )
+            return {
+                "text": text,
+                "call_id": call_id,
+                "usage": usage,
+                "model": p["model"],
+                "provider_id": id,
+            }
+        except BaseException as e:
+            flush(True)
+            message = (
+                "模型请求已中断"
+                if isinstance(e, asyncio.CancelledError)
+                else (
+                    str(e)
+                    if isinstance(e, DomainError)
+                    else "模型连接超时或响应协议错误"
+                )
+            )
+            self.store.patch(
+                call_id,
+                {
+                    "status": (
+                        "interrupted"
+                        if isinstance(e, asyncio.CancelledError)
+                        else "failed"
+                    ),
+                    "error": message,
+                    "ended_at": now(),
+                    "usage_known": False,
+                },
+            )
+            # Unknown provider usage retains the conservative reservation.
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            if isinstance(e, ProviderFailure):
+                raise
+            raise ProviderFailure(message, 502) from None
+
+
+def json_output(text):
+    clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    try:
+        value = json.loads(clean)
+    except json.JSONDecodeError:
+        raise DomainError("模型未返回完整 JSON，原始输出已保留") from None
+    if not isinstance(value, dict):
+        raise DomainError("模型输出应为 JSON 对象")
+    return value

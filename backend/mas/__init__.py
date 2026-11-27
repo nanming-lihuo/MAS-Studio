@@ -1,0 +1,1 @@
+"""MAS Studio platform core."""

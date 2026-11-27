@@ -1,0 +1,2938 @@
+<script setup lang="ts">
+import {
+  ref,
+  computed,
+  onMounted,
+  onBeforeUnmount,
+  nextTick,
+  watch,
+} from "vue";
+import {
+  Boxes,
+  Plus,
+  GitBranch,
+  Files,
+  Settings2,
+  Play,
+  Pause,
+  Square,
+  ArrowUpRight,
+  ChevronDown,
+  Check,
+  RefreshCw,
+  Download,
+  MessageSquare,
+  Send,
+  Sparkles,
+  X,
+  SlidersHorizontal,
+  FolderOpen,
+  Activity,
+  Clock,
+  ShieldCheck,
+  FileText,
+  ChevronRight,
+  LayoutDashboard,
+  Trash2,
+} from "lucide-vue-next";
+import GraphCanvas from "./components/GraphCanvas.vue";
+import ResizeHandle from "./components/ResizeHandle.vue";
+import { panelSize } from "./panelSizes";
+const sidebarWidth = ref(panelSize("mas.sidebar.width", 224, 190, 460));
+const inspectorWidth = ref(panelSize("mas.inspector.width", 350, 280, 760));
+const developmentVersions = ref<any[]>([]);
+const creationConversation = ref(
+  localStorage.getItem("mas.creation.conversation") || crypto.randomUUID(),
+);
+localStorage.setItem("mas.creation.conversation", creationConversation.value);
+function newCreationConversation() {
+  creationConversation.value = crypto.randomUUID();
+  localStorage.setItem("mas.creation.conversation", creationConversation.value);
+}
+import FileWorkspace from "./components/FileWorkspace.vue";
+import ProviderSettings from "./components/ProviderSettings.vue";
+import ModelActivity from "./components/ModelActivity.vue";
+import SkillManager from "./components/SkillManager.vue";
+import { api, post, put, setCsrf } from "./api";
+import { stageNames, statusNames } from "./types";
+import type {
+  ProjectDetail,
+  RecordData,
+  Graph,
+  Stage,
+  RunDetail,
+  FileEntry,
+} from "./types";
+import { marked } from "marked";
+import DOMPurify from "dompurify";
+import DatabaseSettings from "./components/DatabaseSettings.vue";
+import AssistantPanel from "./components/AssistantPanel.vue";
+import OperationProgress from "./components/OperationProgress.vue";
+import ModelPicker from "./components/ModelPicker.vue";
+import ReasoningPicker from "./components/ReasoningPicker.vue";
+import { readDraft, writeDraft, clearDraft } from "./drafts";
+const projects = ref<RecordData[]>([]),
+  detail = ref<ProjectDetail>(),
+  view = ref("overview"),
+  boot = ref<any>({ providers: [], capabilities: {} }),
+  busy = ref(""),
+  notice = ref(""),
+  error = ref("");
+const graph = ref<Graph>(),
+  graphDirty = ref(false),
+  selected = ref(""),
+  run = ref<RunDetail>(),
+  files = ref<FileEntry[]>([]),
+  openPath = ref(""),
+  rightTab = ref("assistant"),
+  proposal = ref<any>(),
+  validation = ref<any>(),
+  callView = ref<any>(),
+  contextPart = ref("output");
+const rawContext = ref(false),
+  purgePreview = ref<any>(),
+  purgeMode = ref("records"),
+  purgeName = ref("");
+function duration(value: any) {
+  if (value == null) return "尚未开始";
+  const s = Math.floor(value);
+  return `${Math.floor(s / 3600)}时${Math.floor((s % 3600) / 60)}分${s % 60}秒`;
+}
+function timeLabel(value: any) {
+  return value ? new Date(value).toLocaleString() : "尚无记录";
+}
+async function previewPurge(id: string) {
+  purgePreview.value = await api("/projects/" + id + "/purge-preview");
+  purgeName.value = "";
+  purgeMode.value = "records";
+  modal.value = "purge";
+}
+async function confirmPurge() {
+  await task("永久删除项目", async () => {
+    await post("/projects/" + purgePreview.value.id + "/purge", {
+      confirm: true,
+      confirm_name: purgeName.value,
+      mode: purgeMode.value,
+      paths: purgePreview.value.paths,
+      attachment_paths: purgePreview.value.attachment_paths,
+    });
+    purgePreview.value = null;
+    await openTrash();
+    projects.value = await api("/projects");
+    tell("所选项目已永久删除");
+  });
+}
+async function refreshSkills() {
+  boot.value.skills = await api("/skills");
+}
+const modal = ref(""),
+  draft = ref<any>({}),
+  feedback = ref(""),
+  instruction = ref(""),
+  documentForm = ref<any>({ name: "团队规范.md", text: "" }),
+  folder = ref<any>(),
+  folderInput = ref(""),
+  folderTarget = ref("source_directory");
+const runtimeMode = ref(false),
+  graphJson = ref(""),
+  versionView = ref<any>();
+const filesDirty = ref(false);
+const planningJobId = ref(""),
+  trash = ref<any[]>([]),
+  budgetDraft = ref<any>({});
+const canvasGraph = computed(() => {
+  if (!runtimeMode.value || !run.value) return graph.value;
+  const g = clone(run.value.run.data.graph) as Graph;
+  const ids = new Set(g.nodes.map((n) => n.id));
+  for (const r of run.value.nodes) {
+    const d = r.data;
+    if (!d.member_of && !ids.has(d.stage_id)) {
+      g.nodes.push({
+        ...d.definition,
+        depends_on: d.definition.depends_on || [],
+      });
+      ids.add(d.stage_id);
+    }
+  }
+  return g;
+});
+const published = computed(() => Boolean(project.value?.data.current_version));
+const editLocked = computed(() => active.value || published.value);
+const graphReadonly = computed(() =>
+  Boolean(active.value || runtimeMode.value || published.value),
+);
+let events: EventSource | undefined,
+  poll: any,
+  refreshTimer: any,
+  toastTimer: any;
+const project = computed(() => detail.value?.project),
+  node = computed(() =>
+    canvasGraph.value?.nodes.find((n) => n.id === selected.value),
+  );
+const active = computed(() =>
+  ["queued", "running", "paused"].includes(run.value?.run.data.status),
+);
+const stageRun = computed(() =>
+  run.value?.nodes.filter((n) => n.data.stage_id === selected.value).at(-1),
+);
+const nodeMembers = computed(
+  () =>
+    run.value?.nodes.filter((n) => n.data.member_of === stageRun.value?.id) ||
+    [],
+);
+const nodeCalls = computed(() => {
+  const ids = new Set([
+    stageRun.value?.id,
+    ...nodeMembers.value.map((n) => n.id),
+  ]);
+  return run.value?.calls.filter((c) => ids.has(c.data.node_id)) || [];
+});
+const completed = computed(
+  () =>
+    run.value?.nodes.filter(
+      (n) => !n.data.member_of && n.data.status === "completed",
+    ).length || 0,
+);
+const agentCount = computed(
+  () => new Set(graph.value?.nodes.map((n) => n.agent_id)).size + 1,
+);
+const currentStatus = computed(
+  () => run.value?.run.data.status || project.value?.data.status || "draft",
+);
+function tell(text: string) {
+  notice.value = text;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (notice.value = ""), 6500);
+}
+async function task(name: string, fn: () => Promise<void>) {
+  if (busy.value) {
+    tell("当前正在" + busy.value + "，请稍候");
+    return;
+  }
+  busy.value = name;
+  error.value = "";
+  try {
+    await fn();
+  } catch (e: any) {
+    error.value = e.message;
+    tell(e.message);
+  } finally {
+    busy.value = "";
+  }
+}
+async function bootstrap() {
+  boot.value = await api("/bootstrap");
+  setCsrf(boot.value.csrf);
+  projects.value = await api("/projects");
+}
+async function refreshProviders() {
+  const r = await api("/providers");
+  boot.value.providers = r.providers;
+  boot.value.default_provider = r.default;
+}
+async function choose(id: string) {
+  if (
+    (graphDirty.value || filesDirty.value) &&
+    !confirm("有未保存的拓扑或文件修改，切换项目会丢失这些修改，继续？")
+  )
+    return;
+  if (view.value === "settings") view.value = "overview";
+  events?.close();
+  run.value = undefined;
+  runtimeMode.value = false;
+  callView.value = undefined;
+  selected.value = "";
+  proposal.value = undefined;
+  validation.value = undefined;
+  openPath.value = "";
+  planningJobId.value = readDraft("planning." + id) || "";
+  detail.value = await api("/projects/" + id);
+  const planJobs = (detail.value?.assistant_jobs || []).filter(
+    (j) => j.data.task_kind === "plan",
+  );
+  const remembered = planJobs.find((j) => j.id === planningJobId.value);
+  if (
+    !planningJobId.value ||
+    (remembered &&
+      !["queued", "running", "completed"].includes(remembered.data.status))
+  )
+    planningJobId.value =
+      (
+        planJobs.find((j) => ["queued", "running"].includes(j.data.status)) ||
+        planJobs.find((j) => j.data.status === "completed") ||
+        planJobs[0]
+      )?.id || "";
+  graph.value = clone(detail.value!.graph.data.graph);
+  graphDirty.value = false;
+  await refreshFiles();
+  if (detail.value!.runs.length)
+    await chooseRun(
+      detail.value!.recommended_run_id || detail.value!.runs[0].id,
+    );
+  const cached = readDraft("graph." + id);
+  if (cached?.version === detail.value!.graph.version && !active.value) {
+    graph.value = cached.graph;
+    graphDirty.value = true;
+    runtimeMode.value = false;
+    tell("已恢复本机拓扑草稿，尚未提交执行。");
+  }
+  localStorage.setItem("mas.project", id);
+}
+function clone<T>(x: T): T {
+  return JSON.parse(JSON.stringify(x));
+}
+async function reloadProject() {
+  if (!project.value) return;
+  const updated = await api<ProjectDetail>("/projects/" + project.value.id);
+  detail.value = updated;
+  graph.value = clone(updated.graph.data.graph);
+  graphDirty.value = false;
+  projects.value = await api("/projects");
+}
+async function refreshFiles() {
+  if (project.value)
+    files.value = await api("/projects/" + project.value.id + "/files");
+}
+async function chooseRun(id: string) {
+  events?.close();
+  run.value = await api("/runs/" + id);
+  runtimeMode.value = true;
+  events = new EventSource("/api/runs/" + id + "/events");
+  events.onmessage = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => refreshRun(), 350);
+  };
+  events.onerror = () => {};
+}
+async function refreshRun() {
+  if (!run.value) return;
+  const id = run.value.run.id;
+  try {
+    const result = await api("/runs/" + id);
+    if (run.value?.run.id !== id) return;
+    const changed = result.run.data.status !== run.value.run.data.status;
+    run.value = result;
+    if (changed) {
+      await refreshFiles();
+      detail.value = await api("/projects/" + project.value!.id);
+      projects.value = await api("/projects");
+    }
+  } catch (e: any) {
+    error.value = e.message;
+  }
+}
+function newProject() {
+  draft.value = {
+    name: "",
+    task: "",
+    standards:
+      "代码应清晰、可读，提供必要注释；接口与数据库设计保持一致；保留测试计划、用例、执行记录和各阶段报告。敏感配置从环境读取。",
+    executor: "python",
+    profile: "standard",
+    provider_id: boot.value.default_provider,
+    model: "",
+    reasoning_effort: "",
+    execution_mode: "sandbox",
+    source_directory: "",
+    output_directory: "",
+    budget: {
+      concurrency: 2,
+      max_rounds: 2,
+      max_calls: 60,
+      max_tokens: 300000,
+      output_tokens: 8192,
+      test_timeout: 120,
+    },
+  };
+  modal.value = "project";
+  const cached = readDraft("new-project");
+  if (cached) draft.value = cached;
+}
+async function create() {
+  await task("创建项目", async () => {
+    const p = await post("/projects", draft.value);
+    projects.value = await api("/projects");
+    modal.value = "";
+    clearDraft("new-project");
+    await choose(p.id);
+    view.value = "brief";
+    tell("项目已创建。补充资料后，可让领航设计执行拓扑。");
+  });
+}
+function editBrief() {
+  draft.value = {
+    ...clone(project.value!.data),
+    version: project.value!.version,
+  };
+  view.value = "brief";
+  const cached = readDraft("brief." + project.value!.id);
+  if (cached?.version === project.value!.version) draft.value = cached;
+}
+async function saveBrief() {
+  await task("保存需求", async () => {
+    await put("/projects/" + project.value!.id, draft.value);
+    await reloadProject();
+    draft.value = {
+      ...clone(project.value!.data),
+      version: project.value!.version,
+    };
+    tell("需求已保存；执行前将重新确认拓扑版本。");
+    clearDraft("brief." + project.value!.id);
+  });
+}
+function changeGraph(g: Graph) {
+  if (
+    !Array.isArray(g.nodes) ||
+    g.nodes.some(
+      (n) =>
+        !n ||
+        typeof n.id !== "string" ||
+        !Array.isArray(n.depends_on) ||
+        !Array.isArray(n.owned_files) ||
+        typeof n.title !== "string" ||
+        typeof n.role !== "string" ||
+        typeof n.agent_id !== "string",
+    )
+  )
+    throw Error(
+      "每个节点需要字符串 id/title/role/agent_id，以及 depends_on、owned_files 数组",
+    );
+  graph.value = g;
+  graphDirty.value = true;
+  validation.value = undefined;
+  if (
+    project.value &&
+    !writeDraft("graph." + project.value.id, {
+      version: detail.value!.graph.version,
+      graph: g,
+    })
+  )
+    tell("本机草稿空间不足，请及时保存拓扑。");
+}
+function discardGraph() {
+  if (!confirm("丢弃本机未保存的拓扑修改，恢复服务器版本？")) return;
+  graph.value = clone(detail.value!.graph.data.graph);
+  graphDirty.value = false;
+  clearDraft("graph." + project.value!.id);
+  selected.value = "";
+}
+function changeNode() {
+  if (graph.value) changeGraph(clone(graph.value));
+}
+function addEdge(edge: { source: string; target: string }) {
+  if (edge.source === edge.target) return;
+  const g = clone(graph.value!);
+  const n = g.nodes.find((n) => n.id === edge.target)!;
+  if (!n.depends_on.includes(edge.source)) n.depends_on.push(edge.source);
+  changeGraph(g);
+}
+function addNode() {
+  const g = clone(graph.value!);
+  const id = "stage_" + Date.now().toString().slice(-7);
+  g.nodes.push({
+    id,
+    kind: "document",
+    title: "专项设计",
+    role: "说明本阶段的具体职责、输入和交付要求",
+    agent_id: "specialist_" + id,
+    depends_on: [],
+    reason: "用户添加",
+    mode: "single",
+    owned_files: [],
+  });
+  changeGraph(g);
+  selected.value = id;
+  rightTab.value = "node";
+}
+function removeNode() {
+  if (!node.value) return;
+  const id = node.value.id;
+  const g = clone(graph.value!);
+  g.nodes = g.nodes.filter((n) => n.id !== id);
+  g.nodes.forEach((n) => (n.depends_on = n.depends_on.filter((d) => d !== id)));
+  changeGraph(g);
+  selected.value = "";
+}
+function autoLayout() {
+  const g = clone(graph.value!);
+  g.nodes.forEach((n) => delete n.position);
+  changeGraph(g);
+}
+async function saveGraph(sourceSignature?: string) {
+  const saved = await put("/projects/" + project.value!.id + "/graph", {
+    graph: graph.value,
+    version: detail.value!.graph.version,
+    source_signature: sourceSignature,
+  });
+  detail.value!.graph = saved;
+  graphDirty.value = false;
+  clearDraft("graph." + project.value!.id);
+}
+async function checkGraph() {
+  await task("校验拓扑", async () => {
+    validation.value = await post(
+      "/projects/" + project.value!.id + "/graph/validate",
+      { graph: graph.value },
+    );
+    tell(
+      validation.value.valid
+        ? "依赖、阶段和文件归属校验通过"
+        : "拓扑有待修正的约束",
+    );
+  });
+}
+async function approve() {
+  await task("确认拓扑", async () => {
+    if (graphDirty.value) await saveGraph();
+    detail.value!.graph = await post(
+      "/projects/" + project.value!.id + "/graph/approve",
+      { version: detail.value!.graph.version },
+    );
+    await reloadProject();
+    tell("执行版本已确认，后续需求、资料或职责变化将要求重新确认。");
+  });
+}
+async function plan(action: string, repair = false) {
+  await task(
+    action === "design" ? "领航正在规划" : "领航正在审查",
+    async () => {
+      if (repair && proposal.value) {
+        const checked = await post(
+          "/proposals/" + proposal.value.id + "/revalidate",
+        );
+        proposal.value = checked;
+        if (checked.data.check?.valid) {
+          showProposal(checked);
+          tell(
+            "原方案已通过当前规则校验，没有调用模型，也没有改写拓扑。请检查后应用。",
+          );
+          return;
+        }
+      }
+      if (graphDirty.value) await saveGraph();
+      const job = await post("/assistant/jobs", {
+        kind: "plan",
+        project_id: project.value!.id,
+        payload: {
+          repair,
+          action,
+          graph: repair
+            ? proposal.value?.data.value.graph ||
+              proposal.value?.data.value.suggested_graph ||
+              graph.value
+            : graph.value,
+          question: repair
+            ? "请修复此候选方案的结构问题，保持任务要求。校验错误：" +
+              (proposal.value?.data.check?.errors || []).join("；")
+            : "",
+        },
+      });
+      planningJobId.value = job.id;
+      writeDraft("planning." + project.value!.id, job.id);
+      modal.value = "planning";
+      while (true) {
+        const status = await api("/assistant/jobs/" + job.id);
+        if (status.data.status === "completed") {
+          showProposal(status.data.result.proposal);
+          break;
+        }
+        if (!["queued", "running"].includes(status.data.status))
+          throw Error(status.data.error || status.data.phase || "规划未完成");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+    },
+  );
+}
+function showProposal(p: any) {
+  proposal.value = p;
+  modal.value = "proposal";
+  view.value = "graph";
+}
+async function recentPlan() {
+  const data = await api("/assistant/jobs/" + planningJobId.value);
+  if (data.data.result?.proposal) showProposal(data.data.result.proposal);
+  else modal.value = "planning";
+}
+async function assistantApplied(result: any) {
+  projects.value = await api("/projects");
+  if (result.project_id) {
+    if (project.value?.id === result.project_id) {
+      const d = await api("/projects/" + result.project_id);
+      detail.value = d;
+      if (!graphDirty.value) graph.value = clone(d.graph.data.graph);
+      await refreshFiles();
+    } else await choose(result.project_id);
+  }
+  if (result.run_id) {
+    await chooseRun(result.run_id);
+    view.value = "graph";
+  }
+  if (result.job_id) {
+    planningJobId.value = result.job_id;
+    writeDraft("planning." + result.project_id, result.job_id);
+  }
+  if (result.created && modal.value === "assistant") {
+    newCreationConversation();
+    modal.value = "";
+    view.value = "overview";
+  }
+}
+function sameProjectGroup(p: any) {
+  return (
+    p.id === project.value?.id ||
+    p.data.family_id === project.value?.data.family_id ||
+    (p.revisions || []).some((r: any) => r.id === project.value?.id)
+  );
+}
+async function removeProject() {
+  if (!project.value) return;
+  const name = detail.value?.family?.name || project.value.data.name;
+  if (
+    !confirm(
+      "将项目“" +
+        name +
+        "”及其全部开发版本移入回收站？本机文件与历史报告保留，可恢复。",
+    )
+  )
+    return;
+  await task("删除项目", async () => {
+    await api("/projects/" + project.value!.id, {
+      method: "DELETE",
+      body: JSON.stringify({ confirm: true }),
+    });
+    graphDirty.value = false;
+    filesDirty.value = false;
+    events?.close();
+    detail.value = undefined;
+    run.value = undefined;
+    projects.value = await api("/projects");
+    if (projects.value.length) await choose(projects.value[0].id);
+    else view.value = "overview";
+    tell("项目已移入回收站，本机文件保留");
+  });
+}
+async function openTrash() {
+  trash.value = await api("/projects/trash");
+  modal.value = "trash";
+}
+async function restoreProject(id: string) {
+  await post("/projects/" + id + "/restore");
+  projects.value = await api("/projects");
+  trash.value = await api("/projects/trash");
+  tell("项目已恢复");
+}
+function openBudget() {
+  const b = run.value!.run.data.budget;
+  budgetDraft.value = {
+    max_calls: b.max_calls == null ? null : b.max_calls + 20,
+    max_tokens: b.max_tokens == null ? null : b.max_tokens + 200000,
+    max_rounds: b.max_rounds,
+    resume: !active.value,
+  };
+  modal.value = "budget";
+}
+async function extendBudget() {
+  await task("追加预算", async () => {
+    await post("/runs/" + run.value!.run.id + "/budget", {
+      ...budgetDraft.value,
+      confirm: true,
+    });
+    modal.value = "";
+    await refreshRun();
+    tell("运行上限已追加，已用额度和已完成阶段保留");
+  });
+}
+async function adopt() {
+  await task("应用建议", async () => {
+    if (proposalBlockReason.value) throw Error(proposalBlockReason.value);
+    const p = proposal.value;
+    const g = p.data.value.graph || p.data.value.suggested_graph;
+    if (!g) return;
+    if (!p.data.check?.valid)
+      throw Error("建议拓扑尚未通过校验，请先修正问题。");
+    changeGraph(clone(g));
+    await saveGraph(p.data.source_signature);
+    modal.value = "";
+    view.value = "graph";
+    tell("建议已保存为未确认版本，请检查职责后确认执行。");
+  });
+}
+const proposalBlockReason = computed(() => {
+  const p = proposal.value;
+  if (!p) return "尚无拓扑方案";
+  if (p.project_id !== project.value?.id)
+    return "此方案属于其他开发版本，请先切换至对应版本";
+  if (p.data.status === "applied") return "此方案已经应用";
+  if (p.data.action === "advise" && !p.data.check) return "";
+  if (p.data.status === "dismissed")
+    return "此方案已放弃，可修复后生成新的方案";
+  if (!p.data.check?.valid)
+    return (
+      "无法应用：" + (p.data.check?.errors || ["未通过结构校验"]).join("；")
+    );
+  if (active.value) return "当前正在运行，请结束运行后修改拓扑";
+  if (published.value) return "当前交付版本已冻结，请在修改草稿中重新规划";
+  return "";
+});
+async function start() {
+  await task("开始运行", async () => {
+    const restart = Boolean(
+      detail.value?.runs.some(
+        (r) =>
+          !["passed", "queued", "running", "paused"].includes(r.data.status),
+      ),
+    );
+    if (
+      restart &&
+      !confirm(
+        "从头重新运行会创建新运行，并重新执行全部阶段、累计新的调用费用。旧进度仍保留，可在执行记录中选择并恢复。确定从头重新开始？",
+      )
+    )
+      return;
+    if (filesDirty.value)
+      throw Error("请先保存工作区中的文件修改，再确认执行版本");
+    if (graphDirty.value) throw Error("请先保存并确认拓扑");
+    if (
+      project.value!.data.execution_mode === "sandbox" &&
+      !boot.value.capabilities.docker?.available
+    )
+      throw Error(
+        "本机尚无 Docker 隔离环境；请在项目设置中明确选择可信本地执行。",
+      );
+    const r = await post("/projects/" + project.value!.id + "/runs", {
+      request_id: crypto.randomUUID(),
+      confirm_restart: restart,
+    });
+    await chooseRun(r.id);
+    detail.value = await api("/projects/" + project.value!.id);
+    projects.value = await api("/projects");
+    view.value = "graph";
+    tell("后台任务已启动，关闭页面不会终止运行。");
+  });
+}
+async function control(action: string) {
+  await task("运行控制", async () => {
+    await post("/runs/" + run.value!.run.id + "/control", {
+      action,
+      instruction: instruction.value,
+      node_id: stageRun.value?.id,
+    });
+    modal.value = "";
+    instruction.value = "";
+    await refreshRun();
+    tell(action === "pause" ? "将在当前阶段结束后暂停" : "控制指令已提交");
+  });
+}
+async function revise() {
+  await task("创建修改轮次", async () => {
+    const p = await post("/projects/" + project.value!.id + "/revise", {
+      feedback: feedback.value,
+    });
+    modal.value = "";
+    projects.value = await api("/projects");
+    await choose(p.id);
+    editBrief();
+    tell("已准备修改草稿；已有草稿会直接沿用，旧交付记录保留。");
+  });
+}
+async function openDevelopmentVersions() {
+  developmentVersions.value = await api(
+    "/projects/" + project.value!.id + "/development-versions",
+  );
+  modal.value = "development-versions";
+}
+async function manageDevelopmentVersion(id: string, action: string) {
+  const text =
+    action === "archive"
+      ? "将此开发版本移入版本回收站？代码、资料和运行记录保留，可恢复。"
+      : action === "activate"
+        ? "切回此交付版本作为项目基线？后续版本和文件保留，不会覆盖；之后的修改将以选定版本为起点。"
+        : "恢复此开发版本？";
+  if (!confirm(text)) return;
+  await task("管理开发版本", async () => {
+    const result = await post("/projects/" + id + "/development-version", {
+      action,
+      confirm: true,
+    });
+    projects.value = await api("/projects");
+    if (
+      action === "activate" ||
+      (action === "archive" && project.value?.id === id)
+    )
+      await choose(result.project_id);
+    else await reloadProject();
+    developmentVersions.value = await api(
+      "/projects/" + project.value!.id + "/development-versions",
+    );
+    tell(result.message);
+  });
+}
+async function upload(e: Event) {
+  const input = e.target as HTMLInputElement;
+  if (!input.files) return;
+  await task("导入资料", async () => {
+    const failures: string[] = [];
+    let imported = 0;
+    for (const f of Array.from(input.files!)) {
+      const data = new FormData();
+      data.append("file", f);
+      try {
+        await api("/projects/" + project.value!.id + "/documents", {
+          method: "POST",
+          body: data,
+        });
+        imported++;
+      } catch (e: any) {
+        failures.push(f.name + "：" + e.message);
+      }
+    }
+    await reloadProject();
+    tell(
+      failures.length
+        ? `成功导入 ${imported} 份。导入失败：\n${failures.join("\n")}`
+        : `已导入 ${imported} 份资料，原文件和正文已保留。`,
+    );
+  });
+  input.value = "";
+}
+async function saveDocument() {
+  await task("保存资料", async () => {
+    await post(
+      "/projects/" + project.value!.id + "/documents/text",
+      documentForm.value,
+    );
+    modal.value = "";
+    await reloadProject();
+    tell("资料已保存为新版本。");
+  });
+}
+function openDocument(d?: RecordData) {
+  documentForm.value = d
+    ? { name: d.data.name, text: d.data.text, expected_hash: d.data.hash }
+    : { name: "团队规范.md", text: "" };
+  modal.value = "document";
+}
+async function openFile(path: string) {
+  openPath.value = "";
+  view.value = "files";
+  await nextTick();
+  openPath.value = path;
+  refreshFiles();
+}
+async function showContext(id: string, part = contextPart.value) {
+  rawContext.value = false;
+  contextPart.value = part;
+  callView.value = {
+    ...(await api("/calls/" + id + "?part=" + part + "&limit=40000")),
+    id,
+  };
+}
+async function moreContext() {
+  const c = callView.value;
+  const next = await api(
+    "/calls/" +
+      c.id +
+      "?part=" +
+      contextPart.value +
+      "&offset=" +
+      c.content.length +
+      "&limit=40000",
+  );
+  c.content += next.content;
+}
+async function browse(target: string) {
+  folderTarget.value = target;
+  folderInput.value = draft.value[target] || "";
+  folder.value = await api(
+    "/filesystem?path=" + encodeURIComponent(folderInput.value),
+  );
+  modal.value = modal.value === "project" ? "project-folder" : "folder";
+}
+async function listFolder(path: string) {
+  folder.value = await api("/filesystem?path=" + encodeURIComponent(path));
+  folderInput.value = folder.value.path;
+}
+function selectFolder() {
+  draft.value[folderTarget.value] = folder.value.path;
+  modal.value = modal.value === "project-folder" ? "project" : "";
+}
+async function backup() {
+  await task("备份", async () => tell((await post("/backup")).path));
+}
+async function importDemo() {
+  await task("导入历史项目", async () => {
+    const r = await post("/import-demo");
+    projects.value = await api("/projects");
+    tell(`已导入 ${r.imported.length} 个历史项目`);
+  });
+}
+function selectNode(id: string) {
+  selected.value = id;
+  rightTab.value = "node";
+  callView.value = undefined;
+}
+function chatHtml(text: string) {
+  return DOMPurify.sanitize(String(marked.parse(text || "")));
+}
+function chatLink(e: MouseEvent) {
+  const a = (e.target as HTMLElement).closest("a");
+  if (!a) return;
+  const href = a.getAttribute("href") || "";
+  if (/^[a-z]+:|^\/\//i.test(href)) return;
+  e.preventDefault();
+  const match = files.value.find(
+    (f) => f.path === href.replace(/^\//, "") || f.path.endsWith("/" + href),
+  );
+  if (match) openFile(match.path);
+  else tell("报告可从文档与代码工作区查看，助手给出的链接未匹配实际文件。");
+}
+onMounted(async () => {
+  window.addEventListener("beforeunload", warnUnsaved);
+  await task("连接平台", async () => {
+    await bootstrap();
+    const id = localStorage.getItem("mas.project");
+    if (projects.value.length)
+      await choose(
+        projects.value.some(
+          (p: any) => p.id === id || p.revisions?.some((r: any) => r.id === id),
+        )
+          ? id!
+          : projects.value[0].id,
+      );
+  });
+  poll = setInterval(async () => {
+    if (active.value) refreshRun();
+    if (
+      callView.value?.status === "running" &&
+      contextPart.value === "output"
+    ) {
+      try {
+        const c = callView.value;
+        const offset = c.content.length > 40000 ? c.content.length : 0;
+        const next = await api(
+          "/calls/" + c.id + "?part=output&offset=" + offset + "&limit=40000",
+        );
+        if (callView.value?.id === c.id)
+          callView.value = {
+            ...next,
+            id: c.id,
+            content: offset ? c.content + next.content : next.content,
+          };
+      } catch {}
+    }
+  }, 5000);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", warnUnsaved);
+  events?.close();
+  clearInterval(poll);
+  clearTimeout(refreshTimer);
+});
+function warnUnsaved(e: BeforeUnloadEvent) {
+  if (graphDirty.value || filesDirty.value) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+}
+watch(
+  draft,
+  (value) => {
+    if (modal.value === "project") writeDraft("new-project", value);
+    else if (view.value === "brief" && project.value)
+      writeDraft("brief." + project.value.id, value);
+  },
+  { deep: true },
+);
+</script>
+
+<template>
+  <div
+    class="studio-shell"
+    :style="{
+      '--sidebar-width': sidebarWidth + 'px',
+      '--inspector-width': inspectorWidth + 'px',
+    }"
+  >
+    <nav class="app-rail">
+      <a class="brand-mark" href="#" aria-label="MAS Studio"
+        ><Boxes :size="25" /></a
+      ><button
+        :class="{ active: view !== 'settings' }"
+        @click="view = 'overview'"
+        title="项目工作台"
+      >
+        <LayoutDashboard :size="21" /></button
+      ><button
+        :class="{ active: view === 'graph' }"
+        @click="view = 'graph'"
+        title="通信拓扑"
+      >
+        <GitBranch :size="21" /></button
+      ><button
+        :class="{ active: view === 'files' }"
+        @click="view = 'files'"
+        title="文档和代码"
+      >
+        <Files :size="21" />
+      </button>
+      <div class="rail-bottom">
+        <button
+          :class="{ active: view === 'settings' }"
+          @click="view = 'settings'"
+          title="设置"
+        >
+          <Settings2 :size="21" /></button
+        ><span class="user-avatar">N</span>
+      </div>
+    </nav>
+    <aside class="project-sidebar">
+      <div class="workspace-brand">
+        <strong>MAS Studio<span>LOCAL WORKSPACE</span></strong
+        ><span class="version-tag">1.0</span>
+      </div>
+      <button class="new-project" @click="newProject">
+        <Plus :size="16" />新建项目<span>↗</span>
+      </button>
+      <button class="quiet small dialogue-create" @click="modal = 'assistant'">
+        <Sparkles :size="14" />和领航对话新建
+      </button>
+      <div class="sidebar-label">
+        工作空间 <span>{{ projects.length }}</span>
+      </div>
+      <div class="project-list">
+        <button
+          v-for="p in projects"
+          :key="p.id"
+          class="project-link"
+          :class="{ active: sameProjectGroup(p) }"
+          @click="task('打开项目', () => choose(p.id))"
+        >
+          <span class="project-glyph"><Boxes :size="16" /></span
+          ><span
+            ><strong>{{ p.data.name }}</strong
+            ><small
+              >{{ p.data.executor?.toUpperCase() }} ·
+              {{ statusNames[p.data.status] || p.data.status }}</small
+            ></span
+          ><ChevronRight v-if="sameProjectGroup(p)" :size="14" />
+        </button>
+        <p v-if="!projects.length" class="empty-small">
+          从一个需求开始，建立你的第一个协作项目。
+        </p>
+      </div>
+      <div class="sidebar-footer">
+        <button class="quiet small" @click="openTrash">项目回收站</button>
+        <span class="live-dot"></span>本地工作空间<small
+          >文件与执行记录保存在你的电脑</small
+        ><button class="quiet small" @click="view = 'settings'">
+          管理模型连接 <ArrowUpRight :size="13" />
+        </button>
+      </div>
+    </aside>
+    <ResizeHandle
+      v-model="sidebarWidth"
+      :min="190"
+      :max="460"
+      label="调整项目栏宽度"
+      storage-key="mas.sidebar.width"
+    />
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="breadcrumb">
+          工作空间 <ChevronRight :size="13" /><strong>{{
+            view === "settings"
+              ? "平台设置"
+              : project?.data.name || "项目工作台"
+          }}</strong>
+          <select
+            class="mobile-project-switch"
+            aria-label="选择项目"
+            :value="project?.id || ''"
+            @change="(e: any) => task('打开项目', () => choose(e.target.value))"
+          >
+            <option disabled value="">选择项目</option>
+            <option v-for="p in projects" :value="p.id">
+              {{ p.data.name }}
+            </option>
+          </select>
+        </div>
+        <div class="topbar-right">
+          <button
+            class="mobile-new-project icon-button"
+            aria-label="新建项目"
+            @click="newProject"
+          >
+            <Plus :size="17" />
+          </button>
+          <span v-if="busy" class="busy-label"
+            ><span class="spinner"></span>{{ busy }}</span
+          ><span class="local-badge"><span class="live-dot"></span>LOCAL</span>
+        </div>
+      </header>
+      <div v-if="error" class="error-banner">
+        {{ error
+        }}<button @click="error = ''" aria-label="关闭">
+          <X :size="16" />
+        </button>
+      </div>
+      <template v-if="view === 'settings'"
+        ><div class="settings-page">
+          <ProviderSettings
+            @notice="tell"
+            @changed="refreshProviders"
+          /><DatabaseSettings @notice="tell" /><SkillManager
+            @changed="refreshSkills"
+          />
+          <section class="environment-card">
+            <div>
+              <span class="section-eyebrow">RUNTIME & RECOVERY</span>
+              <h3>本地运行环境</h3>
+              <p>Python：{{ boot.capabilities.python?.path }}</p>
+              <div class="button-row">
+                <span v-for="(cap, name) in boot.capabilities" class="tiny-tag"
+                  >{{ name }} ·
+                  {{ (cap as any).available ? "已发现" : "未安装" }}</span
+                >
+              </div>
+              <p class="field-hint">
+                可信本地模式直接执行生成项目；隔离模式需要配置容器环境。模型推理由所选
+                API 提供。
+              </p>
+            </div>
+            <div class="button-row">
+              <button @click="backup">备份元数据</button
+              ><button @click="importDemo">导入 Demo 历史</button>
+            </div>
+          </section>
+        </div></template
+      >
+      <template v-else-if="!project"
+        ><main class="welcome-page">
+          <span class="welcome-label"
+            ><Sparkles :size="16" />从想法，到有据可查的交付</span
+          >
+          <h1>把需求交给<br /><span>一个会协作的团队。</span></h1>
+          <p>
+            领航
+            规划角色与通信拓扑，团队留下需求、设计、评审与真实测试记录。你随时掌握过程。
+          </p>
+          <button class="primary" @click="newProject">
+            <Plus :size="17" />创建第一个项目
+          </button>
+          <div class="welcome-cards">
+            <article>
+              <GitBranch />
+              <h3>看得见的协作</h3>
+              <p>手动编排或由领航建议，确认后按图执行。</p>
+            </article>
+            <article>
+              <FileText />
+              <h3>完整的工程过程</h3>
+              <p>每一个阶段，都有文档、交接和报告。</p>
+            </article>
+            <article>
+              <ShieldCheck />
+              <h3>有证据的交付</h3>
+              <p>真实执行测试，用快照绑定验收结果。</p>
+            </article>
+          </div>
+        </main></template
+      >
+      <template v-else
+        ><div class="project-top">
+          <div>
+            <div class="section-eyebrow">
+              PROJECT WORKSPACE
+              <span>/ {{ project.data.executor.toUpperCase() }}</span>
+            </div>
+            <h1>
+              {{ project.data.name
+              }}<span class="status-chip" :class="currentStatus">{{
+                statusNames[currentStatus] || currentStatus
+              }}</span>
+            </h1>
+            <select
+              v-if="detail?.family"
+              class="revision-switch"
+              aria-label="开发版本"
+              :value="project.id"
+              @change="
+                (e: any) => task('切换开发版本', () => choose(e.target.value))
+              "
+            >
+              <option v-for="r in detail.family.revisions" :value="r.id">
+                开发版本 v{{ r.number }} ·
+                {{ statusNames[r.status] || r.status }}
+              </option>
+            </select>
+            <button class="quiet small" @click="openDevelopmentVersions">
+              管理版本 / 回退
+            </button>
+          </div>
+          <div class="button-row">
+            <button
+              :disabled="
+                (!project.data.current_version &&
+                  !project.data.parent_project_id) ||
+                active ||
+                !!busy
+              "
+              :title="
+                !project.data.current_version
+                  ? '完成首个交付后可建立下一版本；当前请编辑需求'
+                  : ''
+              "
+              @click="
+                feedback = '';
+                modal = 'revision';
+              "
+            >
+              <MessageSquare :size="15" />{{
+                project.data.current_version
+                  ? "下一开发版本"
+                  : project.data.parent_project_id
+                    ? "追加修改意见"
+                    : "下一开发版本"
+              }}</button
+            ><button
+              v-if="run && currentStatus !== 'passed'"
+              @click="openBudget"
+            >
+              追加运行预算</button
+            ><button
+              class="quiet danger"
+              :disabled="active"
+              @click="removeProject"
+            >
+              删除项目</button
+            ><button
+              v-if="!active"
+              :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
+              :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
+              @click="start"
+            >
+              <Play :size="15" />{{
+                run && currentStatus !== "passed" ? "从头重新运行" : "开始运行"
+              }}</button
+            ><template v-else
+              ><button
+                v-if="currentStatus === 'paused'"
+                class="primary"
+                @click="modal = 'resume'"
+              >
+                <Play :size="15" />继续</button
+              ><button v-else @click="control('pause')">
+                <Pause :size="15" />暂停</button
+              ><button class="danger quiet" @click="modal = 'cancel'">
+                <Square :size="14" />终止
+              </button></template
+            ><button
+              v-if="run && !active && currentStatus !== 'passed'"
+              class="primary"
+              @click="modal = 'resume'"
+            >
+              <RefreshCw :size="15" />恢复运行 {{ run.run.id.slice(0, 8) }}
+            </button>
+          </div>
+        </div>
+        <div v-if="run" class="selected-run-banner">
+          <label
+            >当前查看的运行<select
+              aria-label="选择运行记录"
+              :value="run.run.id"
+              @change="
+                (e: any) => task('切换运行', () => chooseRun(e.target.value))
+              "
+            >
+              <option v-for="r in detail!.runs" :key="r.id" :value="r.id">
+                {{ r.id.slice(0, 8) }} ·
+                {{ statusNames[r.data.status] || r.data.status }} ·
+                {{ timeLabel(r.telemetry?.started_at || r.created_at) }}
+              </option>
+            </select></label
+          >
+          <span
+            >已完成 {{ completed }} 个阶段 ·
+            {{
+              run.run.data.message ||
+              statusNames[currentStatus] ||
+              currentStatus
+            }}</span
+          >
+        </div>
+        <div class="workspace-tabs">
+          <button
+            v-for="tab in [
+              { id: 'overview', label: '项目概览' },
+              { id: 'brief', label: '需求与资料' },
+              { id: 'graph', label: '协作拓扑' },
+              { id: 'files', label: '文档与代码' },
+            ]"
+            :class="{ active: view === tab.id }"
+            @click="tab.id === 'brief' ? editBrief() : (view = tab.id)"
+          >
+            {{ tab.label
+            }}<span v-if="tab.id === 'files'">{{ files.length }}</span></button
+          ><a
+            :href="'/api/projects/' + project.id + '/export'"
+            class="export-link"
+            ><Download :size="14" />导出项目</a
+          >
+        </div>
+        <div class="workspace-body">
+          <main class="workspace-content">
+            <section v-if="view === 'overview'" class="overview-page">
+              <div class="overview-hero">
+                <div>
+                  <span class="section-eyebrow">YOUR TEAM, IN SYNC</span>
+                  <h2>每一步协作，都有迹可循。</h2>
+                  <p>
+                    {{
+                      run
+                        ? run.run.data.message
+                        : "先整理需求与团队规范，再确认适合这个任务的协作拓扑。"
+                    }}
+                  </p>
+                  <div class="button-row">
+                    <button class="dark-button" @click="view = 'graph'">
+                      查看协作拓扑 <ArrowUpRight :size="15" /></button
+                    ><button
+                      v-if="run?.run.data.report"
+                      @click="openFile(run!.run.data.report)"
+                    >
+                      <FileText :size="15" />查看运行报告
+                    </button>
+                  </div>
+                </div>
+                <div class="hero-orbit">
+                  <span class="orbit-node n1"><FileText /></span
+                  ><span class="orbit-node n2"><ShieldCheck /></span
+                  ><span class="orbit-center">航</span
+                  ><span class="orbit-node n3"><GitBranch /></span>
+                </div>
+              </div>
+              <div class="stats-grid">
+                <article>
+                  <span>规划阶段</span
+                  ><strong
+                    >{{ graph?.nodes.length || 0
+                    }}<small> 个节点</small></strong
+                  >
+                  <p>{{ agentCount }} 个角色（含领航）</p>
+                </article>
+                <article>
+                  <span>阶段已完成</span
+                  ><strong
+                    >{{ completed
+                    }}<small>
+                      /
+                      {{
+                        run?.nodes.filter((n) => !n.data.member_of).length ||
+                        graph?.nodes.length
+                      }}</small
+                    ></strong
+                  >
+                  <p>{{ run ? "基于实际执行记录" : "等待开始执行" }}</p>
+                </article>
+                <article>
+                  <span>模型调用</span
+                  ><strong
+                    >{{ run?.run.data.calls_reserved || 0
+                    }}<small>
+                      /
+                      {{
+                        (run
+                          ? run.run.data.budget.max_calls
+                          : project.data.budget.max_calls) ?? "不限"
+                      }}</small
+                    ></strong
+                  >
+                  <p>
+                    Token 计入
+                    {{ (run?.run.data.tokens_charged || 0).toLocaleString() }}
+                  </p>
+                </article>
+              </div>
+              <div class="overview-columns">
+                <section class="content-card" v-if="run?.timeline?.length">
+                  <h3>执行时间线</h3>
+                  <details
+                    v-for="e in run.timeline
+                      .filter(
+                        (e) => !['test.output', 'call.delta'].includes(e.type),
+                      )
+                      .slice(-24)
+                      .reverse()"
+                    :key="e.seq"
+                  >
+                    <summary>
+                      {{ timeLabel(e.at) }} ·
+                      {{
+                        e.data.message ||
+                        (
+                          {
+                            "call.started": "发起模型请求",
+                            "call.completed": "模型返回",
+                            "files.written": "写入文件",
+                            "node.completed": "节点完成",
+                          } as any
+                        )[e.type] ||
+                        e.type
+                      }}
+                    </summary>
+                    <p v-if="e.node_id">
+                      节点
+                      {{
+                        run.nodes.find((n) => n.id === e.node_id)?.data
+                          .definition.title || e.node_id
+                      }}
+                    </p>
+                    <pre>{{ e.data }}</pre>
+                  </details>
+                </section>
+                <section class="content-card" v-if="run?.telemetry">
+                  <h3>运行用量与时间</h3>
+                  <p>
+                    已知实际
+                    {{ run.telemetry.actual_tokens.toLocaleString() }} Token ·
+                    预算计入
+                    {{ run.telemetry.budget_tokens.toLocaleString() }} ·
+                    未确认用量 {{ run.telemetry.unknown_calls }} 次
+                  </p>
+                  <p>
+                    开始：{{ timeLabel(run.telemetry.started_at)
+                    }}<br />结束：{{ timeLabel(run.telemetry.ended_at)
+                    }}<br />本次耗时：{{
+                      duration(run.telemetry.elapsed_seconds)
+                    }}（含暂停与等待的墙钟时间）
+                  </p>
+                  <small v-if="run.telemetry.estimated_timing"
+                    >历史运行的起止时间根据调用记录估算</small
+                  >
+                  <p v-if="detail?.project_telemetry">
+                    项目累计预算计入
+                    {{
+                      detail.project_telemetry.budget_tokens.toLocaleString()
+                    }}
+                    Token · {{ detail.project_telemetry.runs }} 次运行 ·
+                    项目时间跨度
+                    {{ duration(detail.project_telemetry.elapsed_seconds) }}
+                  </p>
+                </section>
+                <section class="content-card">
+                  <div class="card-heading">
+                    <h3>任务简报</h3>
+                    <button class="quiet small" @click="editBrief">
+                      编辑需求 <ArrowUpRight :size="13" />
+                    </button>
+                  </div>
+                  <p class="task-preview">{{ project.data.task }}</p>
+                  <div class="brief-meta">
+                    <span>{{
+                      project.data.profile === "standard"
+                        ? "完整工程文档"
+                        : "轻量文档"
+                    }}</span><span>{{
+                      project.data.execution_mode === "trusted_local"
+                        ? "可信本地执行"
+                        : "隔离执行"
+                    }}</span
+                    ><span>最多 {{ project.data.budget.max_rounds }} 轮</span>
+                  </div>
+                </section>
+                <section class="content-card">
+                  <div class="card-heading">
+                    <h3>执行记录</h3>
+                    <Clock :size="17" />
+                  </div>
+                  <button
+                    v-for="r in detail!.runs"
+                    class="history-item"
+                    :aria-pressed="run?.run.id === r.id"
+                    @click="
+                      chooseRun(r.id);
+                      view = 'graph';
+                    "
+                  >
+                    <span class="node-dot" :class="r.data.status"></span
+                    ><span
+                      ><strong>{{
+                        r.id.slice(0, 8) +
+                        " · " +
+                        (statusNames[r.data.status] || r.data.status)
+                      }}</strong
+                      ><small>{{
+                        timeLabel(r.telemetry?.started_at || r.created_at)
+                      }}</small></span
+                    ><small v-if="run?.run.id === r.id">当前查看</small
+                    ><ChevronRight :size="14" />
+                  </button>
+                  <p v-if="!detail!.runs.length" class="empty-small">
+                    暂无运行。确认拓扑后开始第一次协作。
+                  </p>
+                </section>
+              </div>
+              <section v-if="detail!.versions.length" class="content-card">
+                <div class="card-heading">
+                  <h3>交付版本</h3>
+                  <span class="field-hint">验收证据绑定不可变快照</span>
+                </div>
+                <button
+                  v-for="v in detail!.versions"
+                  class="history-item"
+                  @click="
+                    versionView = v;
+                    modal = 'version';
+                  "
+                >
+                  <ShieldCheck :size="16" /><span
+                    ><strong>{{ v.data.hash.slice(0, 12) }}</strong
+                    ><small
+                      >{{ new Date(v.created_at).toLocaleString() }} ·
+                      {{ v.data.changes.length }} 个变更文件</small
+                    ></span
+                  ><ChevronRight :size="15" />
+                </button>
+              </section>
+              <section class="content-card">
+                <div class="card-heading">
+                  <h3>工程过程</h3>
+                  <span class="field-hint">默认完整，简单任务可选轻量</span>
+                </div>
+                <div class="stage-timeline">
+                  <div
+                    v-for="n in graph?.nodes"
+                    :key="n.id"
+                    @click="
+                      selectNode(n.id);
+                      view = 'graph';
+                    "
+                  >
+                    <span>{{ graph!.nodes.indexOf(n) + 1 }}</span><strong>{{
+                      n.title
+                    }}</strong
+                    ><small>{{ n.agent_id }}</small>
+                  </div>
+                </div>
+              </section>
+            </section>
+            <section v-if="view === 'brief'" class="brief-page">
+              <div class="page-heading">
+                <div>
+                  <span class="section-eyebrow">PROJECT BRIEF</span>
+                  <h2>先让团队理解你的任务</h2>
+                  <p>
+                    你描述目标与约束，领航补充工程约定，团队负责产出中间文档。
+                  </p>
+                </div>
+                <button
+                  class="primary"
+                  :disabled="!!busy || editLocked"
+                  @click="saveBrief"
+                >
+                  <Check :size="16" />保存需求
+                </button>
+              </div>
+              <p v-if="published" class="risk-note">
+                该开发版本已交付，需求、资料和拓扑配置已冻结。点击“下一开发版本”即可继承配置继续完善。
+              </p>
+              <section class="content-card">
+                <label
+                  >项目名称<input
+                    v-model="draft.name"
+                    :disabled="editLocked" /></label
+                ><label
+                  >任务需求<textarea
+                    v-model="draft.task"
+                    rows="7"
+                    :disabled="editLocked"
+                    placeholder="希望完成什么？有哪些行为、边界和验收要求？"
+                  /></label
+                ><label
+                  >用户提供的统一规范
+                  <span class="field-optional"
+                    >可选 · 领航将在规划时补充工程约定</span
+                  ><textarea
+                    v-model="draft.standards"
+                    rows="4"
+                    :disabled="editLocked"
+                  />
+                </label>
+                <div class="field-grid">
+                  <label
+                    >项目语言<select
+                      v-model="draft.executor"
+                      :disabled="editLocked"
+                    >
+                      <option value="python">Python / unittest</option>
+                      <option value="node">Node.js / 前端项目</option>
+                      <option value="java">Java / Maven</option>
+                    </select></label
+                  ><label
+                    >文档模式<select
+                      v-model="draft.profile"
+                      :disabled="editLocked"
+                    >
+                      <option value="standard">完整 · 分阶段工程文档</option>
+                      <option value="light">
+                        轻量 · 合并设计，保留评审与测试
+                      </option>
+                    </select></label
+                  >
+                </div>
+                <div class="field-grid">
+                  <label
+                    >模型供应商<select
+                      v-model="draft.provider_id"
+                      :disabled="editLocked"
+                      @change="
+                        draft.model = '';
+                        draft.reasoning_effort = '';
+                      "
+                    >
+                      <option v-for="p in boot.providers" :value="p.id">
+                        {{ p.data.name }}
+                      </option>
+                    </select></label
+                  ><label
+                    >模型<ModelPicker
+                      v-model="draft.model"
+                      :provider-id="draft.provider_id"
+                      :disabled="editLocked"
+                  /></label>
+                </div>
+                <label
+                  >项目思考强度<ReasoningPicker
+                    v-model="draft.reasoning_effort"
+                    :provider-id="draft.provider_id"
+                    :model="draft.model"
+                    :disabled="editLocked"
+                    inherit-label="跟随供应商默认强度"
+                /></label>
+                <label
+                  >代码执行方式<select
+                    v-model="draft.execution_mode"
+                    :disabled="editLocked"
+                  >
+                    <option value="sandbox">隔离执行（需要配置容器）</option>
+                    <option value="trusted_local">
+                      可信本地执行（直接在本机运行生成代码）
+                    </option>
+                  </select></label
+                >
+                <p
+                  v-if="draft.execution_mode === 'trusted_local'"
+                  class="risk-note"
+                >
+                  生成代码会以当前用户权限在本机运行。仅用于你信任的任务和项目资料。
+                </p>
+                <div v-if="draft.budget" class="field-grid budget-grid">
+                  <label
+                    >最大开发轮次<input
+                      v-model.number="draft.budget.max_rounds"
+                      type="number"
+                      min="1"
+                      max="20" /></label
+                  ><label
+                    >并发角色（1–16）<input
+                      v-model.number="draft.budget.concurrency"
+                      type="number"
+                      min="1"
+                      max="16" /></label
+                  ><label
+                    >模型请求总上限<input
+                      v-model.number="draft.budget.max_calls"
+                      :disabled="draft.budget.max_calls === null"
+                      placeholder="不限"
+                      type="number"
+                      min="1"
+                      max="10000" /></label
+                  ><label
+                    >运行 Token 总上限<input
+                      v-model.number="draft.budget.max_tokens"
+                      :disabled="draft.budget.max_tokens === null"
+                      placeholder="不限"
+                      type="number"
+                      min="5000"
+                      max="50000000"
+                  /></label>
+                </div>
+                <p class="budget-explanation">
+                  可配置最多 32 个阶段节点，并发角色数可设 1–16（默认
+                  2）。并发限制是同时调用数，不是智能体总数；依赖和同一角色串行规则仍有效。请求上限包含重试；Token
+                  上限包含预留，并非 API
+                  账户余额。到达运行上限后可追加预算继续。
+                </p>
+                <div class="budget-toggles">
+                  <label
+                    ><input
+                      type="checkbox"
+                      :checked="draft.budget.max_calls === null"
+                      @change="
+                        (e: any) =>
+                          (draft.budget.max_calls = e.target.checked
+                            ? null
+                            : 60)
+                      "
+                    />不限制模型调用次数</label
+                  ><label
+                    ><input
+                      type="checkbox"
+                      :checked="draft.budget.max_tokens === null"
+                      @change="
+                        (e: any) =>
+                          (draft.budget.max_tokens = e.target.checked
+                            ? null
+                            : 300000)
+                      "
+                    />不限制运行 Token</label
+                  >
+                </div>
+                <p class="field-hint">
+                  不限仅取消本平台总量门槛，仍受供应商余额、限流、单次输出上限及开发轮次限制。
+                </p>
+                <details>
+                  <summary>按角色加载 Skill</summary>
+                  <label
+                    ><input
+                      type="checkbox"
+                      :checked="draft.builtin_skills !== false"
+                      @change="
+                        (e: any) => (draft.builtin_skills = e.target.checked)
+                      "
+                    />启用预设工作 Skill</label
+                  ><label
+                    v-for="s in (boot.skills || []).filter(
+                      (s: any) => !s.builtin,
+                    )"
+                    class="skill-option"
+                    ><input
+                      type="checkbox"
+                      :checked="(draft.skill_ids || []).includes(s.id)"
+                      @change="
+                        (e: any) =>
+                          (draft.skill_ids = e.target.checked
+                            ? [...(draft.skill_ids || []), s.id]
+                            : (draft.skill_ids || []).filter(
+                                (id: string) => id !== s.id,
+                              ))
+                      "
+                    />{{ s.name }} @{{ s.version }}</label
+                  >
+                  <p class="field-hint">
+                    自定义 Skill
+                    可在平台设置中导入；只向适用角色发送，运行开始时固定其版本。
+                  </p>
+                </details>
+                <p class="field-hint">项目目录：{{ project.data.root }}</p>
+              </section>
+              <section class="content-card">
+                <div class="card-heading">
+                  <div>
+                    <h3>参考资料与团队约定</h3>
+                    <p class="field-hint">
+                      支持 DOCX、PDF、Markdown
+                      与文本；保留原文件和提取正文。DOCX
+                      可读取文字及表格，图片文字需先 OCR。每份最多 10 MB。
+                    </p>
+                  </div>
+                  <div class="button-row">
+                    <button :disabled="editLocked" @click="openDocument()">
+                      <Plus :size="15" />新建资料</button
+                    ><label class="upload-button" :class="{ disabled: active }"
+                      ><Plus :size="15" />导入文件<input
+                        type="file"
+                        multiple
+                        accept=".md,.txt,.html,.json,.yaml,.yml,.docx,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf"
+                        :disabled="editLocked"
+                        @change="upload"
+                    /></label>
+                  </div>
+                </div>
+                <button
+                  v-for="d in detail!.documents"
+                  class="material-row"
+                  @click="openDocument(d)"
+                >
+                  <FileText :size="19" /><span
+                    ><strong>{{ d.data.name }}</strong
+                    ><small
+                      >版本 {{ d.data.revision || 1 }} ·
+                      {{ d.data.text.length.toLocaleString() }} 字符</small
+                    ></span
+                  ><ArrowUpRight :size="15" />
+                </button>
+                <p v-if="!detail!.documents.length" class="empty-small">
+                  没有额外资料也可以开始。阶段文档由团队生成，无需你提前填写。
+                </p>
+              </section>
+            </section>
+            <section v-if="view === 'graph'" class="graph-page">
+              <div class="graph-toolbar">
+                <div class="button-row">
+                  <button
+                    v-if="planningJobId"
+                    class="quiet"
+                    @click="recentPlan"
+                  >
+                    最近规划 / 进度
+                  </button>
+                  <button
+                    v-if="run"
+                    :class="{ primary: runtimeMode }"
+                    :disabled="active"
+                    @click="
+                      runtimeMode = !runtimeMode;
+                      selected = '';
+                    "
+                  >
+                    {{ runtimeMode ? "执行记录" : "编辑拓扑" }}</button><button
+                    :disabled="!!busy || graphReadonly"
+                    @click="plan('design')"
+                  >
+                    <Sparkles :size="15" />领航设计拓扑</button
+                  ><button
+                    :disabled="!!busy || graphReadonly"
+                    @click="plan('advise')"
+                  >
+                    请领航提建议</button
+                  ><button :disabled="graphReadonly" @click="addNode">
+                    <Plus :size="15" />节点</button
+                  ><button
+                    :disabled="graphReadonly"
+                    @click="
+                      graphJson = JSON.stringify(graph, null, 2);
+                      modal = 'graph-json';
+                    "
+                  >
+                    图设置</button
+                  ><button
+                    class="quiet"
+                    :disabled="graphReadonly"
+                    @click="autoLayout"
+                  >
+                    自动布局
+                  </button>
+                </div>
+                <div class="button-row">
+                  <span
+                    class="approval-state"
+                    :class="{
+                      approved: detail?.graph.data.approved && !graphDirty,
+                    }"
+                    >{{
+                      graphDirty
+                        ? "有未保存修改"
+                        : detail?.graph.data.approved
+                          ? "执行版本已确认"
+                          : "待确认"
+                    }}</span><button
+                    :disabled="active || !!busy"
+                    @click="checkGraph"
+                  >
+                    校验</button
+                  ><button
+                    :disabled="graphReadonly || !!busy || !graphDirty"
+                    @click="task('保存拓扑', saveGraph)"
+                  >
+                    保存</button
+                  ><button
+                    v-if="graphDirty"
+                    class="quiet"
+                    :disabled="active"
+                    @click="discardGraph"
+                  >
+                    丢弃草稿</button
+                  ><button
+                    class="primary"
+                    :disabled="graphReadonly || !!busy"
+                    @click="approve"
+                  >
+                    <Check :size="15" />确认拓扑
+                  </button>
+                </div>
+              </div>
+              <div
+                v-if="validation"
+                class="validation-result"
+                :class="{ invalid: !validation.valid }"
+              >
+                <strong>{{
+                  validation.valid ? "拓扑校验通过" : "需要修正"
+                }}</strong>
+                <p
+                  v-for="line in [...validation.errors, ...validation.warnings]"
+                >
+                  {{ line }}
+                </p>
+              </div>
+              <GraphCanvas
+                v-if="canvasGraph"
+                :graph="canvasGraph"
+                :runtime="runtimeMode ? run?.nodes : undefined"
+                :readonly="graphReadonly"
+                :selected="selected"
+                @change="changeGraph"
+                @select="selectNode"
+                @edge="addEdge"
+              />
+              <div class="graph-bottom">
+                <span
+                  ><GitBranch :size="14" />{{
+                    graph?.complexity === "complex"
+                      ? "复杂任务"
+                      : graph?.complexity === "simple"
+                        ? "简单任务"
+                        : "一般任务"
+                  }}
+                  · {{ agentCount }} 个角色</span
+                ><span>{{ graph?.rationale }}</span>
+              </div>
+            </section>
+            <FileWorkspace
+              v-show="view === 'files'"
+              :key="project.id"
+              :project-id="project.id"
+              :files="files"
+              :open-path="openPath"
+              :running="active"
+              @notice="tell"
+              @changed="refreshFiles"
+              @dirty="filesDirty = $event"
+            />
+          </main>
+          <ResizeHandle
+            v-model="inspectorWidth"
+            :min="280"
+            :max="760"
+            reverse
+            label="调整领航与节点面板宽度"
+            storage-key="mas.inspector.width"
+          />
+          <aside class="inspector">
+            <div class="inspector-tabs">
+              <button
+                :class="{ active: rightTab === 'assistant' }"
+                @click="rightTab = 'assistant'"
+              >
+                <Sparkles :size="15" />领航助手</button
+              ><button
+                :class="{ active: rightTab === 'node' }"
+                @click="rightTab = 'node'"
+              >
+                <SlidersHorizontal :size="15" />节点详情
+              </button>
+            </div>
+            <template v-if="rightTab === 'assistant'"
+              ><AssistantPanel
+                :project-id="project.id"
+                :node-id="stageRun?.id"
+                @applied="assistantApplied"
+                @proposal="showProposal"
+                @open-file="openFile"
+                @notice="tell"
+            /></template>
+            <template v-else
+              ><div v-if="!node" class="node-empty">
+                <GitBranch :size="30" />
+                <h3>选择一个节点</h3>
+                <p>查看职责、通信依赖、执行记录与实际模型上下文。</p>
+              </div>
+              <div v-else class="node-details">
+                <div class="node-detail-title">
+                  <span class="section-eyebrow">{{ node.id }}</span>
+                  <h3>{{ node.title }}</h3>
+                  <span
+                    class="status-chip"
+                    :class="stageRun?.data.status || 'pending'"
+                    >{{ statusNames[stageRun?.data.status || "pending"] }}</span
+                  >
+                </div>
+                <template v-if="!graphReadonly"
+                  ><label
+                    >阶段名称<input
+                      v-model="node.title"
+                      @change="changeNode" /></label
+                  ><label
+                    >节点类型<select v-model="node.kind" @change="changeNode">
+                      <option v-for="(label, key) in stageNames" :value="key">
+                        {{ label }}
+                      </option>
+                    </select></label
+                  ><label
+                    >执行智能体<input
+                      v-model="node.agent_id"
+                      @change="changeNode" /></label
+                  ><label
+                    >具体职责<textarea
+                      v-model="node.role"
+                      rows="4"
+                      @change="changeNode"
+                    /></label
+                  ><label
+                    >选择理由<textarea
+                      v-model="node.reason"
+                      rows="2"
+                      @change="changeNode"
+                    /></label
+                  ><label
+                    >依赖节点
+                    <div class="dependency-list">
+                      <label
+                        v-for="n in graph!.nodes.filter(
+                          (n) => n.id !== node!.id,
+                        )"
+                        ><input
+                          type="checkbox"
+                          :checked="node.depends_on.includes(n.id)"
+                          @change="
+                            (e: any) => {
+                              node!.depends_on = e.target.checked
+                                ? [...node!.depends_on, n.id]
+                                : node!.depends_on.filter((d) => d !== n.id);
+                              changeNode();
+                            }
+                          "
+                        />{{ n.title }}</label
+                      >
+                    </div></label
+                  ><label
+                    >协作方式<select v-model="node.mode" @change="changeNode">
+                      <option value="single">单智能体</option>
+                      <option value="parallel">两个实现者按文件并行</option>
+                      <option value="challenge">
+                        实现与据证审查（最多两轮）
+                      </option>
+                    </select></label
+                  >
+                  <p v-if="node.mode !== 'single'" class="field-hint">
+                    团队模式限复杂任务的实现节点。并行模式需在下方 JSON
+                    中提供两个互不重叠的 work_packages。
+                  </p>
+                  <label
+                    >独占文件（每行一个）<textarea
+                      :value="node.owned_files?.join('\n')"
+                      rows="3"
+                      @change="
+                        (e: any) => {
+                          node!.owned_files = e.target.value
+                            .split('\n')
+                            .map((s: string) => s.trim())
+                            .filter(Boolean);
+                          changeNode();
+                        }
+                      "
+                    /></label
+                  ><label
+                    >节点供应商<select
+                      v-model="node.provider_id"
+                      @change="
+                        node.model = '';
+                        node.reasoning_effort = '';
+                        changeNode();
+                      "
+                    >
+                      <option value="">跟随项目</option>
+                      <option v-for="p in boot.providers" :value="p.id">
+                        {{ p.data.name }}
+                      </option>
+                    </select></label
+                  ><label
+                    >节点模型<ModelPicker
+                      v-model="node.model"
+                      :provider-id="
+                        node.provider_id || project.data.provider_id
+                      "
+                      placeholder="跟随项目/所选供应商默认模型"
+                      @update:model-value="changeNode"
+                  /></label>
+                  <label
+                    >节点思考强度<ReasoningPicker
+                      v-model="node.reasoning_effort"
+                      :provider-id="
+                        node.provider_id || project.data.provider_id
+                      "
+                      :model="
+                        node.model ||
+                        (!node.provider_id ||
+                        node.provider_id === project.data.provider_id
+                          ? project.data.model
+                          : '')
+                      "
+                      @update:model-value="changeNode"
+                  /></label>
+                  <details>
+                    <summary>节点 JSON</summary>
+                    <textarea
+                      :value="JSON.stringify(node, null, 2)"
+                      rows="14"
+                      @change="
+                        (e: any) => {
+                          try {
+                            const value = JSON.parse(e.target.value);
+                            if (value.id !== node!.id)
+                              throw Error('请保留节点 ID');
+                            Object.assign(node!, value);
+                            changeNode();
+                          } catch (err: any) {
+                            tell(err.message);
+                          }
+                        }
+                      "
+                    />
+                  </details>
+                  <button class="danger quiet small" @click="removeNode">
+                    <Trash2 :size="14" />删除节点
+                  </button></template
+                ><template v-else
+                  ><p>{{ node.role }}</p>
+                  <p class="field-hint">
+                    {{ node.agent_id }} · {{ node.mode }}<br />依赖：{{
+                      node.depends_on.join("、") || "无"
+                    }}
+                  </p></template
+                >
+                <div v-if="stageRun" class="node-runtime">
+                  <section
+                    v-if="stageRun.data.telemetry"
+                    class="node-telemetry"
+                  >
+                    <h4>节点用量与计时</h4>
+                    <p>
+                      调用 {{ stageRun.data.telemetry.calls }} 次 · 输入
+                      {{ stageRun.data.telemetry.input_tokens }} / 输出
+                      {{ stageRun.data.telemetry.output_tokens }}
+                      Token<br />已知实际
+                      {{ stageRun.data.telemetry.actual_tokens }} · 未确认用量
+                      {{ stageRun.data.telemetry.unknown_calls }} 次 · 预留
+                      {{
+                        stageRun.data.telemetry.missing_reservations
+                          ? "部分历史预留未记录"
+                          : stageRun.data.telemetry.reserved_tokens
+                      }}
+                    </p>
+                    <p>
+                      开始 {{ timeLabel(stageRun.data.telemetry.started_at)
+                      }}<br />结束
+                      {{ timeLabel(stageRun.data.telemetry.ended_at)
+                      }}<br />耗时
+                      {{ duration(stageRun.data.telemetry.elapsed_seconds) }}
+                    </p>
+                  </section>
+                  <h4>实际执行</h4>
+                  <details v-if="stageRun.data.skill_refs?.length">
+                    <summary>已加载 Skill</summary>
+                    <p v-for="s in stageRun.data.skill_refs">
+                      {{ s.name }} @{{ s.version }}
+                    </p>
+                  </details>
+                  <details v-if="stageRun.data.context_documents?.length">
+                    <summary>已读取过程文档</summary>
+                    <p v-for="d in stageRun.data.context_documents">
+                      {{ d.path }} · {{ d.characters }} 字符
+                      {{ d.truncated ? "（截取）" : "" }}
+                    </p>
+                  </details>
+                  <p v-for="member in nodeMembers" class="member-status">
+                    {{ member.data.definition.role }} ·
+                    {{ statusNames[member.data.status] }}
+                    <span v-if="member.data.telemetry">
+                      · {{ member.data.telemetry.actual_tokens }} Token ·
+                      {{
+                        duration(member.data.telemetry.elapsed_seconds)
+                      }}</span
+                    >
+                  </p>
+                  <p>
+                    {{
+                      stageRun.data.summary ||
+                      stageRun.data.error ||
+                      "等待阶段产出"
+                    }}
+                  </p>
+                  <button
+                    v-if="stageRun.data.status === 'running'"
+                    class="danger small"
+                    @click="modal = 'interrupt'"
+                  >
+                    中断当前节点
+                  </button>
+                  <div v-for="c in nodeCalls" class="call-item">
+                    <strong>{{ c.data.model }}</strong><small
+                      >{{ c.data.status }} · {{ c.data.provider_id }} · 思考
+                      {{ c.data.reasoning_effort || "auto" }}</small
+                    >
+                    <div class="button-row">
+                      <button class="small" @click="showContext(c.id, 'input')">
+                        输入上下文</button
+                      ><button
+                        class="small"
+                        @click="showContext(c.id, 'output')"
+                      >
+                        可见输出
+                      </button>
+                    </div>
+                    <pre
+                      v-if="c.data.status === 'running' && c.data.output"
+                      class="live-output"
+                      >{{ c.data.output }}</pre>
+                    <p
+                      v-else-if="c.data.status === 'running'"
+                      class="field-hint"
+                    >
+                      模型请求进行中，等待可见输出…
+                    </p>
+                  </div>
+                  <button
+                    v-for="p in stageRun.data.artifacts || []"
+                    class="artifact-link"
+                    @click="openFile(p)"
+                  >
+                    <FileText :size="13" />{{
+                      p.split("/").slice(-2).join("/")
+                    }}
+                  </button>
+                </div>
+              </div></template
+            >
+          </aside>
+        </div></template
+      >
+    </div>
+  </div>
+  <Transition name="toast"
+    ><div v-if="notice" class="toast-message">
+      <Check :size="17" />{{ notice
+      }}<button @click="notice = ''" aria-label="关闭提示">
+        <X :size="15" />
+      </button></div
+  ></Transition>
+  <div v-if="modal" class="modal-backdrop" @click.self="modal = ''">
+    <section
+      class="modal"
+      :class="{
+        wide: [
+          'project',
+          'proposal',
+          'document',
+          'assistant',
+          'planning',
+        ].includes(modal),
+      }"
+    >
+      <header>
+        <div>
+          <span class="section-eyebrow">MAS STUDIO</span>
+          <h2>
+            {{
+              (
+                {
+                  "graph-json": "拓扑与工程约定",
+                  version: "交付版本与代码变更",
+                  project: "创建协作项目",
+                  proposal: "领航的拓扑方案",
+                  revision: "创建下一开发版本",
+                  assistant: "领航 · 工作区对话",
+                  planning: "领航 · 拓扑规划进度",
+                  budget: "追加本次运行预算",
+                  trash: "项目回收站",
+                  purge: "永久删除回收站项目",
+                  "development-versions": "开发版本管理与回退",
+                  resume: "检查后继续运行",
+                  interrupt: "中断当前节点",
+                  cancel: "终止本次运行",
+                  document: "项目参考资料",
+                  folder: "选择本地目录",
+                  "project-folder": "选择本地目录",
+                } as any
+              )[modal]
+            }}
+          </h2>
+        </div>
+        <button class="icon-button" @click="modal = ''" aria-label="关闭">
+          <X :size="20" />
+        </button>
+      </header>
+      <div class="modal-body">
+        <template v-if="modal === 'purge' && purgePreview"
+          ><h3>{{ purgePreview.name }}</h3>
+          <p>
+            此操作无法从平台恢复。仅删除记录会保留本机文件；同时删除文件将递归删除以下项目输出目录，不会删除独立的导入源目录。
+          </p>
+          <pre>{{
+            [...purgePreview.paths, ...purgePreview.attachment_paths].join("\n")
+          }}</pre>
+          <p v-if="purgePreview.files_blocked" class="error-text">
+            {{ purgePreview.files_blocked }}
+          </p>
+          <label
+            ><input
+              type="radio"
+              value="records"
+              v-model="purgeMode"
+            />仅永久删除平台记录，保留文件</label
+          ><label
+            ><input
+              type="radio"
+              value="files"
+              :disabled="!!purgePreview.files_blocked"
+              v-model="purgeMode"
+            />永久删除记录及上述全部输出文件</label
+          ><label
+            >输入完整项目名称确认<input
+              v-model="purgeName"
+              :placeholder="purgePreview.name" /></label
+          ><button
+            class="danger"
+            :disabled="purgeName !== purgePreview.name || !!busy"
+            @click="confirmPurge"
+          >
+            确认永久删除
+          </button></template
+        >
+        <template v-if="modal === 'development-versions'">
+          <p>
+            未交付时只完善当前草稿。交付后的零散修改会沿用已有修改草稿，不会每条意见都新增版本。旧版留下的多余草稿可在此移入版本回收站。
+          </p>
+          <p>
+            回退会将选定交付设为项目基线，保留后续版本；不会覆盖其他版本的文件。
+          </p>
+          <div
+            v-for="r in developmentVersions"
+            :key="r.id"
+            class="history-item revision-item"
+          >
+            <span
+              >v{{ r.number }} · {{ statusNames[r.status] || r.status }}
+              <small v-if="r.archived">已删除，可恢复</small
+              ><small v-else-if="r.preferred">当前基线</small></span
+            >
+            <div class="button-row">
+              <button
+                v-if="r.archived"
+                @click="manageDevelopmentVersion(r.id, 'restore')"
+              >
+                恢复版本
+              </button>
+              <template v-else>
+                <button
+                  @click="
+                    task('查看版本', () => choose(r.id)).then(
+                      () => (modal = ''),
+                    )
+                  "
+                >
+                  查看版本
+                </button>
+                <button
+                  v-if="r.delivered"
+                  :disabled="r.preferred"
+                  @click="manageDevelopmentVersion(r.id, 'activate')"
+                >
+                  回退到此版本
+                </button>
+                <button
+                  class="quiet danger"
+                  :disabled="
+                    developmentVersions.filter((v) => !v.archived).length <= 1
+                  "
+                  @click="manageDevelopmentVersion(r.id, 'archive')"
+                >
+                  删除版本
+                </button>
+              </template>
+            </div>
+          </div>
+        </template>
+        <template v-if="modal === 'assistant'"
+          ><AssistantPanel
+            project-id=""
+            :conversation-id="creationConversation"
+            @new-conversation="newCreationConversation"
+            @applied="assistantApplied"
+            @proposal="showProposal"
+            @notice="tell"
+        /></template>
+        <template v-if="modal === 'planning'"
+          ><OperationProgress v-if="planningJobId" :job-id="planningJobId" />
+          <p class="field-hint">
+            关闭窗口不会停止后台规划；可通过“最近规划 / 进度”重新查看。
+          </p></template
+        >
+        <template v-if="modal === 'trash'"
+          ><p>删除的项目及其开发版本仍保留本机文件，可恢复到项目列表。</p>
+          <div v-for="p in trash" class="history-item">
+            <span
+              >{{ p.data.name }} ·
+              {{ p.revisions?.length || 1 }} 个开发版本</span
+            ><button @click="restoreProject(p.id)">恢复项目</button
+            ><button class="quiet danger" @click="previewPurge(p.id)">
+              永久删除…
+            </button>
+          </div>
+          <p v-if="!trash.length" class="empty-small">回收站为空</p></template
+        >
+        <template v-if="modal === 'budget'"
+          ><p>
+            这是平台的执行上限，不是供应商账户余额。追加后已用请求和 Token
+            不清零，已完成阶段不会重跑。
+          </p>
+          <p>
+            已用 {{ run?.run.data.calls_reserved }} 次请求、{{
+              run?.run.data.tokens_charged?.toLocaleString()
+            }}
+            Token。
+          </p>
+          <div class="field-grid">
+            <label
+              >新的请求总上限<input
+                v-model.number="budgetDraft.max_calls"
+                :disabled="budgetDraft.max_calls === null"
+                placeholder="不限"
+                type="number"
+                min="1"
+                max="10000" /></label
+            ><label
+              >新的 Token 总上限<input
+                v-model.number="budgetDraft.max_tokens"
+                :disabled="budgetDraft.max_tokens === null"
+                placeholder="不限"
+                type="number"
+                min="5000"
+                max="50000000" /></label
+            ><label
+              >新的开发轮次上限<input
+                v-model.number="budgetDraft.max_rounds"
+                type="number"
+                min="1"
+                max="20"
+            /></label>
+          </div>
+          <label
+            ><input
+              type="checkbox"
+              v-model="budgetDraft.resume"
+            />额度追加后继续执行</label
+          >
+          <div class="budget-toggles">
+            <label
+              ><input
+                type="checkbox"
+                :checked="budgetDraft.max_calls === null"
+                @change="
+                  (e: any) =>
+                    (budgetDraft.max_calls = e.target.checked
+                      ? null
+                      : Math.max(60, run?.run.data.calls_reserved || 0))
+                "
+              />不限制调用次数</label
+            ><label
+              ><input
+                type="checkbox"
+                :checked="budgetDraft.max_tokens === null"
+                @change="
+                  (e: any) =>
+                    (budgetDraft.max_tokens = e.target.checked
+                      ? null
+                      : Math.max(300000, run?.run.data.tokens_charged || 0))
+                "
+              />不限制 Token</label
+            >
+          </div></template
+        >
+        <template v-if="modal === 'graph-json'"
+          ><p>
+            可设置 complexity（simple / medium /
+            complex）、uses_database、engineering_standards
+            和完整节点结构。保存草稿后仍需校验并确认。
+          </p>
+          <textarea
+            v-model="graphJson"
+            rows="20"
+            spellcheck="false"
+          /></template
+        ><template v-if="modal === 'project'"
+          ><label
+            >项目名称<input
+              v-model="draft.name"
+              placeholder="例如：带可视化界面的待办清单" /></label
+          ><label
+            >你希望团队完成什么？<textarea
+              v-model="draft.task"
+              rows="6"
+              placeholder="描述目标、功能、约束和如何验收。无需替团队编写中间文档。"
+            />
+          </label>
+          <div class="field-grid">
+            <label
+              >技术环境<select v-model="draft.executor">
+                <option value="python">Python</option>
+                <option value="node">Node.js / 前端</option>
+                <option value="java">Java / Maven</option>
+              </select></label
+            ><label
+              >工程文档<select v-model="draft.profile">
+                <option value="standard">完整（默认）</option>
+                <option value="light">轻量（合并设计）</option>
+              </select></label
+            >
+          </div>
+          <label
+            >模型供应商<select
+              v-model="draft.provider_id"
+              @change="
+                draft.model = '';
+                draft.reasoning_effort = '';
+              "
+            >
+              <option v-for="p in boot.providers" :value="p.id">
+                {{ p.data.name }}{{ p.data.has_key ? "" : " · 待配置" }}
+              </option>
+            </select></label
+          >
+          <div class="field-grid">
+            <label
+              >所用模型<ModelPicker
+                v-model="draft.model"
+                :provider-id="draft.provider_id" /></label
+            ><label
+              >思考强度<ReasoningPicker
+                v-model="draft.reasoning_effort"
+                :provider-id="draft.provider_id"
+                :model="draft.model"
+                inherit-label="跟随供应商默认强度"
+            /></label>
+          </div>
+          <details>
+            <summary>预设运行额度</summary>
+            <div class="field-grid">
+              <label
+                >模型请求总上限<input
+                  type="number"
+                  v-model.number="draft.budget.max_calls"
+                  min="1"
+                  max="10000"
+                  :disabled="draft.budget.max_calls === null"
+                  placeholder="不限" /></label
+              ><label
+                >Token 总上限<input
+                  type="number"
+                  v-model.number="draft.budget.max_tokens"
+                  min="5000"
+                  max="50000000"
+                  :disabled="draft.budget.max_tokens === null"
+                  placeholder="不限"
+              /></label>
+            </div>
+            <div class="budget-toggles">
+              <label
+                ><input
+                  type="checkbox"
+                  :checked="draft.budget.max_calls === null"
+                  @change="
+                    (e: any) =>
+                      (draft.budget.max_calls = e.target.checked ? null : 60)
+                  "
+                />不限调用次数</label
+              ><label
+                ><input
+                  type="checkbox"
+                  :checked="draft.budget.max_tokens === null"
+                  @change="
+                    (e: any) =>
+                      (draft.budget.max_tokens = e.target.checked
+                        ? null
+                        : 300000)
+                  "
+                />不限运行 Token</label
+              >
+            </div>
+          </details>
+          <details>
+            <summary>导入已有项目与本地输出位置</summary>
+            <label
+              >源项目目录（可选）
+              <div class="input-action">
+                <input
+                  v-model="draft.source_directory"
+                  placeholder="导入代码副本，保留原目录"
+                /><button @click="browse('source_directory')">
+                  <FolderOpen :size="16" />
+                </button></div></label
+            ><label
+              >输出目录（留空自动创建）<input
+                v-model="draft.output_directory"
+                placeholder="必须为空目录或尚不存在的目录"
+            /></label>
+          </details>
+          <p class="field-hint">
+            创建后补充团队规范和参考资料，由领航
+            规划拓扑，再由你确认执行。默认隔离执行；本地运行需在项目设置中明确选择。
+          </p></template
+        >
+        <template v-if="modal === 'proposal'"
+          ><article
+            class="assistant-markdown proposal-summary"
+            v-html="
+              chatHtml(
+                proposal?.data.value.summary ||
+                  proposal?.data.value.assessment ||
+                  proposal?.data.value.rationale ||
+                  '请检查下方角色分工和执行顺序。',
+              )
+            "
+          ></article>
+          <p v-if="!proposal?.data.check" class="field-hint">
+            {{
+              proposal?.data.action === "advise"
+                ? "领航仅给出了审查说明，没有提交替换拓扑，因此无需应用。"
+                : "此次响应缺少完整拓扑，尚不能应用；请重新规划或补充要求。"
+            }}
+          </p>
+          <div
+            v-for="issue in proposal?.data.value.issues"
+            class="proposal-issue"
+          >
+            <strong
+              >{{ issue.node_id || issue.id || "整体方案" }} ·
+              {{
+                (
+                  {
+                    high: "高优先级",
+                    medium: "中优先级",
+                    low: "低优先级",
+                  } as any
+                )[issue.severity] || issue.severity
+              }}</strong
+            >
+            <p>{{ issue.problem || issue.finding || issue.description }}</p>
+            <p>
+              {{ issue.suggestion || issue.resolution || issue.recommendation }}
+            </p>
+          </div>
+          <div
+            v-if="proposal?.data.check"
+            class="validation-result"
+            :class="{ invalid: !proposal.data.check.valid }"
+          >
+            {{
+              proposal.data.check.valid
+                ? "建议图通过结构校验"
+                : "建议图校验未通过"
+            }}
+            <p
+              v-for="line in [
+                ...proposal.data.check.errors,
+                ...proposal.data.check.warnings,
+              ]"
+            >
+              {{ line }}
+            </p>
+          </div>
+          <div class="proposed-stages">
+            <div
+              v-for="n in (
+                proposal?.data.value.graph ||
+                proposal?.data.value.suggested_graph
+              )?.nodes"
+            >
+              <strong>{{ n.title }}</strong><small
+                >{{ n.agent_id }} · {{ n.mode }} · 依赖
+                {{ n.depends_on.join("、") || "无" }}</small
+              >
+              <p>{{ n.role }}</p>
+            </div>
+          </div>
+          <details>
+            <summary>完整建议 JSON</summary>
+            <pre>{{ JSON.stringify(proposal?.data.value, null, 2) }}</pre>
+          </details></template
+        >
+        <template v-if="modal === 'version'"
+          ><p>版本 {{ versionView.data.hash }}</p>
+          <details v-for="change in versionView.data.changes">
+            <summary>{{ change.status }} · {{ change.path }}</summary>
+            <pre>{{ change.diff }}</pre>
+          </details></template
+        ><template v-if="modal === 'revision'"
+          ><p>
+            如已有未交付的修改草稿，将把这次意见追加到草稿；否则基于当前交付创建一份。继承资料、模型和预算，可重新设计拓扑，旧交付记录保留。零散意见可先在草稿中累积，再统一运行。
+          </p>
+          <textarea
+            v-model="feedback"
+            rows="7"
+            placeholder="哪些地方不满意？需要新增或调整什么？"
+          />
+        </template>
+        <template v-if="modal === 'resume'"
+          ><p v-if="run">
+            <strong>恢复运行 {{ run.run.id.slice(0, 8) }}</strong
+            ><br />开始
+            {{ timeLabel(run.telemetry?.started_at || run.run.created_at) }} ·
+            已完成 {{ completed }} 个阶段<br />{{ run.run.data.message }}
+          </p>
+          <p>
+            将沿用已确认的拓扑，保留已完成的阶段。失败或中断的节点会重试，预算继续累计。
+          </p>
+          <p class="risk-note">
+            追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
+          </p>
+          <label
+            >本次追加指令（可选）<textarea
+              v-model="instruction"
+              rows="5"
+            /></label
+        ></template>
+        <template v-if="modal === 'interrupt'"
+          ><p>
+            将停止当前节点的模型请求或测试进程，保留已接收的部分输出。已发送到供应商的请求可能仍计费。检查上下文后可追加指令并恢复。
+          </p></template
+        >
+        <template v-if="modal === 'cancel'"
+          ><p>终止本次模型与测试任务，保留已完成的文档和执行记录。</p></template
+        >
+        <template v-if="modal === 'document'"
+          ><label
+            >资料名称<input
+              v-model="documentForm.name"
+              :disabled="active" /></label
+          ><label
+            >完整原文<textarea
+              v-model="documentForm.text"
+              rows="17"
+              :disabled="active"
+            />
+          </label>
+          <p class="field-hint">
+            保存为不可变的新版本，不覆盖旧资料；运行中的项目暂不可修改资料。
+          </p></template
+        >
+        <template v-if="modal === 'folder' || modal === 'project-folder'"
+          ><div class="input-action">
+            <input
+              v-model="folderInput"
+              @keydown.enter="
+                listFolder(folderInput).catch((e: any) => tell(e.message))
+              "
+            /><button
+              @click="
+                listFolder(folderInput).catch((e: any) => tell(e.message))
+              "
+            >
+              打开
+            </button>
+          </div>
+          <button class="folder-row" @click="listFolder(folder.parent)">
+            .. 上级目录</button
+          ><button
+            v-for="f in folder?.folders"
+            class="folder-row"
+            @click="listFolder(f.path)"
+          >
+            <FolderOpen :size="16" />{{ f.name }}
+          </button></template
+        >
+      </div>
+      <footer>
+        <button
+          v-if="modal === 'budget'"
+          class="primary"
+          :disabled="!!busy"
+          @click="extendBudget"
+        >
+          确认追加预算</button
+        ><button
+          v-if="modal === 'proposal' && proposal?.data.status !== 'applied'"
+          class="quiet"
+          @click="
+            post('/proposals/' + proposal.id + '/dismiss').then(
+              () => (modal = ''),
+            )
+          "
+        >
+          放弃本方案</button
+        ><span
+          v-if="modal === 'proposal' && proposalBlockReason"
+          class="proposal-block-reason"
+          >{{ proposalBlockReason }}</span
+        >
+        <button
+          v-if="
+            modal === 'proposal' &&
+            (proposal?.data.action !== 'advise' || !!proposal?.data.check) &&
+            (!proposal?.data.check?.valid ||
+              proposal?.data.status === 'dismissed')
+          "
+          :disabled="!!busy || active || published"
+          @click="plan('design', true)"
+        >
+          修复并重新校验
+        </button>
+        <button @click="modal = ''">关闭</button
+        ><button
+          v-if="modal === 'graph-json'"
+          class="primary"
+          @click="
+            () => {
+              try {
+                const g = JSON.parse(graphJson);
+                if (!Array.isArray(g.nodes)) throw Error('需要 nodes 数组');
+                changeGraph(g);
+                modal = '';
+              } catch (e: any) {
+                tell(e.message);
+              }
+            }
+          "
+        >
+          应用草稿</button
+        ><button
+          v-if="modal === 'project'"
+          class="primary"
+          :disabled="!!busy || !draft.name || draft.task.length < 5"
+          @click="create"
+        >
+          创建项目 <ArrowUpRight :size="15" /></button
+        ><button
+          v-if="
+            modal === 'proposal' &&
+            (proposal?.data.action !== 'advise' || !!proposal?.data.check)
+          "
+          class="primary"
+          :disabled="!!busy || !!proposalBlockReason"
+          @click="adopt"
+        >
+          {{
+            proposal?.data.status === "applied"
+              ? "已应用"
+              : "应用到当前开发版本"
+          }}</button
+        ><button
+          v-if="modal === 'version'"
+          class="primary"
+          :disabled="!!busy"
+          @click="
+            task('创建版本分支', async () => {
+              const p = await post(
+                '/projects/' +
+                  project!.id +
+                  '/versions/' +
+                  versionView.id +
+                  '/branch',
+              );
+              modal = '';
+              projects = await api('/projects');
+              await choose(p.id);
+              editBrief();
+              tell('已从该版本创建独立项目');
+            })
+          "
+        >
+          从此版本继续</button
+        ><button
+          v-if="modal === 'revision'"
+          class="primary"
+          :disabled="!!busy || feedback.trim().length < 2"
+          @click="revise"
+        >
+          创建修改轮次</button
+        ><button
+          v-if="modal === 'resume'"
+          class="primary"
+          :disabled="!!busy"
+          @click="control('resume')"
+        >
+          继续运行</button
+        ><button
+          v-if="modal === 'interrupt'"
+          class="danger"
+          @click="control('interrupt')"
+        >
+          确认中断节点</button
+        ><button
+          v-if="modal === 'cancel'"
+          class="danger"
+          @click="control('cancel')"
+        >
+          确认终止</button
+        ><button
+          v-if="modal === 'document'"
+          class="primary"
+          :disabled="!!busy || active"
+          @click="saveDocument"
+        >
+          保存新版本</button
+        ><button
+          v-if="modal === 'folder' || modal === 'project-folder'"
+          class="primary"
+          @click="selectFolder"
+        >
+          选择此目录
+        </button>
+      </footer>
+    </section>
+  </div>
+  <div
+    v-if="callView"
+    class="modal-backdrop"
+    @click.self="callView = undefined"
+  >
+    <section class="modal wide context-modal">
+      <header>
+        <div>
+          <span class="section-eyebrow">ACTUAL MODEL CONTEXT</span>
+          <h2>
+            {{ contextPart === "input" ? "真实请求上下文" : "模型可见输出" }}
+          </h2>
+          <p>
+            {{ callView.model }} · {{ callView.status }} · 思考
+            {{ callView.reasoning_effort || "auto" }} ·
+            {{ callView.total.toLocaleString() }} 字符
+          </p>
+        </div>
+        <button class="icon-button" @click="callView = undefined">
+          <X :size="20" />
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="button-row">
+          <button @click="rawContext = false">可读视图</button
+          ><button @click="rawContext = true">原始记录</button>
+        </div>
+        <ModelActivity
+          v-if="contextPart === 'output' && !rawContext"
+          :call-id="callView.id"
+          @open-file="
+            (path) => {
+              callView = undefined;
+              openFile(path);
+            }
+          "
+        />
+        <pre v-else>{{ callView.content }}</pre>
+        <button
+          v-if="
+            (rawContext || contextPart === 'input') &&
+            callView.content.length < callView.total
+          "
+          @click="moreContext"
+        >
+          加载更多
+        </button>
+      </div>
+      <footer>
+        <small>展示实际发送的提示与模型返回的可见文本。</small
+        ><button
+          @click="
+            showContext(
+              callView.id,
+              contextPart === 'input' ? 'output' : 'input',
+            )
+          "
+        >
+          切换到{{ contextPart === "input" ? "输出" : "输入" }}
+        </button>
+      </footer>
+    </section>
+  </div>
+</template>

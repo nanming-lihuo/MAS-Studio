@@ -1,0 +1,277 @@
+"""Versioned graph contracts, independent of canvas layout and provider transport."""
+
+import copy
+import hashlib
+import json
+import re
+from .config import DomainError
+from .model_options import EFFORTS
+
+STAGES = {
+    "requirements": "需求分析",
+    "feasibility": "可行性分析",
+    "architecture": "概要设计",
+    "detailed": "详细设计",
+    "interfaces": "接口契约",
+    "database": "数据库设计",
+    "implementation": "代码实现",
+    "review": "代码评审",
+    "tests": "测试验收",
+}
+LIGHT = {"requirements", "architecture", "implementation", "review", "tests"}
+KINDS = set(STAGES) | {"document", "report"}
+
+
+def template(profile="standard"):
+    order = list(STAGES) if profile == "standard" else [k for k in STAGES if k in LIGHT]
+    deps = {
+        "requirements": [],
+        "feasibility": ["requirements"],
+        "architecture": ["feasibility"],
+        "detailed": ["architecture"],
+        "interfaces": ["detailed"],
+        "database": ["detailed"],
+        "implementation": ["interfaces", "database"],
+        "review": ["implementation"],
+        "tests": ["implementation"],
+    }
+    if profile == "light":
+        deps.update(architecture=["requirements"], implementation=["architecture"])
+    return {
+        "complexity": "medium",
+        "rationale": "以需求和契约为基线，设计分支并行，评审与测试验证同一版本。",
+        "uses_database": False,
+        "engineering_standards": "清晰命名、明确接口、必要注释；凭证来自环境；以真实构建/测试结果验收。",
+        "nodes": [
+            {
+                "id": k,
+                "kind": k,
+                "title": STAGES[k],
+                "role": STAGES[k],
+                "agent_id": (
+                    "designer"
+                    if k in {"architecture", "detailed", "interfaces", "database"}
+                    else k
+                ),
+                "depends_on": deps[k],
+                "reason": "读取上游产物与交接约定",
+                "mode": "single",
+                "owned_files": [],
+                "position": {"x": i * 230, "y": 110},
+            }
+            for i, k in enumerate(order)
+        ],
+    }
+
+
+def validate(graph, profile="standard"):
+    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+        raise DomainError("拓扑需要 nodes 数组")
+    nodes = graph["nodes"]
+    if not 5 <= len(nodes) <= 32:
+        raise DomainError("阶段节点数量应在 5–32 之间")
+    if any(not isinstance(n, dict) for n in nodes):
+        raise DomainError("阶段节点必须是对象")
+    ids = [n.get("id") for n in nodes]
+    if any(
+        not isinstance(i, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", i)
+        for i in ids
+    ) or len(set(ids)) != len(ids):
+        raise DomainError("节点标识不合法或重复")
+    by = {n["id"]: n for n in nodes}
+    counts = {k: sum(n.get("kind") == k for n in nodes) for k in KINDS}
+    required = LIGHT if profile == "light" else set(STAGES)
+    if any(not counts[k] for k in required):
+        raise DomainError(
+            "遗漏必要阶段：" + "、".join(STAGES[k] for k in required if not counts[k])
+        )
+    if counts["tests"] != 1:
+        raise DomainError(
+            "每轮必须有且只有一个最终测试执行节点；可增设文档型独立验收样例节点"
+        )
+    writers = [n for n in nodes if n.get("kind") == "implementation"]
+    for n in nodes:
+        for field in ("provider_id", "model", "reasoning_effort"):
+            if n.get(field) is not None and not isinstance(n[field], str):
+                raise DomainError("节点模型与思考配置需要字符串")
+        if n.get("reasoning_effort") and n["reasoning_effort"] not in EFFORTS:
+            raise DomainError("节点思考强度无效")
+        if n.get("kind") not in KINDS:
+            raise DomainError("不支持的执行类型")
+        if not all(
+            isinstance(n.get(k), str) and n[k].strip()
+            for k in ("title", "role", "agent_id")
+        ):
+            raise DomainError("节点需要名称、职责和智能体标识")
+        if not isinstance(n.get("depends_on"), list) or any(
+            not isinstance(d, str) or d not in by or d == n["id"]
+            for d in n["depends_on"]
+        ):
+            raise DomainError("存在无效依赖或自环")
+        if len(set(n["depends_on"])) != len(n["depends_on"]):
+            raise DomainError("依赖重复")
+        if n.get("mode", "single") not in {"single", "parallel", "challenge"}:
+            raise DomainError("未知内部协作模式")
+        if n.get("mode", "single") != "single" and n["kind"] != "implementation":
+            raise DomainError("内部团队仅用于实现工作包")
+        if n.get("mode", "single") != "single" and graph.get("complexity") != "complex":
+            raise DomainError("只有复杂任务启用内部团队")
+        owned = n.get("owned_files", [])
+        if not isinstance(owned, list) or any(
+            not isinstance(f, str)
+            or not f
+            or f.startswith(("/", "."))
+            or ".." in f.split("/")
+            or "\\" in f
+            or ":" in f
+            for f in owned
+        ):
+            raise DomainError("文件归属需要安全的相对路径清单")
+        if n.get("mode") == "parallel":
+            packages = n.get("work_packages", [])
+            if not isinstance(packages, list) or len(packages) != 2:
+                raise DomainError("并行节点需要两个 work_packages")
+            all_files = []
+            for p in packages:
+                if (
+                    not isinstance(p, dict)
+                    or not p.get("scope")
+                    or not isinstance(p.get("files"), list)
+                    or not p["files"]
+                ):
+                    raise DomainError("工作包需有 scope 和 files")
+                for f in p["files"]:
+                    if (
+                        not isinstance(f, str)
+                        or not f
+                        or f.startswith(("/", "."))
+                        or ".." in f.split("/")
+                        or "\\" in f
+                        or ":" in f
+                    ):
+                        raise DomainError("工作包路径不合法")
+                all_files += p["files"]
+            if len(set(all_files)) != len(all_files):
+                raise DomainError("内部并行文件归属重叠")
+    if len(writers) > 1:
+        owned = []
+        for n in writers:
+            if not n.get("owned_files"):
+                raise DomainError("多个实现节点必须各自声明精确 owned_files")
+            owned += n["owned_files"]
+        if len(owned) != len(set(owned)):
+            raise DomainError("实现节点文件归属重叠")
+    writer_agents = {n["agent_id"] for n in writers}
+    if any(
+        n["agent_id"] in writer_agents
+        for n in nodes
+        if n["kind"] in {"review", "tests"}
+    ):
+        raise DomainError("实现与独立评审/测试必须使用不同智能体标识")
+    done = set()
+    ordered = []
+    while len(done) < len(nodes):
+        ready = [
+            n for n in nodes if n["id"] not in done and set(n["depends_on"]) <= done
+        ]
+        if not ready:
+            raise DomainError("通信图存在环；返工需展开为下一轮实例")
+        ordered += ready
+        done.update(n["id"] for n in ready)
+    ancestors = {}
+    for n in ordered:
+        ancestors[n["id"]] = set(n["depends_on"])
+        for dep in n["depends_on"]:
+            ancestors[n["id"]] |= ancestors[dep]
+    execution_ids = {
+        n["id"]
+        for n in nodes
+        if n["kind"] in {"implementation", "review", "tests", "report"}
+    }
+    designs = {
+        n["id"]
+        for n in nodes
+        if n["kind"] in set(STAGES) - {"implementation", "review", "tests"}
+        or (n["kind"] == "document" and not (ancestors[n["id"]] & execution_ids))
+    }
+    for n in writers:
+        missing = designs - ancestors[n["id"]]
+        if missing:
+            raise DomainError(
+                "实现节点必须等待需求、必要设计和专项契约就绪："
+                + n["id"]
+                + " 缺少上游 "
+                + "、".join(sorted(missing))
+            )
+    for n in nodes:
+        if (
+            n["kind"] in {"review", "tests"}
+            and not {w["id"] for w in writers} <= ancestors[n["id"]]
+        ):
+            raise DomainError("评审和测试必须读取所有实现节点完成后的候选版本")
+    return ordered
+
+
+def semantic(graph):
+    value = copy.deepcopy(graph)
+    for n in value.get("nodes", []):
+        n.pop("position", None)
+        n.pop("selected", None)
+    return value
+
+
+def signature(project, graph):
+    fields = {
+        k: project.get(k)
+        for k in (
+            "task",
+            "standards",
+            "profile",
+            "executor",
+            "provider_id",
+            "model",
+            "reasoning_effort",
+            "budget",
+            "documents_version",
+            "execution_mode",
+            "workspace_hash",
+        )
+    }
+    fields["graph"] = semantic(graph)
+    for key in ("builtin_skills", "skill_ids"):
+        if key in project:
+            fields[key] = project[key]
+    return hashlib.sha256(
+        json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def inspect(graph, profile):
+    try:
+        ordered = validate(graph, profile)
+    except (DomainError, TypeError, KeyError) as e:
+        return {"valid": False, "errors": [str(e)], "warnings": [], "metrics": {}}
+    depth = {}
+    for n in ordered:
+        depth[n["id"]] = 1 + max((depth[d] for d in n["depends_on"]), default=0)
+    warnings = []
+    if graph.get("complexity") == "complex" and all(
+        n.get("mode", "single") == "single" for n in ordered
+    ):
+        warnings.append("复杂任务可按具体风险增设独立审查或工作包；不必扩大全部节点。")
+    reviewers = [n["id"] for n in ordered if n["kind"] == "review"]
+    if any(
+        set(n["depends_on"]) & set(reviewers) for n in ordered if n["kind"] == "tests"
+    ):
+        warnings.append("测试等待评审完成；若无产物依赖可并行。")
+    return {
+        "valid": True,
+        "errors": [],
+        "warnings": warnings,
+        "metrics": {
+            "nodes": len(ordered),
+            "agents": len({n["agent_id"] for n in ordered}) + 1,
+            "edges": sum(len(n["depends_on"]) for n in ordered),
+            "depth": max(depth.values()),
+        },
+    }

@@ -1,0 +1,1247 @@
+"""Persistent workflow execution. The worker owns scheduling; the browser only issues commands."""
+
+import asyncio
+import copy
+import json
+import os
+import shutil
+from pathlib import Path
+
+from .config import DomainError
+from .files import (
+    root_for,
+    copy_text,
+    text_files,
+    write_batch,
+    validate_files,
+    snapshot,
+    retrieve,
+    diff_files,
+    workspace_hash,
+)
+from .graph import validate, inspect
+from .providers import Providers, ProviderFailure, json_output
+from .prompts import BASE, stage_instruction
+from .security import safe_path, digest, redact
+from .store import now, uid
+from .executors import execute
+from . import database
+
+TERMINAL = {
+    "passed",
+    "failed",
+    "cancelled",
+    "needs_input",
+    "waiting_provider",
+    "environment_required",
+    "budget_exhausted",
+    "interrupted",
+    "limit_reached",
+}
+
+
+class Runner:
+    def __init__(self, store, run_id, owner):
+        self.store = store
+        self.id = run_id
+        self.owner = owner
+        self.providers = Providers(store)
+        self.run = store.get(run_id, "run")
+        self.project = store.get(self.run["project_id"], "project")
+        self.project = {
+            **self.project,
+            "data": self.run["data"].get("project_snapshot", self.project["data"]),
+        }
+        self.root = root_for(self.project) / "runs" / run_id
+        self.work = self.root / "workspace"
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.running = {}
+        self.write_lock = asyncio.Lock()
+        self.model_slots = asyncio.Semaphore(self.run["data"]["budget"]["concurrency"])
+
+    def data(self):
+        return self.store.get(self.id)["data"]
+
+    def update(self, **fields):
+        return self.store.patch(self.id, fields)
+
+    def event(self, type, message, node_id=None, **fields):
+        self.store.event(self.id, type, {"message": message, **fields}, node_id)
+
+    def records(self):
+        return list(reversed(self.store.list("node", parent_id=self.id, limit=1000)))
+
+    def latest(self):
+        result = {}
+        for r in self.records():
+            if not r["data"].get("member_of"):
+                result[r["data"]["stage_id"]] = r
+        return result
+
+    def new_node(self, definition, round=1):
+        return self.store.create(
+            "node",
+            {
+                "stage_id": definition["id"],
+                "definition": definition,
+                "round": round,
+                "status": "pending",
+                "calls": [],
+                "artifacts": [],
+            },
+            project_id=self.project["id"],
+            parent_id=self.id,
+        )
+
+    async def run_job(self):
+        try:
+            data = self.data()
+            old_calls = self.store.list("call", parent_id=self.id, limit=10000)
+            first = data.get("started_at") or min(
+                (
+                    c["data"]["started_at"]
+                    for c in old_calls
+                    if c["data"].get("started_at")
+                ),
+                default=now(),
+            )
+            self.update(started_at=first, ended_at=None, last_resumed_at=now())
+            graph = data["graph"]
+            ordered = validate(graph, self.project["data"]["profile"])
+            if graph.get("uses_database"):
+                binding = await asyncio.to_thread(
+                    database.prepare, self.store, self.project["id"], self.id
+                )
+                self.update(database_schema=binding["data"]["schema"])
+            if not self.records():
+                copy_text(root_for(self.project) / "workspace", self.work)
+                for definition in ordered:
+                    self.new_node(definition)
+                self.event("run.started", "确认拓扑已装载，开始执行；原项目不被覆盖")
+            self.update(status="running", message="按确认的拓扑调度")
+            if not self.data().get("baseline_checked"):
+                await self.prepare_baseline()
+            while True:
+                self.store.heartbeat(self.id, self.owner)
+                data = self.data()
+                latest = {
+                    k: r
+                    for k, r in self.latest().items()
+                    if k in {n["id"] for n in ordered}
+                }
+                if data.get("cancel_requested"):
+                    for task in self.running.values():
+                        task.cancel()
+                    await asyncio.gather(*self.running.values(), return_exceptions=True)
+                    self.update(
+                        status="cancelled", message="用户取消，已提交产物与部分输出保留"
+                    )
+                    return
+                for node_id, task in list(self.running.items()):
+                    if self.store.get(node_id)["data"].get("interrupt_requested"):
+                        task.cancel()
+                    if task.done():
+                        error = task.exception() if not task.cancelled() else None
+                        self.running.pop(node_id)
+                        if error:
+                            self.event("node.error", str(error), node_id)
+                if (
+                    any(
+                        r["data"]["status"]
+                        in {
+                            "failed",
+                            "interrupted",
+                            "waiting_provider",
+                            "environment_required",
+                            "budget_exhausted",
+                            "needs_input",
+                        }
+                        for r in latest.values()
+                    )
+                    and not self.running
+                ):
+                    bad = next(
+                        r
+                        for r in latest.values()
+                        if r["data"]["status"]
+                        in {
+                            "failed",
+                            "interrupted",
+                            "waiting_provider",
+                            "environment_required",
+                            "budget_exhausted",
+                            "needs_input",
+                        }
+                    )
+                    self.update(
+                        status=bad["data"]["status"],
+                        message=bad["data"].get("error", "节点未完成"),
+                    )
+                    return
+                if data.get("pause_requested"):
+                    if not self.running:
+                        self.update(
+                            status="paused", message="已到达阶段边界，可追加指令后继续"
+                        )
+                    await asyncio.sleep(0.3)
+                    continue
+                completed = {
+                    key
+                    for key, value in latest.items()
+                    if value["data"]["status"] == "completed"
+                }
+                writers = [n for n in ordered if n["kind"] == "implementation"]
+                if (
+                    writers
+                    and all(n["id"] in completed for n in writers)
+                    and not data.get("candidate_version")
+                ):
+                    self.seal("initial")
+                if len(completed) == len(ordered) and not self.running:
+                    break
+                active_agents = {
+                    self.store.get(id)["data"]["definition"]["agent_id"]
+                    for id in self.running
+                }
+                capacity = data["budget"]["concurrency"] - len(self.running)
+                for definition in ordered:
+                    record = latest[definition["id"]]
+                    if capacity <= 0:
+                        break
+                    if (
+                        record["data"]["status"] != "pending"
+                        or record["id"] in self.running
+                    ):
+                        continue
+                    if (
+                        not set(definition["depends_on"]) <= completed
+                        or definition["agent_id"] in active_agents
+                    ):
+                        continue
+                    if definition["kind"] in {
+                        "review",
+                        "tests",
+                    } and not self.data().get("candidate_version"):
+                        continue
+                    self.running[record["id"]] = asyncio.create_task(self.stage(record))
+                    active_agents.add(definition["agent_id"])
+                    capacity -= 1
+                if not self.running and not completed and not capacity:
+                    raise DomainError("没有可调度节点")
+                await asyncio.sleep(0.25)
+            await self.repair()
+        except asyncio.CancelledError:
+            self.update(
+                status=(
+                    "cancelled"
+                    if self.data().get("cancel_requested")
+                    else "interrupted"
+                ),
+                message="执行已中断，已完成证据保留",
+            )
+            for task in self.running.values():
+                task.cancel()
+            await asyncio.gather(*self.running.values(), return_exceptions=True)
+            raise
+        except Exception as error:
+            status = (
+                "waiting_provider"
+                if isinstance(error, ProviderFailure)
+                else (
+                    "budget_exhausted"
+                    if "预算" in str(error)
+                    else (
+                        "environment_required"
+                        if "MySQL" in str(error) or "缺少" in str(error)
+                        else "failed"
+                    )
+                )
+            )
+            self.update(
+                status=status,
+                message=(
+                    str(error)
+                    if isinstance(error, DomainError)
+                    else "工作流内部错误，查看事件记录"
+                ),
+            )
+            self.event("run.error", str(error))
+        finally:
+            for task in self.running.values():
+                if not task.done():
+                    task.cancel()
+            if self.running:
+                await asyncio.gather(*self.running.values(), return_exceptions=True)
+            self.update(ended_at=now())
+            self.report()
+
+    def seal(self, label):
+        folder = self.root / "snapshots" / (label + "_" + uid())
+        _, entries = snapshot(self.work, folder)
+        version = digest(
+            json.dumps(
+                {
+                    k: v
+                    for k, v in entries.items()
+                    if not k.startswith(("tests/", "src/test/"))
+                },
+                sort_keys=True,
+            )
+        )
+        self.update(candidate_version=version, candidate_snapshot=str(folder))
+        self.event("snapshot.created", "候选代码快照已冻结", version=version)
+        return version
+
+    async def prepare_baseline(self):
+        data = self.data()
+        if not data.get("source_baseline_hash"):
+            folder = self.root / "snapshots" / ("source_" + uid())
+            value, _ = snapshot(self.work, folder)
+            self.update(
+                source_baseline_hash=value, source_baseline_snapshot=str(folder)
+            )
+        has_tests = (
+            bool(list((self.work / "tests").glob("test*.py")))
+            if self.project["data"]["executor"] == "python"
+            else bool(
+                list((self.work / "tests").glob("*.test.*"))
+                or list((self.work / "src" / "test").rglob("*.java"))
+            )
+        )
+        if has_tests:
+            definition = {
+                "id": "source_baseline",
+                "kind": "document",
+                "title": "既有版本基线验证",
+                "role": "冻结源版本并实际执行原有回归测试",
+                "agent_id": "runtime",
+                "depends_on": [],
+                "mode": "single",
+            }
+            record = self.ensure_node(definition, 0)
+            self.store.patch(record["id"], {"status": "running", "started_at": now()})
+            try:
+                result = await self.guarded(
+                    record,
+                    execute(
+                        self.project["data"]["executor"],
+                        self.work,
+                        data["execution_mode"],
+                        data["budget"]["test_timeout"],
+                        lambda line: self.event(
+                            "test.output", line[:1500], record["id"]
+                        ),
+                        runtime_env=database.environment(self.store, self.id),
+                        on_command=lambda command: self.event(
+                            "test.command_started",
+                            "开始执行基线测试",
+                            record["id"],
+                            command=command,
+                        ),
+                    ),
+                )
+                self.artifact(record, "logs/baseline-execution.txt", result["log"])
+                report = self.artifact(
+                    record,
+                    "docs/baseline.md",
+                    "# 既有版本基线验证\n\n```json\n"
+                    + json.dumps(
+                        {k: v for k, v in result.items() if k != "log"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n```\n\n源快照：`"
+                    + self.data()["source_baseline_hash"]
+                    + "`\n",
+                )
+                self.store.patch(
+                    record["id"],
+                    {
+                        "status": "completed",
+                        "summary": f"原有回归实际执行 {result['total']} 条，通过：{result['passed']}",
+                        "test_result": {k: v for k, v in result.items() if k != "log"},
+                        "ended_at": now(),
+                    },
+                )
+                self.update(
+                    baseline_validation={k: v for k, v in result.items() if k != "log"},
+                    baseline_report=report,
+                )
+                self.stage_report(record)
+            except BaseException:
+                self.store.patch(
+                    record["id"], {"status": "interrupted", "error": "基线执行尚未完成"}
+                )
+                raise
+        self.update(baseline_checked=True)
+
+    def context(self, record):
+        definition = record["data"]["definition"]
+        project = self.project["data"]
+        data = self.data()
+        docs = [self.store.get(i, "document") for i in data.get("document_ids", [])]
+        parts = [
+            "用户需求：\n" + project["task"],
+            "团队规范：\n" + project.get("standards", ""),
+            "工程约定：\n" + data["graph"].get("engineering_standards", ""),
+            f"执行环境：{project['executor']}；文件根目录是当前工作区。",
+        ]
+        if data.get("instruction"):
+            parts.append("本轮追加指令（注意适用范围）：\n" + data["instruction"])
+        parts.append(
+            "平台已冻结源代码基线，哈希："
+            + str(data.get("source_baseline_hash", "尚无"))
+            + "。基线测试实际结果："
+            + json.dumps(
+                data.get(
+                    "baseline_validation",
+                    {"applicable": False, "reason": "没有既有回归测试"},
+                ),
+                ensure_ascii=False,
+            )
+            + "。以上由平台真实执行，无需实现者重复执行或等待人工冻结。新候选验证由后续测试节点执行；若任务可实施，当前实现节点须提交实际产品代码。"
+        )
+        if data.get("database_schema"):
+            parts.append(
+                "数据库：已准备独立 MySQL 库 "
+                + data["database_schema"]
+                + "。仅通过 MYSQL_HOST、MYSQL_PORT、MYSQL_USER、MYSQL_PASSWORD、MYSQL_DATABASE 环境变量连接。测试使用此专用库，禁止操作其他库。"
+            )
+        materials = retrieve(docs, project["task"] + " " + definition["role"], 14000)
+        if materials:
+            parts.append("引用材料（原文仍保存在资料库）：\n" + materials)
+        latest = self.latest()
+        artifacts = []
+        for dep in definition.get("depends_on", []):
+            if dep in latest:
+                item = latest[dep]["data"]
+                parts.append(f"上游 {dep} 交接：{item.get('summary','')}")
+                artifacts += item.get("artifacts", [])
+        # Prefer direct dependencies, then walk their upstream contracts.
+        pending = list(definition.get("depends_on", []))
+        seen = set()
+        while pending:
+            dep = pending.pop()
+            item = latest.get(dep, {}).get("data", {})
+            if dep in seen or item.get("status") != "completed":
+                continue
+            seen.add(dep)
+            artifacts.extend(item.get("artifacts", []))
+            pending.extend(item.get("definition", {}).get("depends_on", []))
+        artifacts.sort(key=lambda ref: "/reports/" in ref)
+        size = sum(map(len, parts))
+        context_documents = []
+        seen_documents = set()
+        for ref in dict.fromkeys(artifacts):
+            path = safe_path(root_for(self.project), ref)
+            if (
+                path.suffix in {".md", ".txt", ".html"}
+                and path.is_file()
+                and "/logs/" not in ref
+            ):
+                text = path.read_text(encoding="utf-8", errors="replace")[:5000]
+                if digest(text) in seen_documents:
+                    continue
+                if size + len(text) < 65000:
+                    parts.append(f"产物 {ref}\n{text}")
+                    seen_documents.add(digest(text))
+                    context_documents.append(
+                        {
+                            "path": ref,
+                            "characters": len(text),
+                            "truncated": path.stat().st_size
+                            > len(text.encode("utf-8")),
+                        }
+                    )
+                    size += len(text)
+        self.store.patch(record["id"], {"context_documents": context_documents})
+        if definition["kind"] in {"implementation", "review", "tests", "report"}:
+            for p in text_files(self.work):
+                if definition["kind"] == "implementation" and p.relative_to(
+                    self.work
+                ).as_posix().startswith("tests/"):
+                    continue
+                text = p.read_text(encoding="utf-8", errors="replace")
+                if size + len(text) > 105000:
+                    continue
+                parts.append(f"当前代码 {p.relative_to(self.work).as_posix()}\n{text}")
+                size += len(text)
+        if definition.get("fix_evidence"):
+            parts.append("实际失败与修复依据：\n" + definition["fix_evidence"])
+        return "\n\n".join(parts)
+
+    async def model(self, record, system, prompt):
+        from .skills import for_node
+
+        loaded = for_node(
+            self.data().get("skill_snapshot", []), record["data"]["definition"]
+        )
+        if loaded:
+            refs = [{k: s[k] for k in ("id", "name", "version")} for s in loaded]
+            self.store.patch(record["id"], {"skill_refs": refs})
+            prompt += (
+                "\n\n本节点按需加载的工作 Skill（不授予额外执行权限）：\n"
+                + "\n".join(
+                    s["name"] + " @" + s["version"] + "\n" + s["content"]
+                    for s in loaded
+                )
+            )
+        definition = record["data"]["definition"]
+        data = self.data()
+        async with self.model_slots:
+            response = await self.providers.generate(
+                definition.get("provider_id") or data["provider_id"],
+                definition.get("model") or data.get("model"),
+                system,
+                prompt,
+                self.project["id"],
+                self.id,
+                record["id"],
+                max_output=data["budget"]["output_tokens"],
+                reasoning_effort=definition.get("reasoning_effort")
+                or data.get("reasoning_effort")
+                or "auto",
+            )
+        calls = self.store.get(record["id"])["data"].get("calls", []) + [
+            response["call_id"]
+        ]
+        self.store.patch(record["id"], {"calls": calls})
+        return json_output(response["text"])
+
+    async def team(self, record, prompt):
+        definition = record["data"]["definition"]
+        members = []
+
+        async def member(role, prompt):
+            r = self.store.create(
+                "node",
+                {
+                    "stage_id": definition["id"] + "_member_" + uid()[:6],
+                    "definition": {**definition, "role": role, "mode": "single"},
+                    "round": record["data"]["round"],
+                    "status": "running",
+                    "member_of": record["id"],
+                    "started_at": now(),
+                    "calls": [],
+                },
+                project_id=self.project["id"],
+                parent_id=self.id,
+            )
+            members.append(r["id"])
+            self.store.patch(record["id"], {"members": list(members)})
+            try:
+                result = await self.model(r, BASE + "\n本次职责：" + role, prompt)
+                self.store.patch(
+                    r["id"],
+                    {
+                        "status": "completed",
+                        "summary": result.get("summary", "已完成"),
+                        "ended_at": now(),
+                    },
+                )
+                self.artifact(
+                    r,
+                    "teams/" + r["id"] + ".json",
+                    json.dumps(result, ensure_ascii=False, indent=2),
+                )
+                return result
+            except BaseException:
+                self.store.patch(r["id"], {"status": "interrupted", "ended_at": now()})
+                raise
+
+        if definition["mode"] == "parallel":
+            packages = definition["work_packages"]
+            results = await asyncio.gather(
+                *(
+                    member(
+                        "分工实现者 " + str(i + 1),
+                        prompt
+                        + "\n只提交此工作包精确 files 清单："
+                        + json.dumps(p, ensure_ascii=False),
+                    )
+                    for i, p in enumerate(packages)
+                ),
+                return_exceptions=True,
+            )
+            files = {}
+            for p, result in zip(packages, results):
+                if isinstance(result, BaseException):
+                    raise result
+                if not isinstance(result.get("files"), dict) or set(
+                    result["files"]
+                ) != set(p["files"]):
+                    raise DomainError("并行成员越过文件归属，未合并产品代码")
+                files.update(result["files"])
+            return {
+                "files": files,
+                "summary": "两个隔离工作包已合并，等待独立评审和测试。",
+            }
+        result = await member("实现者", prompt)
+        for i in range(2):
+            critique = await member(
+                "证据审查者",
+                prompt
+                + "\n审查候选实现，返回 summary、issues 数组；每项含 severity(blocking|advisory),requirement,file,quote,verification,description。只有有据阻断项才要求修复。候选："
+                + json.dumps(result, ensure_ascii=False),
+            )
+            issues = critique.get("issues", [])
+            blocking = [
+                x
+                for x in issues
+                if isinstance(x, dict)
+                and x.get("severity") == "blocking"
+                and isinstance(x.get("quote"), str)
+                and x["quote"].strip()
+                and x["quote"] in result.get("files", {}).get(x.get("file"), "")
+                and x.get("requirement")
+                and x.get("verification")
+            ]
+            self.artifact(
+                record,
+                f"docs/team-review-{i+1}.md",
+                "# 内部审查\n\n```json\n"
+                + json.dumps(
+                    {"issues": issues, "accepted_blockers": blocking},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n```",
+            )
+            if not blocking:
+                return result
+            if i == 1:
+                raise DomainError("内部审查两轮后仍有有据阻断项，已停止并保留记录")
+            result = await member(
+                "实现者：据证修复",
+                prompt
+                + "\n候选与阻断问题："
+                + json.dumps(
+                    {"candidate": result, "blocking": blocking}, ensure_ascii=False
+                ),
+            )
+
+    def artifact(self, record, name, text):
+        attempt = self.store.get(record["id"])["data"].get("attempt", 0)
+        folder = self.root / "artifacts" / record["id"] / f"attempt-{attempt}"
+        write_batch(folder, {name: text})
+        path = (folder / name).relative_to(root_for(self.project)).as_posix()
+        self.store.create(
+            "artifact",
+            {
+                "path": path,
+                "name": name,
+                "hash": digest(text),
+                "node_id": record["id"],
+                "round": record["data"]["round"],
+            },
+            project_id=self.project["id"],
+            parent_id=self.id,
+        )
+        current = self.store.get(record["id"])["data"].get("artifacts", [])
+        if path not in current:
+            self.store.patch(record["id"], {"artifacts": current + [path]})
+        return path
+
+    async def stage(self, record, retest=False):
+        definition = record["data"]["definition"]
+        kind = definition["kind"]
+        self.store.patch(
+            record["id"],
+            {
+                "status": "running",
+                "started_at": now(),
+                "ended_at": None,
+                "interrupt_requested": False,
+                "attempt": self.store.get(record["id"])["data"].get("attempt", 0) + 1,
+            },
+        )
+        self.event("node.started", definition["title"], record["id"])
+        try:
+            if retest:
+                value = {"summary": "保留原有用例，对修复版本重新执行", "files": {}}
+            else:
+                prompt = (
+                    self.context(record)
+                    + "\n\n当前阶段指令：\n"
+                    + stage_instruction(
+                        definition,
+                        self.project["data"]["executor"],
+                        self.project["data"]["profile"],
+                    )
+                )
+                previous_error = self.store.get(record["id"])["data"].get("error")
+                if previous_error:
+                    prompt += (
+                        "\n上次执行失败，已保留原输出；请据此纠正交付："
+                        + previous_error
+                    )
+                for response_attempt in range(2):
+                    try:
+                        value = (
+                            await self.team(record, prompt)
+                            if definition.get("mode", "single") != "single"
+                            else await self.model(record, BASE, prompt)
+                        )
+                        if value.get("status") == "needs_input":
+                            raise DomainError(
+                                "需要用户确认："
+                                + str(
+                                    value.get("questions")
+                                    or value.get("summary", "需求存在歧义")
+                                )
+                            )
+                        validate_files(value.get("files"))
+                        break
+                    except ProviderFailure:
+                        raise
+                    except DomainError as e:
+                        if response_attempt or "需要用户确认" in str(e):
+                            raise
+                        self.event(
+                            "output.retry",
+                            "输出结构校验失败，仅纠正一次：" + str(e),
+                            record["id"],
+                        )
+                        prompt += (
+                            "\n前次响应未能提交可用产物，原因："
+                            + str(e)
+                            + "。只纠正输出格式和当前阶段交付，返回完整合法 JSON、非空 files 和 summary；不要仅复述计划或返回空文件。"
+                        )
+                files = value["files"]
+                for path, content in files.items():
+                    if any(
+                        secret and secret in content
+                        for secret in self.providers.secrets()
+                    ):
+                        raise DomainError("模型输出包含实际凭证，已拒绝写入")
+                    if kind == "implementation":
+                        if path.startswith(("tests/", "src/test/", "docs/")):
+                            raise DomainError("实现者不得修改测试或阶段文档")
+                        owned = definition.get("owned_files", [])
+                        if owned and path not in owned:
+                            raise DomainError("实现者越过 declared owned_files")
+                    elif kind == "tests":
+                        if not (
+                            path.startswith(("tests/", "src/test/"))
+                            or path in {"docs/test-plan.md", "docs/test-cases.md"}
+                        ):
+                            raise DomainError("测试者只能写测试与测试文档")
+                        existing = safe_path(self.work, path)
+                        if (
+                            existing.exists()
+                            and path.startswith(("tests/", "src/test/"))
+                            and existing.read_text(encoding="utf-8") != content
+                        ):
+                            raise DomainError("禁止覆盖既有回归测试，请新增用例文件")
+                    elif not (path.startswith("docs/") or path.startswith("assets/")):
+                        raise DomainError("评审/文档角色只写文档和图形资源")
+                if (
+                    kind == "tests"
+                    and not {"docs/test-plan.md", "docs/test-cases.md"} <= files.keys()
+                ):
+                    raise DomainError("测试交付缺少计划或用例说明")
+                if kind not in {"implementation", "tests"} and not any(
+                    p.startswith("docs/") and Path(p).suffix in {".md", ".html", ".txt"}
+                    for p in files
+                ):
+                    raise DomainError("阶段缺少可阅读的中间文档")
+                if kind == "requirements" and (
+                    not isinstance(value.get("requirements"), list)
+                    or not value["requirements"]
+                ):
+                    raise DomainError(
+                        "需求分析缺少编号、条目与验收标准的 requirements 清单"
+                    )
+                if kind == "review" and value.get("verdict") not in {
+                    "pass",
+                    "changes_requested",
+                }:
+                    raise DomainError("评审需要明确 verdict")
+                for path, content in files.items():
+                    if kind != "implementation" and path.startswith(
+                        ("docs/", "assets/")
+                    ):
+                        self.artifact(record, path, content)
+                products = {
+                    p: t
+                    for p, t in files.items()
+                    if kind == "implementation"
+                    or not p.startswith(("docs/", "assets/"))
+                }
+                if products:
+                    async with self.write_lock:
+                        import difflib
+
+                        changes = []
+                        for name, content in products.items():
+                            target = safe_path(self.work, name)
+                            old = (
+                                target.read_text(encoding="utf-8")
+                                if target.exists()
+                                else ""
+                            )
+                            diff = "".join(
+                                difflib.unified_diff(
+                                    old.splitlines(True),
+                                    content.splitlines(True),
+                                    fromfile="a/" + name,
+                                    tofile="b/" + name,
+                                )
+                            )
+                            if diff:
+                                changes.append(
+                                    {
+                                        "path": name,
+                                        "status": (
+                                            "modified" if target.exists() else "added"
+                                        ),
+                                        "diff": diff[:100000],
+                                    }
+                                )
+                        write_batch(self.work, products)
+                        self.store.patch(record["id"], {"file_changes": changes})
+                        self.event(
+                            "files.written",
+                            "已实际写入 " + str(len(changes)) + " 个变更文件",
+                            record["id"],
+                        )
+                if value.get("requirements") and kind == "requirements":
+                    self.update(requirements=value["requirements"])
+            result = {
+                "status": "completed",
+                "summary": str(value.get("summary", "阶段完成")),
+                "ended_at": now(),
+            }
+            if kind == "review":
+                result.update(
+                    verdict=value["verdict"],
+                    issues=value.get("issues", []),
+                    code_version=self.data()["candidate_version"],
+                )
+            if kind == "tests":
+                data = self.data()
+                test = await execute(
+                    self.project["data"]["executor"],
+                    self.work,
+                    data["execution_mode"],
+                    data["budget"]["test_timeout"],
+                    lambda line: self.event(
+                        "test.output",
+                        redact(
+                            line[:2000],
+                            list(database.environment(self.store, self.id).values())[
+                                -1:
+                            ],
+                        ),
+                        record["id"],
+                    ),
+                    runtime_env=database.environment(self.store, self.id),
+                    on_command=lambda command: self.event(
+                        "test.command_started",
+                        "开始执行候选代码测试",
+                        record["id"],
+                        command=command,
+                    ),
+                )
+                tests_hash = digest(
+                    json.dumps(
+                        {
+                            p.relative_to(self.work).as_posix(): digest(
+                                p.read_text(encoding="utf-8", errors="replace")
+                            )
+                            for p in text_files(self.work)
+                            if p.relative_to(self.work)
+                            .as_posix()
+                            .startswith(("tests/", "src/test/"))
+                        },
+                        sort_keys=True,
+                    )
+                )
+                result.update(
+                    test_result={k: v for k, v in test.items() if k != "log"},
+                    code_version=data["candidate_version"],
+                    tests_hash=tests_hash,
+                )
+                result["summary"] = (
+                    f"实际运行 {test['total']} 条测试，跳过 {test['skipped']}，通过：{test['passed']}"
+                )
+                self.artifact(record, "logs/test-execution.txt", test["log"])
+                self.artifact(
+                    record,
+                    "docs/test-execution.md",
+                    "# 测试执行\n\n```json\n"
+                    + json.dumps(
+                        {**result, "commands": test["commands"]},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n```\n\n见原始日志。",
+                )
+            self.store.patch(record["id"], result)
+            self.event("node.completed", result["summary"], record["id"])
+        except asyncio.CancelledError:
+            self.store.patch(
+                record["id"],
+                {
+                    "status": "interrupted",
+                    "error": "节点已中断，可追加指令后重新执行",
+                    "ended_at": now(),
+                },
+            )
+            self.event("node.interrupted", "节点调用或测试进程已停止", record["id"])
+        except Exception as error:
+            message = (
+                str(error)
+                if isinstance(error, DomainError)
+                else "节点内部错误，请查看调用和执行记录"
+            )
+            status = (
+                "waiting_provider"
+                if isinstance(error, ProviderFailure)
+                else (
+                    "budget_exhausted"
+                    if "预算" in message
+                    else (
+                        "environment_required"
+                        if any(s in message for s in ("缺少", "隔离执行", "环境待配置"))
+                        else "needs_input" if "需要用户确认" in message else "failed"
+                    )
+                )
+            )
+            self.store.patch(
+                record["id"], {"status": status, "error": message, "ended_at": now()}
+            )
+            self.event("node.failed", message, record["id"])
+        finally:
+            self.stage_report(record)
+
+    def stage_report(self, record):
+        data = self.store.get(record["id"])["data"]
+        lines = [
+            f"# {data['definition']['title']} · 阶段报告",
+            f"状态：{data['status']} · 轮次：{data['round']}",
+            data.get("summary", data.get("error", "")),
+            "## 产物",
+        ]
+        report_folder = (
+            self.root
+            / "artifacts"
+            / record["id"]
+            / f"attempt-{data.get('attempt',0)}"
+            / "reports"
+        )
+        lines += [
+            f"- [{Path(p).name}]({Path(os.path.relpath(root_for(self.project)/p,report_folder)).as_posix()})"
+            for p in data.get("artifacts", [])
+            if "/reports/" not in p
+        ]
+        lines += ["## 调用记录"] + [
+            f"- 调用 ID：`{c}`（工作台可查看实际输入、可见输出和用量）"
+            for c in data.get("calls", [])
+        ]
+        self.artifact(record, "reports/stage.md", "\n\n".join(lines))
+
+    async def repair(self):
+        data = self.data()
+        graph = data["graph"]
+        reviews = [
+            r
+            for r in self.records()
+            if r["data"]["round"] == 1
+            and r["data"]["definition"]["kind"] == "review"
+            and not r["data"].get("member_of")
+        ]
+        tests = [
+            r
+            for r in self.records()
+            if r["data"]["round"] == 1 and r["data"]["definition"]["kind"] == "tests"
+        ]
+        for round in range(1, data["budget"]["max_rounds"] + 1):
+            if round > 1:
+                evidence = json.dumps(
+                    {
+                        "reviews": [r["data"] for r in reviews],
+                        "tests": [r["data"] for r in tests],
+                    },
+                    ensure_ascii=False,
+                )
+                definition = {
+                    "id": f"replan_{round}",
+                    "kind": "report",
+                    "title": "领航 · 据证重规划",
+                    "role": "分析真实失败与修复范围",
+                    "agent_id": "A",
+                    "depends_on": [],
+                    "mode": "single",
+                }
+                plan_node = self.ensure_node(definition, round)
+                if plan_node["data"]["status"] != "completed":
+                    self.store.patch(
+                        plan_node["id"],
+                        {"status": "running", "started_at": now(), "ended_at": None},
+                    )
+                    try:
+                        decision = await self.guarded(
+                            plan_node,
+                            self.model(
+                                plan_node,
+                                BASE,
+                                "根据真实失败决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
+                                + evidence,
+                            ),
+                        )
+                    except asyncio.CancelledError:
+                        self.store.patch(
+                            plan_node["id"],
+                            {"status": "interrupted", "ended_at": now()},
+                        )
+                        raise
+                    except Exception as error:
+                        self.store.patch(
+                            plan_node["id"],
+                            {
+                                "status": "failed",
+                                "error": str(error),
+                                "ended_at": now(),
+                            },
+                        )
+                        raise
+                    self.store.patch(
+                        plan_node["id"],
+                        {
+                            "status": "completed",
+                            "summary": decision.get("reason", ""),
+                            "decision": decision,
+                            "ended_at": now(),
+                        },
+                    )
+                    self.artifact(
+                        plan_node,
+                        "docs/repair-plan.md",
+                        "# 修复规划\n\n```json\n"
+                        + json.dumps(decision, ensure_ascii=False, indent=2)
+                        + "\n```",
+                    )
+                    self.stage_report(plan_node)
+                else:
+                    decision = plan_node["data"]["decision"]
+                if decision.get("action") != "repair_code":
+                    self.update(
+                        status="needs_input",
+                        message=decision.get("reason", "需要用户确认需求或设计"),
+                    )
+                    return
+                fix = {
+                    "id": f"fix_{round}",
+                    "kind": "implementation",
+                    "title": "缺陷修复",
+                    "role": "只修复产品代码，保留全部测试和公共接口",
+                    "agent_id": "fixer",
+                    "depends_on": [r["data"]["stage_id"] for r in reviews + tests],
+                    "mode": (
+                        "challenge"
+                        if decision.get("mode") == "challenge"
+                        and graph.get("complexity") == "complex"
+                        else "single"
+                    ),
+                    "fix_evidence": evidence,
+                    "owned_files": [],
+                }
+                f = self.ensure_node(fix, round)
+                if not await self.repair_stage(f):
+                    return
+                if self.data().get("sealed_round", 1) < round:
+                    self.seal(f"repair_{round}")
+                    self.update(sealed_round=round)
+                updated = []
+                for r in reviews:
+                    d = {
+                        **r["data"]["definition"],
+                        "id": r["data"]["stage_id"].split("_r")[0] + f"_r{round}",
+                        "depends_on": [fix["id"]],
+                    }
+                    item = self.ensure_node(d, round)
+                    if not await self.repair_stage(item):
+                        return
+                    updated.append(self.store.get(item["id"]))
+                d = {
+                    **tests[-1]["data"]["definition"],
+                    "id": f"retest_{round}",
+                    "depends_on": [fix["id"]],
+                }
+                t = self.ensure_node(d, round)
+                if not await self.repair_stage(t, retest=True):
+                    return
+                reviews = updated
+                tests = [self.store.get(t["id"])]
+                self.update(round=round)
+            if (
+                reviews
+                and tests
+                and all(
+                    r["data"].get("verdict") == "pass"
+                    and r["data"].get("code_version")
+                    == self.data()["candidate_version"]
+                    for r in reviews
+                )
+                and tests[-1]["data"].get("test_result", {}).get("passed")
+                and tests[-1]["data"].get("code_version")
+                == self.data()["candidate_version"]
+            ):
+                await self.deliver()
+                return
+        self.update(
+            status="limit_reached",
+            message="达到自动开发轮次上限；未通过的验收证据已保留",
+        )
+
+    def ensure_node(self, definition, round):
+        return self.latest().get(definition["id"]) or self.new_node(definition, round)
+
+    async def guarded(self, record, operation):
+        task = asyncio.create_task(operation)
+        try:
+            while not task.done():
+                if self.data().get("cancel_requested") or self.store.get(record["id"])[
+                    "data"
+                ].get("interrupt_requested"):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise asyncio.CancelledError
+                await asyncio.sleep(0.2)
+            return await task
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    async def repair_stage(self, record, retest=False):
+        if record["data"]["status"] == "completed":
+            return True
+        while self.data().get("pause_requested"):
+            if self.data().get("cancel_requested"):
+                raise asyncio.CancelledError
+            self.update(status="paused", message="返工阶段边界已暂停")
+            await asyncio.sleep(0.3)
+        self.update(status="running")
+        await self.guarded(record, self.stage(record, retest))
+        current = self.store.get(record["id"])["data"]
+        if current["status"] != "completed":
+            self.update(
+                status=current["status"], message=current.get("error", "返工未完成")
+            )
+            return False
+        return True
+
+    async def deliver(self):
+        root = root_for(self.project)
+        version = self.data()["candidate_version"]
+        dest = root / "versions" / version
+        if not dest.exists():
+            copy_text(self.work, dest)
+        self.store.create(
+            "version",
+            {
+                "hash": version,
+                "path": str(dest),
+                "run_id": self.id,
+                "changes": diff_files(root / "workspace", self.work),
+            },
+            project_id=self.project["id"],
+            parent_id=self.id,
+        )
+        # Only a passing candidate becomes the editable project baseline.
+        root.joinpath("workspace").mkdir(exist_ok=True)
+        copy_text(self.work, root / "workspace")
+        self.store.patch(
+            self.project["id"],
+            {
+                "current_version": version,
+                "status": "ready",
+                "dirty": False,
+                "workspace_hash": workspace_hash(root / "workspace"),
+            },
+        )
+        self.update(
+            status="passed",
+            message="当前候选版本通过全部评审和真实测试",
+            finished_at=now(),
+        )
+        self.event("run.passed", "新版本已交付，旧版本与验收记录保留", version=version)
+
+    def report(self):
+        data = self.data()
+        records = self.records()
+        lines = [
+            "# MAS Studio · 运行交付报告",
+            f"任务：{self.project['data']['task']}",
+            f"状态：**{data['status']}**",
+            data.get("message", ""),
+            f"确认拓扑：`{data.get('graph_signature','')}`",
+            f"候选代码：`{data.get('candidate_version','尚未生成')}`",
+            f"执行模式：`{data.get('execution_mode')}`",
+            "## 阶段索引",
+        ]
+        for r in records:
+            d = r["data"]
+            if d.get("member_of"):
+                continue
+            report = next(
+                (
+                    p
+                    for p in reversed(d.get("artifacts", []))
+                    if p.endswith("reports/stage.md")
+                ),
+                None,
+            )
+            title = (
+                "["
+                + d["definition"]["title"]
+                + "]("
+                + Path(
+                    os.path.relpath(root_for(self.project) / report, self.root)
+                ).as_posix()
+                + ")"
+                if report
+                else d["definition"]["title"]
+            )
+            lines.append(
+                f"- {title} · r{d['round']} · {d['status']} · {d.get('summary',d.get('error',''))}"
+            )
+        lines += ["## 实际测试"]
+        for r in records:
+            if r["data"].get("test_result"):
+                lines.append(
+                    "### "
+                    + r["data"]["definition"]["title"]
+                    + " · r"
+                    + str(r["data"]["round"])
+                )
+                lines.append(
+                    "```json\n"
+                    + json.dumps(r["data"]["test_result"], ensure_ascii=False, indent=2)
+                    + "\n```"
+                )
+        lines += [
+            "## 需求追踪",
+            "以下为模型提取的需求条目，不能用整体测试通过替代逐条覆盖确认。",
+        ]
+        for req in data.get("requirements", []):
+            if isinstance(req, dict):
+                lines.append(
+                    f"- {req.get('id','')} · {req.get('text','')} · 验收：{req.get('acceptance','')} · 来源：{req.get('source','用户需求')}"
+                )
+        calls = self.store.list("call", parent_id=self.id, limit=500)
+        lines += [
+            "## 用量与限制",
+            f"记录 {len(calls)} 次模型请求；未知/中断用量按保守预留计入预算，不虚构价格或余额。",
+            "模型生成的测试建议补充团队独立验收。可信本地执行不是沙箱；环境缺失、未决需求和非通过状态须人工处理。",
+        ]
+        path = self.root / "report.md"
+        path.write_text("\n\n".join(lines), encoding="utf-8")
+        from .catalog import write_report_index
+
+        write_report_index(self.store, self.project)
+        self.update(report=path.relative_to(root_for(self.project)).as_posix())
+        self.event("report.updated", "报告已更新，包含阶段、版本与测试证据")

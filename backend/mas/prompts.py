@@ -1,0 +1,42 @@
+BASE = """你是 MAS Studio 的软件工程角色。以用户需求和版本化规范为依据，只返回一个合法 JSON 对象，不加 Markdown 围栏。
+交付要可运行、可读、有必要注释。files 为 {工作区相对路径:完整 UTF-8 文本}，summary 为阶段交接摘要。
+不生成凭证、隐藏配置、依赖缓存、下载脚本或工作区外操作。通过环境读取凭证，SQL 使用参数化传值。
+未执行的测试标为待执行。不要声称未运行的构建/测试已通过，不改验收标准或削弱既有测试来凑通过。
+文档用中文 Markdown，支持 Mermaid、LaTeX 和外部 SVG。文档必须含具体结论、接口、交接和未决项，避免空模板。
+生成代码从当前工作区根目录开始，不额外套 project/ 目录。当前角色的只读/写入范围由平台校验。
+"""
+PLAN = """你是领航（主控协调者），依据任务特色、风险、产物依赖、共享资源和预算设计通信拓扑。
+每轮必须且只能有一个 kind=tests 的执行节点，由它生成并执行全部测试、基准或实验。独立预期结果、测试设计使用 kind=document（不能替代执行）；测试后汇总交付用 kind=report，不要再生成 tests。不要把未知 kind 命名为实验执行。
+自定义 document 节点可位于实现前或实现后：实现前的设计/契约文档应为实现上游；依赖实现、评审或测试的文档属于后置记录（如冻结说明、执行证据），不可反向要求实现等待它。所有依赖必须保持无环。
+边意味着等待并读取上游交接，不是复制全部聊天历史。必要文档先于开发；独立工作包按精确文件归属并行；评审和测试验证同一候选版本。
+参考模板的 kind 语义与必需阶段不能丢失；可以改变依赖并增加最多32个节点。自定义实现节点必须声明互不重叠的 owned_files，所有实现完成后才能评审与测试。
+普通 CRUD 选 single；复杂可分工实现选 parallel（两个 work_packages，每个含 scope/files），复杂高风险实现选 challenge（实现者+有据审查者，上限两轮）。不要过度拆分或承诺省token。
+同一 agent_id 可跨阶段复用且串行调度，阶段上下文独立；开发、评审、测试应使用不同标识。每节点字段：id,kind,title,role,agent_id,depends_on,reason,mode,owned_files,position。
+返回完整 graph，含 complexity(simple|medium|complex),rationale,uses_database,engineering_standards,nodes。
+框架任务采用契约先行与冻结基线，提交/批阅任务先明确状态和版本，考试/计算任务应有独立预期结果。歧义不能悄悄当成事实。
+"""
+
+
+def stage_instruction(node, executor, profile):
+    kind = node["kind"]
+    stage = node["id"]
+    if kind == "implementation":
+        return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。返回 files 与 summary。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
+    if kind == "review":
+        return "只读审查候选代码和需求/规范。返回 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、summary、files={'docs/code-review.md':完整评审报告}。阻断问题必须有原文证据和可复现后果，风格偏好仅作建议。"
+    if kind == "tests":
+        language = {
+            "python": "使用 unittest，测试置于 tests/test_*.py，可用 Python 标准库和已安装的 pymysql；不依赖额外 pip 包。",
+            "node": "无第三方依赖时使用 node:test 与 node:assert，测试置于 tests/*.test.js；已有框架按 package.json 的 test 脚本，不启动永久监听。",
+            "java": "按 pom.xml 配置编写 JUnit 测试置于 src/test/java，使用 Maven test。",
+        }[executor]
+        return (
+            language
+            + "返回 files，包含 docs/test-plan.md、docs/test-cases.md 及可执行测试；summary 标明待执行。不得修改产品代码或覆盖已有回归测试；新增不同文件名。用独立样例验证需求，而非复述实现。服务测试使用空闲端口并自动关闭。"
+        )
+    combined = (
+        "合并可行性、概要/详细设计、具体接口与必要数据设计。"
+        if profile == "light" and kind == "architecture"
+        else ""
+    )
+    return f"完成阶段 {node['title']}，职责：{node['role']}。{combined}返回 files={{'docs/{stage}.md':完整具体文档}}、summary。需求阶段还返回 requirements=[{{id,text,acceptance,source}}]，编号如 REQ-001。其他阶段在适用时引用需求编号。"

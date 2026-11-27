@@ -1,0 +1,2246 @@
+"""Local HTTP API. Mutations require a same-origin session and CSRF token."""
+
+import asyncio
+import copy
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request, UploadFile, File, HTTPException
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from pydantic import BaseModel, Field
+
+from .config import ROOT, DATA, DEMO, PORT, VERSION, DomainError
+from .store import Store, uid, now
+from .security import safe_path, digest, redact
+from .providers import Providers, public, json_output
+from .graph import template, inspect, signature, validate
+from .prompts import BASE, PLAN
+from .files import (
+    root_for,
+    copy_text,
+    text_files,
+    write_batch,
+    extract_document,
+    retrieve,
+    diff_files,
+    export_project,
+    workspace_hash,
+)
+from .executors import capabilities, preflight
+from . import database
+from . import workspaces
+from . import attachments
+from .catalog import navigation
+from . import telemetry, skills, purge
+from .assistant import (
+    Assistant,
+    NAME as ASSISTANT_NAME,
+    scope_for,
+    conversation,
+    latest_documents,
+    visible_text,
+    import_candidates,
+    normalize_proposal,
+    readable_value,
+)
+from .budgets import amend as amend_budget
+from .model_options import capabilities as model_capabilities, request_parameters
+
+store = Store()
+providers = Providers(store)
+SESSION = secrets.token_urlsafe(32)
+CSRF = secrets.token_urlsafe(32)
+ACTIVE = {"queued", "running", "paused"}
+
+
+def project(id):
+    p = store.get(id, "project")
+    if p["data"].get("deleted"):
+        raise DomainError("项目已移入回收站", 404)
+    if p["data"].get("revision_archived"):
+        raise DomainError("开发版本已删除，请先在版本管理中恢复", 409)
+    return p
+
+
+def active(id):
+    return any(
+        r["data"].get("status") in ACTIVE for r in store.list("run", project_id=id)
+    )
+
+
+def require_idle(id):
+    if active(id):
+        raise DomainError("项目运行中，请先暂停/结束或创建独立项目", 409)
+
+
+def documents(id):
+    result = {}
+    for r in reversed(store.list("document", project_id=id, limit=500)):
+        result[r["data"]["name"]] = r
+    return list(result.values())
+
+
+def graph_for(p):
+    return store.get(p["data"]["graph_id"], "graph")
+
+
+def startup_worker():
+    if os.environ.get("MAS_DISABLE_WORKER") == "1":
+        return None
+    # Workers have their own lifetime. Expired leases are recovered, never silently replayed.
+    pid_path = DATA / "worker.pid"
+    if pid_path.exists():
+        try:
+            import psutil
+
+            pid = int(pid_path.read_text())
+            process = psutil.Process(pid)
+            if (
+                "mas.worker" in process.cmdline()
+                and Path(process.cwd()).resolve() == (ROOT / "backend").resolve()
+            ):
+                return pid
+        except (OSError, ValueError, psutil.Error):
+            pass
+    (DATA / "worker.stop").unlink(missing_ok=True)
+    log = open(DATA / "worker.log", "ab", buffering=0)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    process = subprocess.Popen(
+        [sys.executable, "-m", "mas.worker"],
+        cwd=ROOT / "backend",
+        stdout=log,
+        stderr=log,
+        creationflags=flags,
+    )
+    pid_path.write_text(str(process.pid))
+    log.close()
+    return process.pid
+
+
+@asynccontextmanager
+async def lifespan(app):
+    providers.import_legacy()
+    database.initialize(store)
+    store.recover()
+    startup_worker()
+    yield
+
+
+app = FastAPI(title="MAS Studio", version=VERSION, lifespan=lifespan)
+app.add_middleware(
+    TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
+)
+
+
+@app.exception_handler(DomainError)
+async def domain_error(request, error):
+    return JSONResponse({"detail": error.message}, status_code=error.code)
+
+
+@app.middleware("http")
+async def local_session(request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in {"/api/bootstrap", "/api/health"}:
+        if not secrets.compare_digest(request.cookies.get("mas_session", ""), SESSION):
+            return JSONResponse({"detail": "本机会话已过期，请刷新页面"}, 401)
+        origin = request.headers.get("origin")
+        allowed = {
+            f"http://127.0.0.1:{PORT}",
+            f"http://localhost:{PORT}",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        }
+        if origin and origin not in allowed:
+            return JSONResponse({"detail": "请求来源不被允许"}, 403)
+        if request.method not in {
+            "GET",
+            "HEAD",
+            "OPTIONS",
+        } and not secrets.compare_digest(request.headers.get("x-csrf-token", ""), CSRF):
+            return JSONResponse({"detail": "缺少有效的本地操作令牌"}, 403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok", "version": VERSION}
+
+
+@app.get("/api/bootstrap")
+async def bootstrap():
+    result = JSONResponse(
+        {
+            "version": VERSION,
+            "assistant_name": ASSISTANT_NAME,
+            "runtime_limits": {
+                "max_concurrency": 16,
+                "max_parallel_workflows": 2,
+                "max_parallel_assistant_jobs": 2,
+            },
+            "csrf": CSRF,
+            "skills": [
+                {k: v for k, v in s.items() if k != "content"}
+                for s in skills.catalog(store)
+            ],
+            "default_provider": providers.default(),
+            "capabilities": capabilities(),
+            "data_directory": str(DATA),
+            "providers": [
+                public(r)
+                for r in store.list("provider")
+                if not r["data"].get("deleted")
+            ],
+        }
+    )
+    result.set_cookie("mas_session", SESSION, httponly=True, samesite="strict")
+    result.headers["Cache-Control"] = "no-store"
+    return result
+
+
+class Budget(BaseModel):
+    concurrency: int = Field(default=2, ge=1, le=16)
+    max_rounds: int = Field(default=2, ge=1, le=20)
+    max_calls: int | None = Field(default=60, ge=1, le=10000)
+    max_tokens: int | None = Field(default=300000, ge=5000, le=50000000)
+    output_tokens: int = Field(default=8192, ge=512, le=32768)
+    test_timeout: int = Field(default=120, ge=10, le=300)
+
+
+class ProjectInput(BaseModel):
+    builtin_skills: bool = True
+    skill_ids: list[str] = Field(default_factory=list, max_length=30)
+    name: str = Field(min_length=1, max_length=100)
+    task: str = Field(min_length=5, max_length=30000)
+    standards: str = Field(default="", max_length=100000)
+    executor: str = Field(default="python", pattern="^(python|node|java)$")
+    profile: str = Field(default="standard", pattern="^(standard|light)$")
+    provider_id: str = ""
+    model: str = ""
+    reasoning_effort: str = Field(
+        default="", pattern="^(|auto|none|minimal|low|medium|high|xhigh|max)$"
+    )
+    execution_mode: str = Field(default="sandbox", pattern="^(sandbox|trusted_local)$")
+    budget: Budget = Field(default_factory=Budget)
+    source_directory: str = ""
+    output_directory: str = ""
+    version: int | None = None
+
+
+@app.get("/api/projects")
+async def projects():
+    return workspaces.grouped(store)
+
+
+@app.get("/api/projects/trash")
+async def project_trash():
+    return workspaces.grouped(store, deleted=True)
+
+
+@app.delete("/api/projects/{id}")
+async def delete_project(id: str, body: dict):
+    if body.get("confirm") is not True:
+        raise DomainError("请确认将项目及其开发版本移入回收站")
+    return workspaces.delete_family(store, id)
+
+
+@app.post("/api/projects/{id}/restore")
+async def restore_project(id: str):
+    f = workspaces.family(store, id, include_deleted=True, include_archived=True)
+    for p in f["revisions"]:
+        store.patch(p["id"], {"deleted": False})
+    return {"restored": f["id"]}
+
+
+@app.get("/api/projects/{id}/purge-preview")
+async def purge_preview(id: str):
+    return purge.preview(store, id)
+
+
+@app.post("/api/projects/{id}/purge")
+async def permanent_delete(id: str, body: dict):
+    return await asyncio.to_thread(purge.execute, store, id, body)
+
+
+@app.get("/api/skills")
+async def list_skills():
+    return skills.catalog(store)
+
+
+@app.post("/api/skills")
+async def save_skill(body: dict):
+    name = str(body.get("name", "")).strip()
+    content = str(body.get("content", "")).strip()
+    roles = body.get("roles", [])
+    if (
+        not name
+        or len(name) > 100
+        or not content
+        or len(content) > 12000
+        or not isinstance(roles, list)
+        or not roles
+        or any(
+            r
+            not in {
+                "requirements",
+                "feasibility",
+                "architecture",
+                "detailed",
+                "interfaces",
+                "database",
+                "implementation",
+                "review",
+                "tests",
+                "document",
+                "report",
+                "plan",
+                "*",
+            }
+            for r in roles
+        )
+    ):
+        raise DomainError("Skill 需要名称、1–12000字正文及有效适用角色")
+    return store.create("skill", {"name": name, "content": content, "roles": roles})
+
+
+@app.post("/api/projects")
+async def create_project(body: ProjectInput):
+    id = uid()
+    data = body.model_dump(exclude={"version"})
+    base = (
+        Path(body.output_directory).expanduser().resolve()
+        if body.output_directory
+        else DATA / "projects" / id
+    )
+    if base.exists() and any(base.iterdir()):
+        raise DomainError("输出目录须为空；已有项目请通过源项目导入创建副本")
+    if body.source_directory:
+        source = Path(body.source_directory).expanduser().resolve()
+        if not source.is_dir():
+            raise DomainError("源项目目录不存在")
+        if base.is_relative_to(source):
+            raise DomainError("输出目录不能位于源项目内")
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "workspace").mkdir()
+    if body.source_directory:
+        copy_text(source, base / "workspace")
+    data.update(
+        root=str(base),
+        provider_id=body.provider_id or providers.default(),
+        documents_version=0,
+        status="draft",
+        dirty=False,
+        workspace_hash=workspace_hash(base / "workspace"),
+    )
+    record = store.create("project", data, id=id)
+    graph = store.create(
+        "graph",
+        {"graph": template(body.profile), "approved": False, "signature": ""},
+        project_id=id,
+    )
+    return store.patch(id, {"graph_id": graph["id"]})
+
+
+@app.get("/api/projects/{id}")
+async def project_detail(id: str):
+    p = project(id)
+    graph = graph_for(p)
+    graph["data"]["approved"] = graph["data"].get("approved", False) and graph[
+        "data"
+    ].get("signature") == signature(p["data"], graph["data"]["graph"])
+    f = workspaces.family(store, id)
+    p["data"].update(
+        status=telemetry.project_status(store, p),
+        family_id=f["id"],
+        revision_number=workspaces.revision_number(store, id),
+    )
+    return {
+        "project": p,
+        "family": {
+            "id": f["id"],
+            "name": f["name"],
+            "preferred_revision": f.get("preferred_revision"),
+            "revisions": [
+                {
+                    "id": r["id"],
+                    "number": workspaces.revision_number(store, r["id"]),
+                    "created_at": r["created_at"],
+                    "status": telemetry.project_status(store, r),
+                }
+                for i, r in enumerate(f["revisions"])
+            ],
+        },
+        "graph": graph,
+        "documents": documents(id),
+        "runs": [
+            {**r, "telemetry": telemetry.run_metrics(store, r, nodes=[])[0]}
+            for r in store.list("run", project_id=id)
+        ],
+        "recommended_run_id": recommended_run(id),
+        "project_telemetry": family_telemetry(f),
+        "versions": store.list("version", project_id=id),
+        "assistant_jobs": [
+            {
+                **r,
+                "data": {k: r["data"].get(k) for k in ("task_kind", "status", "phase")},
+            }
+            for r in store.list("assistant_job", project_id=id, limit=20)
+        ],
+    }
+
+
+def recommended_run(id):
+    run = telemetry.preferred_run(store, project(id))
+    return run["id"] if run else None
+
+
+def family_telemetry(f):
+    items = [
+        telemetry.run_metrics(store, r, nodes=[])[0]
+        for p in f["revisions"]
+        for r in store.list("run", project_id=p["id"], limit=1000)
+    ]
+    starts = [i["started_at"] for i in items if i["started_at"]]
+    ends = [i["ended_at"] for i in items if i["ended_at"]]
+    return {
+        "runs": len(items),
+        "actual_tokens": sum(i["actual_tokens"] for i in items),
+        "budget_tokens": sum(i["budget_tokens"] for i in items),
+        "started_at": min(starts) if starts else None,
+        "ended_at": max(ends) if ends else None,
+        "elapsed_seconds": (
+            telemetry.seconds(
+                min(starts), max(ends) if len(ends) == len(starts) else None
+            )
+            if starts
+            else None
+        ),
+    }
+
+
+@app.put("/api/projects/{id}")
+async def update_project(id: str, body: ProjectInput):
+    require_idle(id)
+    p = project(id)
+    if p["data"].get("current_version"):
+        raise DomainError(
+            "该开发版本已交付，工程配置已冻结。请在同一项目创建下一开发版本后修改。",
+            409,
+        )
+    store.create("project_revision", p["data"], project_id=id, parent_id=id)
+    data = {
+        **p["data"],
+        **body.model_dump(exclude={"version", "source_directory", "output_directory"}),
+    }
+    updated = store.update(id, data, body.version or p["version"])
+    return updated
+
+
+class GraphInput(BaseModel):
+    graph: dict
+    version: int
+    source_signature: str | None = None
+
+
+@app.get("/api/projects/{id}/graph")
+async def get_graph(id: str):
+    return graph_for(project(id))
+
+
+@app.put("/api/projects/{id}/graph")
+async def save_graph(id: str, body: GraphInput):
+    require_idle(id)
+    p = project(id)
+    old = graph_for(p)
+    if p["data"].get("current_version") and signature(
+        p["data"], body.graph
+    ) != signature(p["data"], old["data"]["graph"]):
+        raise DomainError("已交付开发版本的拓扑不能覆盖，请先创建下一开发版本", 409)
+    if body.source_signature and body.source_signature != signature(
+        p["data"], old["data"]["graph"]
+    ):
+        raise DomainError("领航生成建议后，需求、资料或拓扑已经变化；请重新分析", 409)
+    if len(json.dumps(body.graph)) > 150000:
+        raise DomainError("拓扑内容过大")
+    data = {
+        "graph": body.graph,
+        "approved": old["data"].get("approved", False),
+        "signature": old["data"].get("signature", ""),
+    }
+    if signature(p["data"], body.graph) != data["signature"]:
+        data["approved"] = False
+    store.create("graph_revision", old["data"], project_id=id, parent_id=old["id"])
+    updated = store.update(old["id"], data, body.version)
+    for proposal in store.list("proposal", project_id=id, limit=100):
+        d = proposal["data"]
+        candidate = d.get("value", {}).get("graph") or d.get("value", {}).get(
+            "suggested_graph"
+        )
+        if (
+            d.get("status") == "pending"
+            and candidate
+            and signature(p["data"], candidate) == signature(p["data"], body.graph)
+        ):
+            store.patch(proposal["id"], {"status": "applied", "applied_at": now()})
+            if d.get("source_action_id"):
+                source_action = store.get(d["source_action_id"], "assistant_action")
+                for pending_action in store.list(
+                    "assistant_action", parent_id=source_action["parent_id"], limit=20
+                ):
+                    if (
+                        pending_action["data"]["status"] == "pending"
+                        and pending_action["data"].get("project_id") == id
+                    ):
+                        store.patch(
+                            pending_action["id"],
+                            {
+                                "project_version": p["version"],
+                                "graph_version": updated["version"],
+                                "source_signature": signature(p["data"], body.graph),
+                            },
+                        )
+    return updated
+
+
+@app.post("/api/projects/{id}/graph/validate")
+async def validate_graph(id: str, body: dict):
+    return inspect(body.get("graph", {}), project(id)["data"]["profile"])
+
+
+@app.post("/api/projects/{id}/graph/approve")
+async def approve_graph(id: str, body: dict):
+    require_idle(id)
+    p = project(id)
+    old = graph_for(p)
+    check = inspect(old["data"]["graph"], p["data"]["profile"])
+    if not check["valid"]:
+        raise DomainError("；".join(check["errors"]))
+    p = store.patch(id, {"workspace_hash": workspace_hash(root_for(p) / "workspace")})
+    return store.update(
+        old["id"],
+        {
+            **old["data"],
+            "approved": True,
+            "signature": signature(p["data"], old["data"]["graph"]),
+        },
+        body.get("version", old["version"]),
+    )
+
+
+@app.post("/api/projects/{id}/plan")
+async def plan(id: str, body: dict):
+    p = project(id)
+    data = p["data"]
+    graph = body.get("graph") or graph_for(p)["data"]["graph"]
+    action = body.get("action", "design")
+    question = str(body.get("question", ""))[:4000]
+    prompt = json.dumps(
+        {
+            "task": data["task"],
+            "standards": data["standards"],
+            "executor": data["executor"],
+            "budget": data["budget"],
+            "reference": template(data["profile"]),
+            "current_graph": graph,
+            "check": inspect(graph, data["profile"]),
+            "question": question,
+            "materials": retrieve(documents(id), data["task"], 20000),
+        },
+        ensure_ascii=False,
+    )
+    if action == "advise":
+        instruction = "只审查当前图，不更改它。返回 assessment、issues=[{node_id,severity,problem,evidence,suggestion}]、suggested_graph（完整建议图或null）。"
+    else:
+        instruction = "设计完整图，返回 graph、summary；要补齐具体工程约定，遵守所选文档模式和语言执行器。"
+    response = await providers.generate(
+        data["provider_id"],
+        data["model"],
+        BASE + PLAN,
+        prompt + "\n" + instruction,
+        project_id=id,
+        reasoning_effort=data.get("reasoning_effort") or None,
+    )
+    value = json_output(response["text"])
+    proposed = normalize_proposal(value)
+    if proposed:
+        value["suggested_graph" if action == "advise" else "graph"] = proposed
+    value["summary"] = readable_value(
+        value.get("summary") or value.get("assessment") or value.get("rationale")
+    )
+    check = inspect(proposed, data["profile"]) if proposed else None
+    proposal = store.create(
+        "proposal",
+        {
+            "action": action,
+            "value": value,
+            "check": check,
+            "call_id": response["call_id"],
+            "source_signature": signature(data, graph),
+        },
+        project_id=id,
+    )
+    return proposal
+
+
+class RunInput(BaseModel):
+    request_id: str = Field(min_length=8, max_length=100)
+    confirm_restart: bool = False
+
+
+@app.post("/api/projects/{id}/runs")
+async def start_run(id: str, body: RunInput):
+    p = project(id)
+    previous = store.list("run", project_id=id, limit=1000)
+    same = next(
+        (r for r in previous if r["data"].get("request_id") == body.request_id), None
+    )
+    if same:
+        return same
+    if (
+        previous
+        and any(
+            r["data"].get("status") not in {"passed", "queued", "running", "paused"}
+            for r in previous
+        )
+        and not body.confirm_restart
+    ):
+        raise DomainError(
+            "项目有可恢复的历史运行。请先选择原运行恢复；如需从头执行，必须明确确认重新开始",
+            409,
+        )
+    d = p["data"]
+    g = graph_for(p)["data"]
+    d = {**d, "workspace_hash": workspace_hash(root_for(p) / "workspace")}
+    if not g.get("approved") or g.get("signature") != signature(d, g["graph"]):
+        raise DomainError("需求、资料、预算或拓扑已变化，请重新确认执行版本", 409)
+    validate(g["graph"], d["profile"])
+    provider = store.get(d["provider_id"], "provider")["data"]
+    if not provider.get("secret") or not provider.get("enabled", True):
+        raise DomainError("请先配置可用的模型供应商")
+    effective_model = d.get("model") or provider.get("model", "")
+    effective_effort = (
+        d.get("reasoning_effort") or provider.get("reasoning_effort") or "auto"
+    )
+    request_parameters(provider["protocol"], effective_model, effective_effort)
+    run_graph = copy.deepcopy(g["graph"])
+    for n in run_graph["nodes"]:
+        target = n.get("provider_id") or d["provider_id"]
+        specific = store.get(target, "provider")["data"]
+        if not specific.get("secret") or not specific.get("enabled", True):
+            raise DomainError("节点供应商不可用：" + n["title"])
+        n["provider_id"] = target
+        n["model"] = n.get("model") or (
+            effective_model if target == d["provider_id"] else specific.get("model", "")
+        )
+        n["reasoning_effort"] = n.get("reasoning_effort") or (
+            effective_effort
+            if target == d["provider_id"]
+            else specific.get("reasoning_effort") or "auto"
+        )
+        if not n["model"]:
+            raise DomainError("节点未选择模型：" + n["title"])
+        request_parameters(specific["protocol"], n["model"], n["reasoning_effort"])
+    await preflight(d["executor"], d["execution_mode"])
+    if g["graph"].get("uses_database"):
+        if d["execution_mode"] != "trusted_local":
+            raise DomainError("MySQL 任务当前需要明确授权的可信本地执行模式")
+        await asyncio.to_thread(database.test, store)
+    run = store.create_run(
+        id,
+        {
+            "status": "queued",
+            "skill_snapshot": skills.snapshot(store, d),
+            "message": "等待后台工作进程",
+            "graph": run_graph,
+            "graph_signature": g["signature"],
+            "provider_id": d["provider_id"],
+            "model": effective_model,
+            "reasoning_effort": effective_effort,
+            "budget": d["budget"],
+            "execution_mode": d["execution_mode"],
+            "project_snapshot": d,
+            "document_ids": [r["id"] for r in documents(id)],
+            "calls_reserved": 0,
+            "tokens_charged": 0,
+            "round": 1,
+        },
+        body.request_id,
+    )
+    startup_worker()
+    return run
+
+
+@app.get("/api/runs/{id}")
+async def run_detail(id: str):
+    run = store.get(id, "run")
+    totals, nodes = telemetry.run_metrics(store, run)
+    return {
+        "run": run,
+        "nodes": nodes,
+        "telemetry": totals,
+        "timeline": store.events(id, limit=10000),
+        "calls": [call_summary(c) for c in store.list("call", parent_id=id, limit=300)],
+        "artifacts": store.list("artifact", parent_id=id, limit=1000),
+    }
+
+
+@app.post("/api/runs/{id}/control")
+async def control(id: str, body: dict):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    action = body.get("action")
+    if action == "pause":
+        if run["data"]["status"] not in ACTIVE:
+            raise DomainError("当前运行不可暂停", 409)
+        return store.patch(
+            id, {"pause_requested": True, "message": "等待当前阶段结束后暂停"}
+        )
+    if action == "cancel":
+        return store.patch(
+            id, {"cancel_requested": True, "message": "正在终止模型和测试任务"}
+        )
+    if action == "interrupt":
+        node = store.get(body.get("node_id", ""), "node")
+        if node["parent_id"] != id or node["data"]["status"] != "running":
+            raise DomainError("节点不属于该运行或未在执行", 409)
+        return store.patch(node["id"], {"interrupt_requested": True})
+    if action == "resume":
+        if run["data"]["status"] == "passed":
+            raise DomainError("已通过的版本不能复用旧运行修改，请创建修改轮次", 409)
+        if any(
+            r["id"] != id and r["data"]["status"] in ACTIVE
+            for r in store.list("run", project_id=run["project_id"])
+        ):
+            raise DomainError("本项目已有其他活动运行", 409)
+        instruction = str(body.get("instruction", ""))[:10000]
+        updates = {
+            "pause_requested": False,
+            "cancel_requested": False,
+            "instruction": instruction or run["data"].get("instruction", ""),
+        }
+        requeue = run["data"]["status"] not in ACTIVE
+        if run["data"]["status"] == "paused":
+            updates["status"] = "running"
+        if requeue:
+            for n in store.list("node", parent_id=id, limit=1000):
+                if n["data"]["status"] in {
+                    "failed",
+                    "interrupted",
+                    "waiting_provider",
+                    "environment_required",
+                    "budget_exhausted",
+                    "needs_input",
+                }:
+                    store.patch(
+                        n["id"],
+                        {
+                            "status": "pending",
+                            "interrupt_requested": False,
+                            "error": "",
+                        },
+                    )
+            updates["status"] = "queued"
+        store.patch(id, updates)
+        if requeue:
+            store.enqueue(id)
+        store.event(
+            id, "run.resume", {"message": "用户继续执行", "instruction": instruction}
+        )
+        startup_worker()
+        return store.get(id)
+    raise DomainError("不支持的控制动作")
+
+
+@app.get("/api/runs/{id}/events")
+async def events(id: str, request: Request, after: int = 0):
+    if store.get(id)["kind"] not in {"run", "assistant_job"}:
+        raise DomainError("记录不存在", 404)
+    try:
+        cursor = max(after, int(request.headers.get("last-event-id", "0")))
+    except ValueError:
+        cursor = after
+
+    async def stream():
+        nonlocal cursor
+        while not await request.is_disconnected():
+            rows = store.events(id, cursor)
+            for row in rows:
+                cursor = row["seq"]
+                yield f"id: {cursor}\ndata: {json.dumps(row,ensure_ascii=False)}\n\n"
+            if not rows:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(0.7)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/projects/{id}/calls")
+async def calls(id: str):
+    project(id)
+    return [call_summary(c) for c in store.list("call", project_id=id, limit=300)]
+
+
+def call_summary(record):
+    return {
+        **record,
+        "data": {
+            k: (v[-3000:] if k == "output" else v)
+            for k, v in record["data"].items()
+            if k != "messages"
+        },
+    }
+
+
+@app.get("/api/calls/{id}")
+async def call_content(
+    id: str, part: str = "output", offset: int = 0, limit: int = 20000
+):
+    record = store.get(id, "call")
+    d = record["data"]
+    text = (
+        json.dumps(d.get("messages", []), ensure_ascii=False, indent=2)
+        if part == "input"
+        else d.get("output", "")
+    )
+    offset = max(0, offset)
+    limit = max(100, min(limit, 40000))
+    return {
+        "content": text[offset : offset + limit],
+        "total": len(text),
+        "offset": offset,
+        "status": d["status"],
+        "usage": d.get("usage", {}),
+        "model": d["model"],
+        "provider_id": d["provider_id"],
+        "reasoning_effort": d.get("reasoning_effort", "auto"),
+        "request_parameters": d.get("request_parameters", {}),
+    }
+
+
+@app.get("/api/calls/{id}/presentation")
+async def call_presentation(id: str):
+    r = store.get(id, "call")
+    d = r["data"]
+    raw = d.get("output", "")
+    value = {}
+    try:
+        value = json_output(raw)
+    except DomainError:
+        pass
+    if not isinstance(value, dict):
+        value = {}
+    node = store.get(d["node_id"], "node") if d.get("node_id") else None
+    if (
+        node
+        and d.get("node_attempt") is not None
+        and d["node_attempt"] != node["data"].get("attempt", 0)
+    ):
+        node = None
+    return {
+        "summary": readable_value(
+            value.get("summary")
+            or value.get("answer")
+            or value.get("assessment")
+            or visible_text(raw)
+        ),
+        "files": (
+            [
+                {"path": p, "content": t[:40000], "total": len(t)}
+                for p, t in value.get("files", {}).items()
+                if isinstance(t, str)
+            ]
+            if isinstance(value.get("files"), dict)
+            else []
+        ),
+        "requirements": value.get("requirements", []),
+        "issues": value.get("issues", []),
+        "verdict": value.get("verdict"),
+        "node": (
+            {
+                k: node["data"].get(k)
+                for k in (
+                    "summary",
+                    "status",
+                    "test_result",
+                    "file_changes",
+                    "skill_refs",
+                    "context_documents",
+                    "artifacts",
+                )
+            }
+            if node
+            else None
+        ),
+        "status": d["status"],
+        "error": d.get("error", ""),
+        "usage": d.get("usage", {}),
+        "usage_known": d.get("usage_known", False),
+    }
+
+
+@app.post("/api/projects/{id}/chat")
+async def chat(id: str, body: dict):
+    p = project(id)
+    message = str(body.get("message", "")).strip()
+    if not message or len(message) > 10000:
+        raise DomainError("对话内容需在 1–10000 字符内")
+    store.create("chat", {"role": "user", "content": message}, project_id=id)
+    history = list(reversed(store.list("chat", project_id=id, limit=10)))
+    runs = store.list("run", project_id=id, limit=3)
+    context = {
+        "project": {k: v for k, v in p["data"].items() if k not in {"root"}},
+        "runs": [
+            {
+                **{
+                    k: r["data"].get(k)
+                    for k in (
+                        "status",
+                        "message",
+                        "round",
+                        "report",
+                        "calls_reserved",
+                        "tokens_charged",
+                        "candidate_version",
+                    )
+                },
+                "id": r["id"],
+            }
+            for r in runs
+        ],
+        "conversation": [r["data"] for r in history],
+    }
+    stage_records = (
+        store.list("node", parent_id=runs[0]["id"], limit=150) if runs else []
+    )
+    context["stages"] = [
+        {
+            "record_id": n["id"],
+            "stage_id": n["data"].get("stage_id"),
+            "role": n["data"].get("definition", {}).get("role"),
+            **{
+                k: n["data"].get(k)
+                for k in (
+                    "status",
+                    "summary",
+                    "error",
+                    "test_result",
+                    "artifacts",
+                    "round",
+                )
+            },
+        }
+        for n in stage_records
+    ]
+    context["project_files"] = [
+        f.relative_to(root_for(p)).as_posix()
+        for f in text_files(root_for(p))
+        if "/snapshots/" not in f.as_posix()
+    ][:200]
+    node_id = body.get("node_id")
+    if node_id:
+        n = store.get(node_id, "node")
+        if n["project_id"] != id:
+            raise DomainError("节点不属于该项目", 403)
+        context["selected_node"] = n
+        calls = [
+            c
+            for c in store.list("call", project_id=id, limit=200)
+            if c["data"].get("node_id") == node_id
+        ][:2]
+        context["node_calls"] = [
+            {
+                **c["data"],
+                "messages": str(c["data"].get("messages", []))[:20000],
+                "output": c["data"].get("output", "")[-12000:],
+            }
+            for c in calls
+        ]
+    instruction = (
+        "\n回答用户，只返回 {answer:中文Markdown,revision_feedback:整理的修改要求或空字符串,inspect_node_ids:需要读取真实调用上下文的节点record_id数组或空数组}。可按 stages 中record_id请求读取其他智能体实际上下文，最多3个。报告链接须来自实际产物路径。如用户要修改已交付结果，提供变更建议，不因旧需求排除了某功能拒绝变更；对话本身不执行修改。\n用户："
+        + message
+    )
+    response = await providers.generate(
+        p["data"]["provider_id"],
+        p["data"]["model"],
+        BASE,
+        json.dumps(context, ensure_ascii=False) + instruction,
+        project_id=id,
+        reasoning_effort=p["data"].get("reasoning_effort") or None,
+    )
+    value = json_output(response["text"])
+    requested = value.get("inspect_node_ids", [])
+    if isinstance(requested, list) and requested:
+        allowed = {n["id"] for n in stage_records}
+        requested = [n for n in requested[:3] if isinstance(n, str) and n in allowed]
+        inspection = []
+        for n in requested:
+            entries = [
+                c
+                for c in store.list("call", project_id=id, limit=200)
+                if c["data"].get("node_id") == n
+            ][:2]
+            inspection.append(
+                {
+                    "node_id": n,
+                    "calls": [
+                        {
+                            "messages": str(c["data"].get("messages", []))[:25000],
+                            "output": c["data"].get("output", "")[-18000:],
+                            "status": c["data"]["status"],
+                        }
+                        for c in entries
+                    ],
+                }
+            )
+        context["inspected_contexts"] = inspection
+        response = await providers.generate(
+            p["data"]["provider_id"],
+            p["data"]["model"],
+            BASE,
+            json.dumps(context, ensure_ascii=False)
+            + instruction
+            + "\n已经读取所请求的上下文，本次必须给出最终回答，inspect_node_ids置空。",
+            project_id=id,
+            reasoning_effort=p["data"].get("reasoning_effort") or None,
+        )
+        value = json_output(response["text"])
+    record = store.create(
+        "chat",
+        {
+            "role": "assistant",
+            "content": str(value.get("answer", "")),
+            "revision_feedback": value.get("revision_feedback", ""),
+            "call_id": response["call_id"],
+        },
+        project_id=id,
+    )
+    return record
+
+
+@app.get("/api/projects/{id}/chat")
+async def chat_history(id: str):
+    project(id)
+    return list(reversed(store.list("chat", project_id=id, limit=100)))
+
+
+@app.post("/api/projects/{id}/revise")
+async def revise(id: str, body: dict):
+    p = project(id)
+    feedback = str(body.get("feedback", "")).strip()
+    if len(feedback) < 2:
+        raise DomainError("请填写具体修改意见")
+    if not p["data"].get("current_version"):
+        require_idle(id)
+        patch = body.get("patch", {})
+        if not isinstance(patch, dict):
+            raise DomainError("配置修改格式错误")
+        data = {k: v for k, v in p["data"].items() if k in ProjectInput.model_fields}
+        allowed = {
+            k: v
+            for k, v in patch.items()
+            if k in ProjectInput.model_fields
+            and k not in {"version", "source_directory", "output_directory"}
+        }
+        if "budget" in allowed:
+            if not isinstance(allowed["budget"], dict):
+                raise DomainError("预算格式错误")
+            allowed["budget"] = {**p["data"]["budget"], **allowed["budget"]}
+        data.update(allowed)
+        data["task"] = (data["task"] + "\n\n需求调整：\n" + feedback)[-30000:]
+        return await update_project(
+            id, ProjectInput(**{**data, "version": p["version"]})
+        )
+    f = workspaces.family(store, id)
+    # Repeated small changes reuse the open draft instead of creating v3/v4.
+    drafts = [
+        r
+        for r in f["revisions"]
+        if not r["data"].get("current_version")
+        and r["data"].get("parent_project_id") == id
+    ]
+    if drafts and body.get("reuse_draft", True):
+        return await revise(drafts[-1]["id"], body)
+    early_patch = body.get("patch", {})
+    if not isinstance(early_patch, dict):
+        raise DomainError("继承配置修改格式错误")
+    allowed_patch = {
+        k: v
+        for k, v in early_patch.items()
+        if k in ProjectInput.model_fields
+        and k not in {"version", "source_directory", "output_directory"}
+    }
+    if "budget" in allowed_patch:
+        if not isinstance(allowed_patch["budget"], dict):
+            raise DomainError("预算格式错误")
+        allowed_patch["budget"] = {**p["data"]["budget"], **allowed_patch["budget"]}
+    ProjectInput(
+        **{
+            **{k: v for k, v in p["data"].items() if k in ProjectInput.model_fields},
+            **allowed_patch,
+        }
+    )
+    data = {k: v for k, v in p["data"].items() if k in ProjectInput.model_fields}
+    data.update(
+        name=f["name"],
+        task=(
+            p["data"]["task"] + "\n\n本轮修改（优先于旧需求冲突描述）：\n" + feedback
+        )[-30000:],
+        source_directory=str(
+            (root_for(p) / "versions" / p["data"]["current_version"])
+            if (root_for(p) / "versions" / p["data"]["current_version"]).is_dir()
+            else root_for(p) / "workspace"
+        ),
+        output_directory=str(root_for(store.get(f["id"])) / "iterations" / uid()),
+    )
+    child = await create_project(ProjectInput(**data))
+    store.patch(
+        child["id"],
+        {
+            "parent_project_id": id,
+            "family_id": f["id"],
+            "revision_number": workspaces.revision_number(store, child["id"]),
+            "revision_feedback": feedback,
+            "documents_version": p["data"].get("documents_version", 0),
+        },
+    )
+    inherited = graph_for(p)["data"]["graph"]
+    store.patch(
+        child["data"]["graph_id"],
+        {"graph": copy.deepcopy(inherited), "approved": False, "signature": ""},
+    )
+    for d in documents(id):
+        store.create("document", d["data"], project_id=child["id"])
+    patch = body.get("patch", {})
+    if patch:
+        if not isinstance(patch, dict):
+            raise DomainError("继承配置修改格式错误")
+        current = project(child["id"])
+        allowed = {
+            k: v
+            for k, v in patch.items()
+            if k in ProjectInput.model_fields
+            and k not in {"version", "source_directory", "output_directory"}
+        }
+        if "budget" in allowed:
+            allowed["budget"] = {**current["data"]["budget"], **allowed["budget"]}
+        await update_project(
+            child["id"],
+            ProjectInput(
+                **{
+                    **{
+                        k: v
+                        for k, v in current["data"].items()
+                        if k in ProjectInput.model_fields
+                    },
+                    **allowed,
+                    "version": current["version"],
+                }
+            ),
+        )
+    store.patch(f["id"], {"preferred_revision": child["id"]})
+    return project(child["id"])
+
+
+@app.get("/api/projects/{id}/development-versions")
+async def development_versions(id: str):
+    f = workspaces.family(store, id, include_archived=True)
+    return [
+        {
+            "id": r["id"],
+            "number": workspaces.revision_number(store, r["id"]),
+            "status": r["data"]["status"],
+            "archived": bool(r["data"].get("revision_archived")),
+            "delivered": bool(r["data"].get("current_version")),
+            "created_at": r["created_at"],
+            "preferred": r["id"] == f.get("preferred_revision"),
+        }
+        for r in f["revisions"]
+    ]
+
+
+@app.post("/api/projects/{id}/development-version")
+async def manage_development_version(id: str, body: dict):
+    if body.get("confirm") is not True:
+        raise DomainError("请确认开发版本操作")
+    target = store.get(id, "project")
+    if target["data"].get("deleted"):
+        raise DomainError("请先从项目回收站恢复项目")
+    f = workspaces.family(store, id, include_archived=True)
+    action = body.get("action")
+    require_idle(id)
+    if any(
+        r["data"].get("status") in ACTIVE
+        for r in store.list("assistant_job", project_id=id, limit=100)
+    ):
+        raise DomainError("领航仍在处理该版本，请等待完成或停止后再操作", 409)
+    if action == "restore":
+        store.patch(id, {"revision_archived": False})
+        return {"project_id": id, "message": "开发版本已恢复"}
+    visible = [r for r in f["revisions"] if not r["data"].get("revision_archived")]
+    if action == "archive":
+        if target["data"].get("revision_archived"):
+            raise DomainError("版本已移入版本回收站")
+        if len(visible) <= 1:
+            raise DomainError("至少保留一个开发版本；删除整个项目请使用项目删除")
+        store.patch(id, {"revision_archived": True})
+        remaining = [r for r in visible if r["id"] != id]
+        fallback = next(
+            (r["id"] for r in reversed(remaining) if r["data"].get("current_version")),
+            remaining[-1]["id"],
+        )
+        if f.get("preferred_revision") == id:
+            store.patch(f["id"], {"preferred_revision": fallback})
+        return {
+            "project_id": fallback,
+            "message": "版本已移入版本回收站，文件和执行记录保留",
+        }
+    if action == "activate":
+        if target["data"].get("revision_archived"):
+            raise DomainError("请先恢复该版本")
+        if not target["data"].get("current_version"):
+            raise DomainError("回退目标必须是已交付版本")
+        for member in visible:
+            require_idle(member["id"])
+        store.patch(f["id"], {"preferred_revision": id})
+        return {
+            "project_id": id,
+            "message": "已切回该交付版本作为项目基线；后续版本保留，可再次切换",
+        }
+    raise DomainError("未知开发版本操作")
+
+
+@app.post("/api/projects/{id}/versions/{version_id}/branch")
+async def version_branch(id: str, version_id: str):
+    p = project(id)
+    if not p["data"].get("current_version"):
+        raise DomainError("尚未交付，请直接完善当前草稿", 409)
+    if any(
+        not r["data"].get("current_version")
+        for r in workspaces.family(store, id)["revisions"]
+    ):
+        raise DomainError("已有未交付草稿，请先完善或删除草稿", 409)
+    version = store.get(version_id, "version")
+    if version["project_id"] != id:
+        raise DomainError("版本不属于该项目", 403)
+    data = {k: v for k, v in p["data"].items() if k in ProjectInput.model_fields}
+    data.update(
+        name=p["data"]["name"] + " · 版本分支",
+        source_directory=version["data"]["path"],
+        output_directory="",
+    )
+    child = await create_project(ProjectInput(**data))
+    store.patch(
+        child["id"], {"parent_project_id": id, "base_version": version["data"]["hash"]}
+    )
+    for d in documents(id):
+        store.create("document", d["data"], project_id=child["id"])
+    return project(child["id"])
+
+
+@app.post("/api/projects/{id}/documents")
+async def upload_document(id: str, file: UploadFile = File(...)):
+    require_idle(id)
+    p = project(id)
+    if p["data"].get("current_version"):
+        raise DomainError("已交付版本的资料已冻结，请在下一开发版本导入新资料", 409)
+    name = Path(file.filename or "document.txt").name
+    content = await file.read(10_000_001)
+    try:
+        text = extract_document(name, content)
+    except (UnicodeError, zipfile.BadZipFile):
+        raise DomainError("资料编码或文件格式无效") from None
+    path = root_for(p) / "inputs" / uid() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    previous = next((d for d in documents(id) if d["data"]["name"] == name), None)
+    record = store.create(
+        "document",
+        {
+            "name": name,
+            "text": text,
+            "source_path": str(path),
+            "hash": digest(text),
+            "revision": previous["data"].get("revision", 1) + 1 if previous else 1,
+        },
+        project_id=id,
+    )
+    store.patch(id, {"documents_version": p["data"].get("documents_version", 0) + 1})
+    return record
+
+
+@app.post("/api/projects/{id}/documents/text")
+async def save_document(id: str, body: dict):
+    require_idle(id)
+    p = project(id)
+    if p["data"].get("current_version"):
+        raise DomainError("已交付版本的资料已冻结，请在下一开发版本编辑资料", 409)
+    name = Path(str(body.get("name", "规范.md"))).name
+    text = str(body.get("text", ""))
+    if len(text) > 300000:
+        raise DomainError("文档过长")
+    old = next((d for d in documents(id) if d["data"]["name"] == name), None)
+    if (
+        old
+        and body.get("expected_hash")
+        and body["expected_hash"] != old["data"]["hash"]
+    ):
+        raise DomainError("资料已变化，请合并新版本", 409)
+    r = store.create(
+        "document",
+        {
+            "name": name,
+            "text": text,
+            "hash": digest(text),
+            "revision": old["data"].get("revision", 1) + 1 if old else 1,
+        },
+        project_id=id,
+    )
+    store.patch(id, {"documents_version": p["data"].get("documents_version", 0) + 1})
+    return r
+
+
+@app.get("/api/projects/{id}/files")
+async def files(id: str):
+    p = project(id)
+    root = root_for(p)
+    items = []
+    describe = navigation(store, p)
+    for path in text_files(root):
+        relative = path.relative_to(root).as_posix()
+        if "/snapshots/" in relative or relative.startswith("versions/"):
+            continue
+        items.append(
+            {
+                "path": relative,
+                "name": path.name,
+                "size": path.stat().st_size,
+                "editable": relative.startswith("workspace/"),
+                **describe(relative),
+            }
+        )
+    return items[:3000]
+
+
+@app.get("/api/projects/{id}/file")
+@app.get("/api/projects/{id}/file-location")
+async def file_content(id: str, path: str):
+    p = project(id)
+    target = safe_path(root_for(p), path)
+    if not target.is_file() or target.stat().st_size > 2_000_000:
+        raise DomainError("文件不存在或过大", 404)
+    content = target.read_text(encoding="utf-8", errors="replace")
+    return {
+        "absolute_path": str(target),
+        "path": path,
+        "content": content,
+        "hash": digest(content),
+        "editable": path.startswith("workspace/") and not active(id),
+    }
+
+
+@app.post("/api/projects/{id}/reveal")
+async def reveal_file(id: str, body: dict):
+    target = safe_path(root_for(project(id)), str(body.get("path", "")))
+    if not target.is_file():
+        raise DomainError("文件不存在", 404)
+    if os.name != "nt":
+        raise DomainError("此安装当前不支持打开资源管理器")
+    subprocess.Popen(["explorer.exe", "/select,", str(target)], shell=False)
+    return {"opened": True}
+
+
+@app.put("/api/projects/{id}/file")
+async def edit_file(id: str, body: dict):
+    require_idle(id)
+    p = project(id)
+    name = str(body.get("path", ""))
+    if not name.startswith("workspace/"):
+        raise DomainError("历史产物只读；可复制到项目资料作为新版本", 403)
+    path = safe_path(root_for(p), name)
+    if not path.is_file():
+        raise DomainError("文件不存在", 404)
+    text = path.read_text(encoding="utf-8")
+    content = str(body.get("content", ""))
+    if digest(text) != body.get("hash"):
+        raise DomainError("文件已变化，请刷新后合并", 409)
+    if len(content) > 500000:
+        raise DomainError("文件过大")
+    store.create(
+        "manual_edit",
+        {
+            "path": name,
+            "previous": text,
+            "previous_hash": digest(text),
+            "new_hash": digest(content),
+        },
+        project_id=id,
+    )
+    write_batch(root_for(p), {name: content})
+    store.patch(
+        id, {"dirty": True, "workspace_hash": workspace_hash(root_for(p) / "workspace")}
+    )
+    return {"hash": digest(content)}
+
+
+@app.get("/api/projects/{id}/asset")
+async def asset(id: str, path: str):
+    target = safe_path(root_for(project(id)), path)
+    if not target.is_file() or target.suffix not in {".svg", ".pdf"}:
+        raise DomainError("资源不存在", 404)
+    return FileResponse(
+        target,
+        headers={
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        },
+    )
+
+
+@app.get("/api/projects/{id}/export")
+async def export(id: str):
+    p = project(id)
+    payload = export_project(root_for(p))
+    return Response(
+        payload,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="mas-project.zip"'},
+    )
+
+
+@app.get("/api/providers")
+async def get_providers():
+    return {
+        "providers": [
+            public(r) for r in store.list("provider") if not r["data"].get("deleted")
+        ],
+        "default": providers.default(),
+    }
+
+
+@app.get("/api/providers/{id}/delete-preview")
+async def provider_delete_preview(id: str):
+    provider = store.get(id, "provider")
+    refs = [
+        {"id": p["id"], "name": p["data"]["name"]}
+        for p in store.list("project", limit=10000)
+        if not p["data"].get("deleted")
+        and (
+            p["data"].get("provider_id") == id
+            or any(
+                n.get("provider_id") == id
+                for n in graph_for(p)["data"]["graph"].get("nodes", [])
+            )
+        )
+    ]
+    return {
+        "provider": public(provider),
+        "references": refs,
+        "is_default": providers.default() == id,
+    }
+
+
+@app.delete("/api/providers/{id}")
+async def delete_provider(id: str, body: dict):
+    if body.get("confirm") is not True:
+        raise DomainError("请确认删除供应商配置")
+    return workspaces.delete_provider(store, id, body.get("version"))
+
+
+@app.put("/api/providers/{id}")
+async def save_provider(id: str, body: dict):
+    return providers.save(id, body.get("data", {}), body.get("version"))
+
+
+@app.post("/api/providers/{id}/models")
+async def provider_models(id: str, body: dict | None = None):
+    models = await providers.models(id, refresh=(body or {}).get("refresh", True))
+    return {"models": models, "provider": public(store.get(id, "provider"))}
+
+
+@app.get("/api/providers/{id}/catalog")
+async def provider_catalog(id: str):
+    p = store.get(id, "provider")
+    if p["data"].get("deleted"):
+        raise DomainError("供应商已删除", 404)
+    return {
+        "models": p["data"].get("model_catalog", []),
+        "fetched_at": p["data"].get("models_fetched_at"),
+        "provider": public(p),
+    }
+
+
+@app.get("/api/providers/{id}/model-options")
+async def provider_model_options(id: str, model: str = ""):
+    p = store.get(id, "provider")["data"]
+    if p.get("deleted"):
+        raise DomainError("供应商已删除", 404)
+    return model_capabilities(p["protocol"], model or p.get("model", ""))
+
+
+@app.post("/api/providers/{id}/test")
+async def test_provider(id: str):
+    p = store.get(id, "provider")["data"]
+    result = await providers.generate(
+        id, p.get("model"), BASE, '只返回 {"ok":true}', max_output=512
+    )
+    return {
+        "ok": json_output(result["text"]).get("ok") is True,
+        "model": result["model"],
+        "call_id": result["call_id"],
+        "reasoning_effort": p.get("reasoning_effort") or "auto",
+    }
+
+
+@app.put("/api/settings")
+async def settings(body: dict):
+    id = body.get("default_provider")
+    store.get(id, "provider")
+    return store.patch("settings", {"default_provider": id})
+
+
+@app.get("/api/filesystem")
+async def filesystem(path: str = ""):
+    target = Path(path).expanduser() if path else DATA / "projects"
+    target.mkdir(parents=True, exist_ok=True) if not path else None
+    if not target.is_dir():
+        raise DomainError("目录不存在")
+    folders = [
+        {"name": p.name, "path": str(p)}
+        for p in sorted(target.iterdir())
+        if p.is_dir() and not p.name.startswith(".")
+    ][:150]
+    return {
+        "path": str(target.resolve()),
+        "parent": str(target.resolve().parent),
+        "folders": folders,
+    }
+
+
+@app.post("/api/backup")
+async def backup():
+    folder = DATA / "backups"
+    folder.mkdir(exist_ok=True)
+    path = folder / (now().replace(":", "-") + ".sqlite3")
+    store.backup(path)
+    return {
+        "path": str(path),
+        "note": "元数据备份包含系统加密的凭据引用；项目文件另需保留。",
+    }
+
+
+@app.get("/api/database")
+async def database_settings():
+    return database.public_settings(store.get("database_settings"))
+
+
+@app.put("/api/database")
+async def save_database(body: dict):
+    return database.save(store, body)
+
+
+@app.post("/api/database/test")
+async def test_database():
+    return await asyncio.to_thread(database.test, store)
+
+
+@app.post("/api/import-demo")
+async def import_demo():
+    imported = []
+    for state in (DEMO / "runs").glob("*/state.json"):
+        try:
+            legacy = json.loads(state.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        legacy_id = "legacy_" + legacy["id"]
+        try:
+            store.get(legacy_id)
+            continue
+        except DomainError:
+            pass
+        root = DATA / "projects" / legacy_id
+        root.mkdir(parents=True, exist_ok=True)
+        source = Path(legacy.get("workspace", ""))
+        if source.is_dir():
+            copy_text(source, root / "workspace")
+        copy_text(state.parent, root / "legacy")
+        # Import snapshots are copies; the old workspace remains untouched.
+        p = store.create(
+            "project",
+            {
+                "name": "历史 · " + legacy.get("task", "项目")[:24],
+                "task": legacy.get("task", "历史任务"),
+                "standards": legacy.get("standards", ""),
+                "executor": "python",
+                "profile": "standard",
+                "provider_id": "sensenova",
+                "model": legacy.get("model", ""),
+                "execution_mode": "sandbox",
+                "budget": Budget().model_dump(),
+                "root": str(root),
+                "documents_version": 0,
+                "status": "historical",
+                "legacy_id": legacy["id"],
+            },
+            id=legacy_id,
+        )
+        g = store.create(
+            "graph",
+            {"graph": template(), "approved": False, "signature": ""},
+            project_id=legacy_id,
+        )
+        store.patch(legacy_id, {"graph_id": g["id"]})
+        store.create(
+            "run",
+            {
+                "status": legacy.get("status", "historical"),
+                "message": "从 Demo 导入的历史证据；不代表新平台重新执行",
+                "graph": template(),
+                "graph_signature": "legacy",
+                "execution_mode": "legacy",
+                "budget": Budget().model_dump(),
+                "round": 1,
+                "candidate_version": legacy.get("code_version", ""),
+                "report": "legacy/report.md",
+                "legacy_id": legacy["id"],
+                "calls_reserved": len(legacy.get("usage", [])),
+            },
+            project_id=legacy_id,
+        )
+        imported.append(legacy_id)
+    return {"imported": imported}
+
+
+@app.post("/api/assistant/attachments")
+async def upload_chat_attachment(
+    project_id: str = "", conversation_id: str = "", file: UploadFile = File(...)
+):
+    if project_id:
+        project(project_id)
+    scope = scope_for(store, project_id or None, conversation_id)
+    record = attachments.save(
+        store, scope, file.filename or "attachment.txt", await file.read(10_000_001)
+    )
+    return attachments.public(record)
+
+
+@app.get("/api/assistant/attachments/{id}/content")
+async def attachment_content(id: str):
+    r = store.get(id, "attachment")
+    d = r["data"]
+    return FileResponse(
+        d["path"],
+        media_type=d["mime"],
+        filename=d["name"],
+        content_disposition_type="inline" if d["image"] else "attachment",
+    )
+
+
+@app.post("/api/assistant/jobs")
+async def assistant_job(body: dict):
+    kind = body.get("kind", "chat")
+    pid = body.get("project_id") or None
+    payload = body.get("payload") or {}
+    if kind not in {"chat", "plan"} or not isinstance(payload, dict):
+        raise DomainError("不支持的助手任务")
+    p = project(pid) if pid else None
+    if kind == "plan" and not p:
+        raise DomainError("请先选择项目")
+    scope = scope_for(store, pid, payload.get("conversation_id", ""))
+    d = p["data"] if p else {}
+    provider_id = d.get("provider_id") or providers.default()
+    if not provider_id:
+        raise DomainError("请先配置模型服务")
+    config = store.get(provider_id, "provider")["data"]
+    if (
+        config.get("deleted")
+        or not config.get("secret")
+        or not config.get("enabled", True)
+    ):
+        raise DomainError("请先选择已启用且有密钥的模型服务")
+    model = d.get("model") or config.get("model")
+    effort = d.get("reasoning_effort") or config.get("reasoning_effort") or "auto"
+    if not model:
+        raise DomainError("请先选择模型")
+    request_parameters(config["protocol"], model, effort)
+    graph = graph_for(p) if p else None
+    attachment_ids = payload.get("attachment_ids", [])
+    attachments.resolve(store, attachment_ids, scope)
+    attachment_ids = list(attachment_ids)
+    for entry in reversed(conversation(store, pid, 10, workspace_scope=scope)):
+        for a in entry["data"].get("attachments", []):
+            if a["id"] not in attachment_ids and len(attachment_ids) < 6:
+                candidate = store.get(a["id"], "attachment")
+                if (
+                    candidate["data"]["scope"] == scope
+                    and sum(
+                        store.get(i, "attachment")["data"]["size"]
+                        for i in attachment_ids
+                    )
+                    + candidate["data"]["size"]
+                    <= 20_000_000
+                ):
+                    attachment_ids.append(a["id"])
+    attachments.resolve(store, attachment_ids, scope)
+    data = {
+        "task_kind": kind,
+        "skill_snapshot": skills.snapshot(store, d) if kind == "plan" else [],
+        "attachment_ids": attachment_ids,
+        "payload": payload,
+        "scope": scope,
+        "status": "queued",
+        "phase": "等待后台调度",
+        "provider_id": provider_id,
+        "model": model,
+        "reasoning_effort": effort,
+        "budget": {
+            "max_calls": 8,
+            "max_tokens": max(
+                10000, min(d.get("budget", {}).get("max_tokens") or 1000000, 1000000)
+            ),
+            "output_tokens": 8192,
+        },
+        "calls_reserved": 0,
+        "tokens_charged": 0,
+        "project_snapshot": copy.deepcopy(d) if p else None,
+        "project_version": p["version"] if p else None,
+        "graph_version": graph["version"] if graph else None,
+        "document_ids": [r["id"] for r in documents(pid)] if p else [],
+        "source_signature": (signature(d, graph["data"]["graph"]) if p else None),
+    }
+    if kind == "chat":
+        message = str(payload.get("message", "")).strip()
+        if not message or len(message) > 20000:
+            raise DomainError("请输入1–20000字符的消息")
+        data["payload"]["message"] = message
+    record = store.create("assistant_job", data, project_id=pid)
+    if kind == "chat":
+        store.create(
+            "chat",
+            {
+                "role": "tool" if payload.get("after_confirmed_action") else "user",
+                "content": (
+                    "已完成确认操作，领航正在继续分析资料。"
+                    if payload.get("after_confirmed_action")
+                    else data["payload"]["message"]
+                ),
+                "revision_id": pid,
+                "operation_id": record["id"],
+                "attachments": [
+                    attachments.public(r)
+                    for r in attachments.resolve(
+                        store, payload.get("attachment_ids", []), scope
+                    )
+                ],
+            },
+            project_id=scope,
+        )
+    store.patch(
+        record["id"],
+        {
+            "conversation_snapshot": [
+                r["data"] for r in conversation(store, pid, 14, workspace_scope=scope)
+            ]
+        },
+    )
+    store.enqueue(record["id"])
+    startup_worker()
+    return {"id": record["id"], "status": "queued"}
+
+
+@app.get("/api/assistant/jobs/{id}")
+async def assistant_job_detail(id: str):
+    r = store.get(id, "assistant_job")
+    calls = store.list("call", parent_id=id, limit=20)
+    raw = calls[0]["data"].get("output", "") if calls else ""
+    if r["data"].get("result", {}).get("proposal"):
+        r["data"]["result"]["proposal"] = store.get(
+            r["data"]["result"]["proposal"]["id"], "proposal"
+        )
+        proposal = r["data"]["result"]["proposal"]
+        candidate = normalize_proposal(proposal["data"].get("value", {}))
+        if candidate and r["project_id"]:
+            proposal["data"]["check"] = inspect(
+                candidate, project(r["project_id"])["data"]["profile"]
+            )
+    return {
+        **r,
+        "data": {
+            k: v
+            for k, v in r["data"].items()
+            if k
+            not in {
+                "payload",
+                "project_snapshot",
+                "document_ids",
+                "conversation_snapshot",
+                "skill_snapshot",
+            }
+        },
+        "visible_text": visible_text(raw),
+        "raw_output": raw[-25000:],
+        "calls": [call_summary(c) for c in calls],
+    }
+
+
+@app.get("/api/assistant/jobs/{id}/events")
+async def assistant_job_events(id: str, request: Request, after: int = 0):
+    store.get(id, "assistant_job")
+    return await events(id, request, after)
+
+
+@app.post("/api/assistant/jobs/{id}/cancel")
+async def assistant_cancel(id: str):
+    r = store.get(id, "assistant_job")
+    if r["data"]["status"] == "queued":
+        with store.connect() as db:
+            db.execute(
+                "UPDATE jobs SET state='cancelled' WHERE run_id=? AND state='queued'",
+                (id,),
+            )
+        return store.patch(
+            id, {"status": "cancelled", "cancel_requested": True, "phase": "已取消"}
+        )
+    return store.patch(id, {"cancel_requested": True, "phase": "正在停止当前请求"})
+
+
+@app.get("/api/assistant/history")
+async def assistant_history(project_id: str = "", conversation_id: str = ""):
+    if project_id:
+        project(project_id)
+    messages = conversation(
+        store,
+        project_id or None,
+        workspace_scope=scope_for(store, project_id or None, conversation_id),
+    )
+    result = []
+    for r in messages:
+        actions = []
+        for id in r["data"].get("actions", []):
+            try:
+                actions.append(store.get(id, "assistant_action"))
+            except DomainError:
+                pass
+        result.append({**r, "actions": actions})
+    return result
+
+
+async def import_local_documents(id, paths):
+    require_idle(id)
+    preview = await asyncio.to_thread(import_candidates, paths)
+    imported = []
+    errors = list(preview["skipped"])
+    for entry in preview["files"]:
+        try:
+            blob = await asyncio.to_thread(Path(entry["path"]).read_bytes)
+            record = await upload_document(
+                id, UploadFile(file=io.BytesIO(blob), filename=entry["name"])
+            )
+            imported.append(
+                {
+                    "id": record["id"],
+                    "name": record["data"]["name"],
+                    "characters": len(record["data"]["text"]),
+                }
+            )
+        except Exception as e:
+            errors.append(
+                {
+                    "name": entry["name"],
+                    "reason": (
+                        str(e)
+                        if isinstance(e, DomainError)
+                        else "解析失败，请检查文件格式"
+                    ),
+                }
+            )
+    return {"imported": imported, "skipped": errors, "project_id": id}
+
+
+@app.get("/api/assistant/actions/{id}/preview")
+async def assistant_action_preview(id: str):
+    action = store.get(id, "assistant_action")
+    d = action["data"]
+    args = d["args"]
+    preview = {
+        "title": d["title"],
+        "summary": d["summary"],
+        "kind": d["kind"],
+        "args": args,
+    }
+    paths = (
+        args.get("paths")
+        if d["kind"] == "import_documents"
+        else args.get("document_paths")
+    )
+    if paths:
+        try:
+            preview["documents"] = await asyncio.to_thread(import_candidates, paths)
+        except DomainError as e:
+            preview["error"] = str(e)
+    if d["kind"] == "start_run" and d.get("project_id"):
+        p = project(d["project_id"])
+        preview["configuration"] = {
+            k: p["data"].get(k)
+            for k in (
+                "name",
+                "executor",
+                "execution_mode",
+                "provider_id",
+                "model",
+                "reasoning_effort",
+                "budget",
+            )
+        }
+        preview["graph"] = graph_for(p)["data"]["graph"]
+    return preview
+
+
+@app.post("/api/assistant/actions/{id}/dismiss")
+async def dismiss_assistant_action(id: str):
+    r = store.get(id, "assistant_action")
+    if r["data"]["status"] != "pending":
+        raise DomainError("操作已经处理", 409)
+    return store.patch(id, {"status": "dismissed"})
+
+
+@app.post("/api/assistant/actions/{id}/confirm")
+async def confirm_assistant_action(id: str, body: dict):
+    if body.get("confirm") is not True:
+        raise DomainError("此操作需要用户确认")
+    action = store.get(id, "assistant_action")
+    d = action["data"]
+    pid = d.get("project_id")
+    args = d["args"]
+    kind = d["kind"]
+    if d["status"] == "completed":
+        return d["result"]
+    if d["status"] != "pending":
+        raise DomainError("操作已在处理或已取消", 409)
+    if pid:
+        p = project(pid)
+        if (
+            p["version"] != d.get("project_version")
+            or graph_for(p)["version"] != d.get("graph_version")
+        ) and d.get("source_signature") != signature(
+            p["data"], graph_for(p)["data"]["graph"]
+        ):
+            raise DomainError("项目配置或拓扑已变化，请让领航基于当前版本重新建议", 409)
+    with store.connect(transaction=True) as db:
+        row = db.execute("SELECT data FROM objects WHERE id=?", (id,)).fetchone()
+        current = json.loads(row[0])
+        if current["status"] != "pending":
+            raise DomainError("操作正在处理", 409)
+        current["status"] = "applying"
+        db.execute(
+            "UPDATE objects SET data=?,version=version+1 WHERE id=?",
+            (json.dumps(current, ensure_ascii=False), id),
+        )
+    try:
+        result = {}
+        if kind == "create_project":
+            created = next(
+                (
+                    r
+                    for r in store.list("project", limit=10000)
+                    if r["data"].get("created_by_action") == id
+                ),
+                None,
+            )
+            if not created:
+                created = await create_project(
+                    ProjectInput(
+                        **{
+                            k: v
+                            for k, v in args.items()
+                            if k in ProjectInput.model_fields
+                        }
+                    )
+                )
+                store.patch(created["id"], {"created_by_action": id})
+            pid = created["id"]
+            result = {"project_id": pid, "message": "项目已创建", "created": True}
+            if args.get("document_paths"):
+                try:
+                    result.update(
+                        await import_local_documents(pid, args["document_paths"])
+                    )
+                except DomainError as e:
+                    result["warning"] = "项目已创建，但资料导入未完成：" + str(e)
+            transferred = []
+            originating = store.get(d["operation_id"], "assistant_job")
+            for source_id in originating["data"].get("attachment_ids", []):
+                original = store.get(source_id, "attachment")
+                duplicate = store.create(
+                    "attachment",
+                    {**original["data"], "scope": scope_for(store, pid)},
+                    project_id=scope_for(store, pid),
+                )
+                transferred.append(attachments.public(duplicate))
+            store.create(
+                "chat",
+                {
+                    "role": "assistant",
+                    "content": "项目已从工作区对话创建。需求和配置已保存；资料导入情况请查看确认操作结果。",
+                    "attachments": transferred,
+                    "revision_id": pid,
+                },
+                project_id=scope_for(store, pid),
+            )
+        elif not pid:
+            raise DomainError("请先选择或创建项目")
+        elif kind == "update_project":
+            patch = args.get("patch", {})
+            if not isinstance(patch, dict):
+                raise DomainError("配置修改格式错误")
+            allowed = {
+                k: v
+                for k, v in patch.items()
+                if k in ProjectInput.model_fields
+                and k not in {"source_directory", "output_directory", "version"}
+            }
+            if "budget" in allowed:
+                allowed["budget"] = {**p["data"]["budget"], **allowed["budget"]}
+            updated = await update_project(
+                pid,
+                ProjectInput(
+                    **{
+                        **{
+                            k: v
+                            for k, v in p["data"].items()
+                            if k in ProjectInput.model_fields
+                        },
+                        **allowed,
+                        "version": p["version"],
+                    }
+                ),
+            )
+            result = {
+                "project_id": pid,
+                "message": "当前开发版本的配置已更新",
+                "version": updated["version"],
+            }
+        elif kind == "import_documents":
+            result = await import_local_documents(pid, args.get("paths", []))
+        elif kind == "design_topology":
+            job = await assistant_job(
+                {
+                    "kind": "plan",
+                    "project_id": pid,
+                    "payload": {**args, "source_action_id": id},
+                }
+            )
+            result = {
+                "project_id": pid,
+                "job_id": job["id"],
+                "message": "正在设计拓扑，完成后请确认是否应用",
+            }
+        elif kind == "start_run":
+            pending = next(
+                (
+                    q
+                    for q in store.list("proposal", project_id=pid, limit=1)
+                    if q["data"].get("status") == "pending"
+                    and q["data"].get("check", {})
+                    and q["data"]["check"].get("valid")
+                ),
+                None,
+            )
+            if pending:
+                raise DomainError(
+                    "存在尚未确认的新拓扑，请先在规划结果中应用或放弃，再开始运行", 409
+                )
+            g = graph_for(project(pid))
+            await approve_graph(pid, {"version": g["version"]})
+            r = await start_run(pid, RunInput(request_id="assistant-action-" + id))
+            result = {
+                "project_id": pid,
+                "run_id": r["id"],
+                "message": "已按确认拓扑启动运行",
+            }
+        elif kind == "revise":
+            child = await revise(
+                pid,
+                {"feedback": args.get("feedback", ""), "patch": args.get("patch", {})},
+            )
+            pid = child["id"]
+            result = {
+                "project_id": pid,
+                "message": "开发版本已准备，继承原配置与资料；旧交付保留",
+            }
+        elif kind == "increase_budget":
+            rid = args.get("run_id")
+            r = store.get(rid, "run")
+            if r["project_id"] != pid:
+                raise DomainError("运行不属于当前开发版本")
+            amend_budget(store, rid, args)
+            if args.get("resume"):
+                await control(rid, {"action": "resume"})
+            result = {
+                "project_id": pid,
+                "run_id": rid,
+                "message": "上限已增加，已用额度保留",
+            }
+        elif kind in {"pause_run", "resume_run", "cancel_run"}:
+            rid = args.get("run_id")
+            r = store.get(rid, "run")
+            if r["project_id"] != pid:
+                raise DomainError("运行不属于当前开发版本")
+            await control(
+                rid,
+                {
+                    "action": kind.split("_")[0],
+                    "instruction": args.get("instruction", ""),
+                },
+            )
+            result = {"project_id": pid, "run_id": rid, "message": "运行控制指令已提交"}
+        else:
+            raise DomainError("操作不受支持")
+        store.patch(id, {"status": "completed", "result": result, "applied_at": now()})
+        if pid:
+            store.create(
+                "chat",
+                {
+                    "role": "tool",
+                    "content": "已确认并完成："
+                    + d["title"]
+                    + "。"
+                    + result.get("message", ""),
+                    "tool_result": result,
+                    "revision_id": pid,
+                },
+                project_id=scope_for(store, pid),
+            )
+        if pid:
+            updated = project(pid)
+            g = graph_for(updated)
+            for other in store.list(
+                "assistant_action", parent_id=action["parent_id"], limit=20
+            ):
+                if other["id"] != id and other["data"]["status"] == "pending":
+                    store.patch(
+                        other["id"],
+                        {
+                            "project_id": pid,
+                            "project_version": updated["version"],
+                            "graph_version": g["version"],
+                            "source_signature": signature(
+                                updated["data"], g["data"]["graph"]
+                            ),
+                        },
+                    )
+        if (
+            body.get("continue_analysis")
+            and kind in {"import_documents", "create_project"}
+            and result.get("imported")
+        ):
+            follow = await assistant_job(
+                {
+                    "kind": "chat",
+                    "project_id": pid,
+                    "payload": {
+                        "message": "用户已确认并完成操作："
+                        + d["title"]
+                        + "。实际结果："
+                        + json.dumps(
+                            {
+                                k: v
+                                for k, v in result.items()
+                                if k != "follow_up_job_id"
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "。请读取最新导入资料，继续用户原目标，提出下一步配置或拓扑操作供确认。不要重复已完成的操作；若原目标已完成则只总结。",
+                        "after_confirmed_action": id,
+                    },
+                }
+            )
+            result["follow_up_job_id"] = follow["id"]
+            store.patch(id, {"result": result})
+        return result
+    except Exception as e:
+        store.patch(
+            id,
+            {
+                "status": "pending",
+                "error": (
+                    str(e) if isinstance(e, DomainError) else "操作未完成，请检查配置"
+                ),
+            },
+        )
+        raise
+
+
+@app.post("/api/runs/{id}/budget")
+async def increase_run_budget(id: str, body: dict):
+    if body.get("confirm") is not True:
+        raise DomainError("请确认追加运行上限")
+    result = amend_budget(store, id, body)
+    if body.get("resume") and result["data"]["status"] not in {
+        "running",
+        "queued",
+        "passed",
+    }:
+        await control(
+            id, {"action": "resume", "instruction": body.get("instruction", "")}
+        )
+    return store.get(id)
+
+
+@app.post("/api/proposals/{id}/revalidate")
+async def revalidate_proposal(id: str):
+    r = store.get(id, "proposal")
+    p = project(r["project_id"])
+    candidate = normalize_proposal(r["data"].get("value", {}))
+    check = inspect(candidate, p["data"]["profile"])
+    data = {
+        **r["data"],
+        "check": check,
+        "validation_revision": 2,
+        "revalidated_at": now(),
+    }
+    if check["valid"] and r["data"].get("status") == "dismissed":
+        data.update(status="pending", reopened_from=id)
+        return store.create("proposal", data, project_id=p["id"])
+    return store.update(id, data, r["version"])
+
+
+@app.post("/api/proposals/{id}/dismiss")
+async def dismiss_proposal(id: str):
+    r = store.get(id, "proposal")
+    return store.patch(id, {"status": "dismissed"})
+
+
+DIST = ROOT / "frontend" / "dist"
+if DIST.exists():
+    app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+
+@app.get("/{path:path}")
+async def frontend(path: str):
+    if path.startswith("api/"):
+        raise HTTPException(404)
+    if DIST.exists():
+        return FileResponse(DIST / "index.html")
+    return JSONResponse(
+        {"message": "前端尚未构建，请在 frontend 运行 npm install 与 npm run build"},
+        503,
+    )

@@ -1,0 +1,471 @@
+import asyncio
+import copy
+import json
+import shutil
+from pathlib import Path
+import pytest
+from mas.config import DomainError
+from mas.store import Store
+from mas.graph import template, validate, signature, inspect
+from mas.security import safe_path, protect, reveal, digest
+from mas.files import write_batch, workspace_hash, retrieve
+from mas.executors import execute
+from mas.engine import Runner
+from mas.providers import ProviderFailure
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "metadata.sqlite3")
+
+
+def test_store_conflicts_and_idempotent_queue(store):
+    project = store.create("project", {"name": "one"})
+    store.update(project["id"], {"name": "two"}, 1)
+    with pytest.raises(DomainError):
+        store.update(project["id"], {"name": "lost"}, 1)
+    first = store.create_run(project["id"], {"status": "queued"}, "same-request")
+    second = store.create_run(project["id"], {"status": "queued"}, "same-request")
+    assert first["id"] == second["id"]
+    with pytest.raises(DomainError):
+        store.create_run(project["id"], {"status": "queued"}, "other-request")
+    assert store.claim("worker1") == first["id"]
+    assert store.claim("worker2") is None
+    with store.connect() as db:
+        db.execute("UPDATE jobs SET lease_until=0")
+    store.recover()
+    assert store.get(first["id"])["data"]["status"] == "interrupted"
+
+
+def test_atomic_budget_reservations(store):
+    r = store.create(
+        "run",
+        {
+            "budget": {"max_calls": 2, "max_tokens": 100},
+            "tokens_charged": 0,
+            "calls_reserved": 0,
+        },
+    )
+    store.reserve_call(r["id"], 60)
+    with pytest.raises(DomainError):
+        store.reserve_call(r["id"], 60)
+    assert store.get(r["id"])["data"]["calls_reserved"] == 1
+    store.settle_tokens(r["id"], 60, 20)
+    store.reserve_call(r["id"], 60)
+    with pytest.raises(DomainError):
+        store.reserve_call(r["id"], 1)
+
+
+def test_graph_contracts_and_semantic_approval():
+    g = template()
+    assert len(validate(g)) == 9
+    p = {"task": "task", "workspace_hash": "first", "execution_mode": "sandbox"}
+    before = signature(p, g)
+    g["nodes"][0]["position"]["x"] = 999
+    assert before == signature(p, g)
+    assert before != signature({**p, "execution_mode": "trusted_local"}, g)
+    assert before != signature({**p, "workspace_hash": "changed"}, g)
+    bad = copy.deepcopy(g)
+    bad["nodes"][0]["depends_on"] = ["tests"]
+    assert not inspect(bad, "standard")["valid"]
+    bad = copy.deepcopy(g)
+    next(n for n in bad["nodes"] if n["kind"] == "implementation")["depends_on"] = []
+    assert not inspect(bad, "standard")["valid"]
+    bad = copy.deepcopy(g)
+    writer = copy.deepcopy(
+        next(n for n in bad["nodes"] if n["kind"] == "implementation")
+    )
+    writer["id"] = "second"
+    bad["nodes"].append(writer)
+    assert not inspect(bad, "standard")["valid"]
+
+
+def test_post_implementation_documents_do_not_become_design_prerequisites():
+    g = template("standard")
+    g["nodes"].append(
+        {
+            "id": "freeze",
+            "kind": "document",
+            "title": "Candidate manifest",
+            "role": "Record frozen candidate",
+            "agent_id": "freeze",
+            "depends_on": ["implementation", "feasibility"],
+            "mode": "single",
+            "owned_files": [],
+        }
+    )
+    for n in g["nodes"]:
+        if n["kind"] in ("review", "tests"):
+            n["depends_on"] = ["freeze"]
+    assert inspect(g, "standard")["valid"]
+    # A genuine missing preparation contract must still block implementation.
+    before = copy.deepcopy(g)
+    before["nodes"].append(
+        {
+            "id": "contract",
+            "kind": "document",
+            "title": "Contract",
+            "role": "Pre-development contract",
+            "agent_id": "contract",
+            "depends_on": ["interfaces"],
+            "mode": "single",
+            "owned_files": [],
+        }
+    )
+    check = inspect(before, "standard")
+    assert (
+        not check["valid"]
+        and "contract" in check["errors"][0]
+        and "freeze" not in check["errors"][0]
+    )
+    next(n for n in before["nodes"] if n["kind"] == "implementation")[
+        "depends_on"
+    ].append("contract")
+    assert inspect(before, "standard")["valid"]
+    # Typed mandatory design phases cannot be relocated after implementation.
+    bad = copy.deepcopy(g)
+    next(n for n in bad["nodes"] if n["kind"] == "interfaces")["depends_on"] = [
+        "implementation"
+    ]
+    assert not inspect(bad, "standard")["valid"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../secret",
+        "C:/Windows/a",
+        "/outside",
+        ".env",
+        "foo/../../x",
+        "foo\\bar",
+        "node_modules/x.js",
+    ],
+)
+def test_path_boundaries(tmp_path, name):
+    with pytest.raises(DomainError):
+        safe_path(tmp_path, name)
+
+
+def test_secrets_and_snapshot_hash(tmp_path):
+    secret = "test-only-private-credential"
+    encrypted = protect(secret)
+    assert secret not in encrypted and reveal(encrypted) == secret
+    write_batch(tmp_path, {"service.py": "answer=1"})
+    old = workspace_hash(tmp_path)
+    write_batch(tmp_path, {"service.py": "answer=2"})
+    assert workspace_hash(tmp_path) != old
+    assert digest(b"abc") == digest("abc")
+
+
+def test_material_provenance():
+    doc = {
+        "version": 1,
+        "data": {
+            "name": "contracts.md",
+            "revision": 3,
+            "text": "接口需要检查空标题\n返回整数 ID",
+        },
+    }
+    result = retrieve([doc], "空标题")
+    assert "contracts.md" in result and "v3" in result and "L1" in result
+
+
+def test_real_python_test_execution(tmp_path):
+    write_batch(
+        tmp_path,
+        {
+            "service.py": "def add(a,b): return a+b\n",
+            "tests/test_service.py": "import unittest\nfrom service import add\nclass TestAdd(unittest.TestCase):\n def test_sum(self): self.assertEqual(add(2,3),5)\n",
+        },
+    )
+    result = asyncio.run(execute("python", tmp_path, "trusted_local"))
+    assert result["passed"] and result["total"] == 1 and "Ran 1 test" in result["log"]
+    with pytest.raises(DomainError):
+        asyncio.run(execute("python", tmp_path, "sandbox"))
+
+
+class FixtureRunner(Runner):
+    """Deterministic provider fixture; generated test commands still execute for real."""
+
+    async def model(self, record, system, prompt):
+        kind = record["data"]["definition"]["kind"]
+        stage = record["data"]["stage_id"]
+        if stage.startswith("replan_"):
+            return {
+                "action": "repair_code",
+                "reason": "actual assertion failed",
+                "mode": "single",
+            }
+        if kind == "implementation":
+            return {
+                "files": {
+                    "service.py": f"def add(a,b): return a{self.operator(stage)}b\n"
+                },
+                "summary": "implemented",
+            }
+        if kind == "tests":
+            return {
+                "files": {
+                    "tests/test_service.py": "import unittest\nfrom service import add\nclass TestAdd(unittest.TestCase):\n def test_sum(self): self.assertEqual(add(2,3),5)\n",
+                    "docs/test-plan.md": "# Plan\nCheck addition",
+                    "docs/test-cases.md": "# Cases\n2+3=5",
+                },
+                "summary": "tests generated",
+            }
+        if kind == "review":
+            return {
+                "files": {"docs/review.md": "# Review\nAPI reviewed"},
+                "summary": "reviewed",
+                "verdict": "pass",
+                "issues": [],
+            }
+        return {
+            "files": {f"docs/{stage}.md": "# Design\nAddition API"},
+            "summary": "documented",
+            "requirements": [{"id": "REQ1", "text": "add", "acceptance": "2+3=5"}],
+        }
+
+    def operator(self, stage):
+        return "+"
+
+
+def build_runner(store, tmp_path, cls=FixtureRunner):
+    root = tmp_path / "project"
+    (root / "workspace").mkdir(parents=True)
+    data = {
+        "name": "Fixture",
+        "root": str(root),
+        "task": "Add two numbers",
+        "standards": "clear",
+        "profile": "light",
+        "executor": "python",
+    }
+    p = store.create("project", data)
+    g = template("light")
+    r = store.create_run(
+        p["id"],
+        {
+            "status": "queued",
+            "graph": g,
+            "graph_signature": "fixture",
+            "project_snapshot": data,
+            "document_ids": [],
+            "provider_id": "fixture",
+            "model": "fixture",
+            "execution_mode": "trusted_local",
+            "budget": {
+                "concurrency": 2,
+                "max_rounds": 2,
+                "max_calls": 20,
+                "max_tokens": 50000,
+                "output_tokens": 2048,
+                "test_timeout": 20,
+            },
+            "round": 1,
+        },
+        "fixture-request",
+    )
+    store.claim("test-worker")
+    return cls(store, r["id"], "test-worker")
+
+
+def test_workflow_delivers_documents_and_real_test_evidence(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    asyncio.run(runner.run_job())
+    data = runner.data()
+    assert data["status"] == "passed", data
+    assert (runner.work / "service.py").exists()
+    assert (runner.root / "report.md").exists()
+    records = runner.records()
+    assert len(records) == 5
+    assert all(
+        any(p.endswith("reports/stage.md") for p in r["data"]["artifacts"])
+        for r in records
+    )
+    test = next(r for r in records if r["data"]["definition"]["kind"] == "tests")
+    assert (
+        test["data"]["test_result"]["total"] == 1
+        and test["data"]["test_result"]["passed"]
+    )
+    assert test["data"]["code_version"] == data["candidate_version"]
+    implementation = next(
+        r["data"]
+        for r in records
+        if r["data"]["definition"]["kind"] == "implementation"
+    )
+    assert any(
+        c["path"] == "service.py" and c["status"] == "added" and "def add" in c["diff"]
+        for c in implementation["file_changes"]
+    )
+    assert any("/docs/" in d["path"] for d in implementation["context_documents"])
+    command = next(
+        e["data"]["command"]
+        for e in store.events(runner.id)
+        if e["type"] == "test.command_started"
+    )
+    assert command == test["data"]["test_result"]["commands"][0]
+
+
+def test_failed_assertion_repairs_code_without_changing_tests(store, tmp_path):
+    class BuggyFirst(FixtureRunner):
+        def operator(self, stage):
+            return "+" if stage.startswith("fix_") else "-"
+
+    runner = build_runner(store, tmp_path, BuggyFirst)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    tests = [r for r in runner.records() if r["data"]["definition"]["kind"] == "tests"]
+    assert (
+        len(tests) == 2
+        and not tests[0]["data"]["test_result"]["passed"]
+        and tests[1]["data"]["test_result"]["passed"]
+    )
+    assert tests[0]["data"]["tests_hash"] == tests[1]["data"]["tests_hash"]
+    assert len([r for r in runner.records() if r["data"]["stage_id"] == "fix_2"]) == 1
+
+
+def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_path):
+    class MalformedFirst(FixtureRunner):
+        attempts = 0
+
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                self.attempts += 1
+                if self.attempts == 1:
+                    return {"files": {}, "summary": "invalid empty deliverable"}
+                assert "纠正" in prompt
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, MalformedFirst)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed" and runner.attempts == 2
+
+
+def test_unresolved_requirements_stop_instead_of_hanging_scheduler(store, tmp_path):
+    class NeedsInput(FixtureRunner):
+        async def model(self, record, system, prompt):
+            return {"status": "needs_input", "questions": ["请选择持久化语义"]}
+
+    runner = build_runner(store, tmp_path, NeedsInput)
+    asyncio.run(asyncio.wait_for(runner.run_job(), 5))
+    assert runner.data()["status"] == "needs_input"
+
+
+def test_existing_regression_is_executed_before_modification(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    write_batch(
+        Path(runner.project["data"]["root"]) / "workspace",
+        {
+            "service.py": "def add(a,b):return a+b\n",
+            "tests/test_existing.py": "import unittest\nfrom service import add\nclass TestExisting(unittest.TestCase):\n def test_existing(self):self.assertEqual(add(1,2),3)\n",
+        },
+    )
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    assert runner.data()["baseline_validation"]["total"] == 1
+    assert runner.data()["baseline_validation"]["passed"]
+    final = next(
+        r for r in runner.records() if r["data"]["definition"]["kind"] == "tests"
+    )
+    assert final["data"]["test_result"]["total"] == 2
+    assert (runner.work / "tests/test_existing.py").read_text().endswith("3)\n")
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not shutil.which("npm.cmd") and not shutil.which("npm"),
+    reason="Node/npm not installed",
+)
+def test_real_node_and_npm_build_test_adapter(tmp_path):
+    write_batch(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "adapter-fixture",
+                    "version": "1.0.0",
+                    "scripts": {
+                        "build": 'node -e "process.exit(0)"',
+                        "test": "node --test tests/arithmetic.test.js",
+                    },
+                }
+            ),
+            "tests/arithmetic.test.js": "const {test}=require('node:test');const assert=require('node:assert/strict');test('arithmetic',()=>assert.equal(2+3,5));\n",
+        },
+    )
+    result = asyncio.run(execute("node", tmp_path, "trusted_local"))
+    assert result["passed"] and result["total"] == 1, result
+    assert result["exit_codes"] == [0, 0]
+
+
+def test_product_assets_are_delivered_in_workspace(store, tmp_path):
+    class WithAsset(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] == "implementation":
+                value["files"][
+                    "assets/diagram.svg"
+                ] = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="20"/></svg>'
+            return value
+
+    runner = build_runner(store, tmp_path, WithAsset)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    assert (runner.work / "assets/diagram.svg").is_file()
+
+
+def test_expired_worker_keeps_partial_call_and_marks_running_node_interrupted(store):
+    p = store.create("project", {})
+    r = store.create_run(
+        p["id"],
+        {"status": "running", "calls_reserved": 1, "tokens_charged": 512},
+        "expired-worker",
+    )
+    store.claim("old-worker")
+    node = store.create("node", {"status": "running"}, parent_id=r["id"])
+    call = store.create(
+        "call", {"status": "running", "output": "visible partial"}, parent_id=r["id"]
+    )
+    with store.connect() as db:
+        db.execute("UPDATE jobs SET lease_until=0")
+    store.recover()
+    assert store.get(node["id"])["data"]["status"] == "interrupted"
+    assert store.get(call["id"])["data"]["output"] == "visible partial"
+    assert store.get(call["id"])["data"]["status"] == "interrupted"
+    assert store.get(r["id"])["data"]["tokens_charged"] == 512
+    assert store.claim("new-worker") is None
+
+
+def test_resume_keeps_old_attempt_and_report_links_to_completed_attempt(
+    store, tmp_path
+):
+    class OneProviderFailure(FixtureRunner):
+        interrupted = False
+
+        async def model(self, record, system, prompt):
+            if (
+                record["data"]["definition"]["kind"] == "implementation"
+                and not self.interrupted
+            ):
+                self.interrupted = True
+                raise ProviderFailure("model service temporarily unavailable")
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, OneProviderFailure)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "waiting_provider"
+    failed = next(
+        n
+        for n in runner.records()
+        if n["data"]["definition"]["kind"] == "implementation"
+    )
+    old_path = Path(runner.project["data"]["root"]) / failed["data"]["artifacts"][-1]
+    old_content = old_path.read_bytes()
+    store.patch(failed["id"], {"status": "pending", "error": ""})
+    store.patch(runner.id, {"status": "queued"})
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    assert old_path.read_bytes() == old_content
+    assert "attempt-2/reports/stage.md" in (runner.root / "report.md").read_text(
+        encoding="utf-8"
+    )

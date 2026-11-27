@@ -1,0 +1,323 @@
+"""Allowlisted build/test adapters. Local mode is trusted execution, never called a sandbox."""
+
+import asyncio
+import os
+import re
+import shutil
+import sys
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from .config import DomainError
+from .security import redact
+
+IMAGES = {
+    "python": os.environ.get("MAS_DOCKER_PYTHON_IMAGE", "python:3.10-slim"),
+    "node": os.environ.get("MAS_DOCKER_NODE_IMAGE", "node:22-alpine"),
+    "java": os.environ.get("MAS_DOCKER_JAVA_IMAGE", "maven:3.9-eclipse-temurin-21"),
+}
+
+
+async def preflight(executor, mode):
+    if mode == "trusted_local":
+        if not capabilities().get(executor, {}).get("available"):
+            raise DomainError("缺少所选语言的构建/测试环境")
+        return
+    docker = shutil.which("docker")
+    if not docker:
+        raise DomainError(
+            "隔离执行缺少 Docker，请安装启动 Docker Desktop 或明确选择可信本地执行"
+        )
+    process = await asyncio.create_subprocess_exec(
+        docker,
+        "image",
+        "inspect",
+        IMAGES[executor],
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        code = await asyncio.wait_for(process.wait(), 15)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise DomainError("Docker 环境检查超时") from None
+    if code:
+        raise DomainError(
+            "隔离执行环境待配置：启动 Docker，并提前准备镜像 " + IMAGES[executor]
+        )
+
+
+def container_commands(executor, workspace, name):
+    work = Path(workspace)
+    if executor == "python":
+        if not list((work / "tests").glob("test*.py")):
+            raise DomainError("没有可执行 Python unittest 用例")
+        tests = [["python", "-m", "unittest", "discover", "-s", "tests", "-v"]]
+    elif executor == "java":
+        tests = [["mvn", "-o", "-B", "test"]]
+    else:
+        import json
+
+        package = work / "package.json"
+        scripts = (
+            json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+            if package.exists()
+            else {}
+        )
+        if "test" in scripts:
+            tests = ([["npm", "run", "build"]] if "build" in scripts else []) + [
+                ["npm", "test"]
+            ]
+        else:
+            files = [
+                p.relative_to(work).as_posix()
+                for p in (work / "tests").glob("*.test.*")
+            ]
+            if not files:
+                raise DomainError("没有 Node 测试文件")
+            tests = [["node", "--test", *files]]
+    base = [
+        shutil.which("docker") or "docker",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--cpus",
+        "1",
+        "--memory",
+        "512m",
+        "--pids-limit",
+        "128",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        "1000:1000",
+        "--tmpfs",
+        "/tmp:rw,exec,size=128m",
+        "--mount",
+        "type=bind,source=" + str(work.resolve()) + ",target=/workspace",
+        "--workdir",
+        "/workspace",
+        "--env",
+        "CI=true",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--env",
+        "PYTHONPATH=/workspace",
+        IMAGES[executor],
+    ]
+    return [base + test for test in tests]
+
+
+def capabilities():
+    return {
+        "python": {"available": True, "path": sys.executable},
+        "node": {"available": bool(shutil.which("node")), "path": shutil.which("node")},
+        "java": {
+            "available": bool(shutil.which("mvn")),
+            "path": shutil.which("mvn"),
+            "java": shutil.which("java"),
+        },
+        "docker": {
+            "available": bool(shutil.which("docker")),
+            "path": shutil.which("docker"),
+        },
+    }
+
+
+def commands(executor, workspace):
+    work = Path(workspace)
+    if executor == "python":
+        if not list((work / "tests").glob("test*.py")):
+            raise DomainError("没有可执行 Python unittest 用例")
+        return [[sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]]
+    if executor == "node":
+        node = shutil.which("node")
+        if not node:
+            raise DomainError("缺少 Node.js 执行环境")
+        import json
+
+        package = work / "package.json"
+        if package.exists():
+            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+            if "test" in scripts:
+                npm = shutil.which("npm.cmd") or shutil.which("npm")
+                if not npm:
+                    raise DomainError("缺少 npm")
+                return [[npm, "run", "build"]] * ("build" in scripts) + [[npm, "test"]]
+        tests = [
+            str(p.relative_to(work)) for p in sorted((work / "tests").glob("*.test.*"))
+        ]
+        if not tests:
+            raise DomainError(
+                "没有 Node 测试文件：tests/*.test.js 或 package.json test 脚本"
+            )
+        return [[node, "--test", *tests]]
+    if executor == "java":
+        mvn = shutil.which("mvn.cmd") or shutil.which("mvn")
+        if not mvn:
+            raise DomainError(
+                "缺少 Maven；请安装并加入 PATH，或配置可用的 Java/Maven 环境"
+            )
+        if not (work / "pom.xml").exists():
+            raise DomainError("Java 项目缺少 pom.xml")
+        return [[mvn, "-B", "test"]]
+    raise DomainError("不支持的执行环境")
+
+
+async def execute(
+    executor,
+    workspace,
+    mode,
+    timeout=120,
+    on_output=None,
+    runtime_env=None,
+    on_command=None,
+):
+    await preflight(executor, mode)
+    if mode != "trusted_local" and runtime_env:
+        raise DomainError(
+            "隔离执行当前禁止联网，MySQL 任务请选择明确授权的可信本地模式"
+        )
+    work = Path(workspace)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper()
+        in {
+            "SYSTEMROOT",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "PATH",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "COMSPEC",
+            "JAVA_HOME",
+        }
+    }
+    env.update(
+        PYTHONIOENCODING="utf-8",
+        PYTHONDONTWRITEBYTECODE="1",
+        PYTHONPATH=str(work),
+        CI="true",
+        NO_COLOR="1",
+    )
+    env.update(
+        {
+            k: str(v)
+            for k, v in (runtime_env or {}).items()
+            if k
+            in {
+                "MYSQL_HOST",
+                "MYSQL_PORT",
+                "MYSQL_DATABASE",
+                "MYSQL_USER",
+                "MYSQL_PASSWORD",
+            }
+        }
+    )
+    container_name = (
+        "mas-test-" + uuid.uuid4().hex[:16] if mode != "trusted_local" else None
+    )
+    logs = []
+    codes = []
+    cmds = (
+        container_commands(executor, work, container_name)
+        if container_name
+        else commands(executor, work)
+    )
+    for command in cmds:
+        # Windows .cmd execution is restricted to the resolved npm/mvn executable and fixed arguments.
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=work,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            if on_command:
+                on_command(command)
+
+            async def read():
+                output = []
+                while line := await process.stdout.readline():
+                    value = redact(
+                        line.decode("utf-8", errors="replace"),
+                        [(runtime_env or {}).get("MYSQL_PASSWORD", "")],
+                    )
+                    output.append(value)
+                    if on_output:
+                        on_output(value)
+                    if sum(map(len, output)) > 2_000_000:
+                        raise DomainError("测试日志超过 2 MB 上限")
+                await process.wait()
+                return "".join(output)
+
+            log = await asyncio.wait_for(read(), timeout)
+            code = process.returncode
+        except BaseException:
+            if os.name == "nt":
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(process.pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await killer.wait()
+            elif process.returncode is None:
+                process.kill()
+            await process.communicate()
+            if container_name:
+                cleanup = await asyncio.create_subprocess_exec(
+                    shutil.which("docker"),
+                    "rm",
+                    "-f",
+                    container_name,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await cleanup.wait()
+            raise
+        logs.append(log)
+        codes.append(code)
+        if code:
+            break
+    log = "\n".join(logs)
+    count = 0
+    skipped = 0
+    if executor == "python":
+        match = re.search(r"Ran (\d+) tests?", log)
+        count = int(match[1]) if match else 0
+        skip = re.search(r"skipped=(\d+)", log)
+        skipped = int(skip[1]) if skip else 0
+    elif executor == "node":
+        match = re.search(r"(?:#|ℹ) tests (\d+)", log) or re.search(
+            r"(\d+) passed", log
+        )
+        count = int(match[1]) if match else 0
+    elif executor == "java":
+        for p in work.glob("**/surefire-reports/TEST-*.xml"):
+            tree = ET.parse(p).getroot()
+            count += int(tree.get("tests", 0))
+            skipped += int(tree.get("skipped", 0))
+    return {
+        "passed": bool(codes) and all(c == 0 for c in codes) and count > skipped,
+        "exit_codes": codes,
+        "total": count,
+        "skipped": skipped,
+        "commands": cmds[: len(codes)],
+        "log": log,
+        "mode": mode,
+    }
