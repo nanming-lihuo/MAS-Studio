@@ -1,9 +1,31 @@
 """Readable file navigation over existing, provenance-preserving physical paths."""
 
+import json
 from pathlib import Path
 from .files import root_for
 from .config import DomainError
 from .security import safe_path
+
+
+def supplemental_checks(project, run):
+    root = root_for(project)
+    version = run["data"].get("candidate_version")
+    if not version:
+        return []
+    prefix = f"runs/{run['id']}/verification"
+    folder = safe_path(root, prefix)
+    results = []
+    for path in sorted(folder.glob("*.json"))[:20]:
+        try:
+            path = safe_path(folder, path.name)
+            if path.stat().st_size > 40_000:
+                continue
+            evidence = json.loads(path.read_text(encoding="utf-8"))
+            if evidence.get("code_version") == version:
+                results.append({**evidence, "path": f"{prefix}/{path.name}"})
+        except (DomainError, OSError, ValueError, AttributeError):
+            continue
+    return results
 
 
 def run_evidence(project, run, nodes):
@@ -108,6 +130,7 @@ def run_evidence(project, run, nodes):
             )
         ),
         "diagnostic": diagnostic,
+        "supplemental_checks": supplemental_checks(project, run),
     }
 
 

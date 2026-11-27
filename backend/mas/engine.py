@@ -451,6 +451,20 @@ class Runner:
                     )
                     size += len(text)
         self.store.patch(record["id"], {"context_documents": context_documents})
+        review_sources = definition.get("review_sources", [])
+        if review_sources:
+            snapshot_root = Path(data["candidate_snapshot"]).resolve()
+            if snapshot_root.parent == self.root.resolve() / "snapshots":
+                for name in review_sources:
+                    try:
+                        path = safe_path(snapshot_root, name)
+                        if path.is_file() and path.stat().st_size <= 125000:
+                            text = path.read_text(encoding="utf-8", errors="replace")
+                            if size + len(text) <= 125000:
+                                parts.append(f"冻结候选源码 {name}\n{text}")
+                                size += len(text)
+                    except (OSError, DomainError):
+                        continue
         if definition["kind"] in {"implementation", "review", "tests", "report"}:
             for p in text_files(self.work):
                 if definition["kind"] == "implementation" and p.relative_to(
@@ -995,9 +1009,15 @@ class Runner:
                     },
                     ensure_ascii=False,
                 )
-                test_log = run_evidence(self.project, self.store.get(self.id), tests)[
-                    "test_log"
-                ]
+                observed = run_evidence(self.project, self.store.get(self.id), tests)
+                test_log = observed["test_log"]
+                if observed["supplemental_checks"]:
+                    evidence += "\n同一冻结候选的独立补测记录：\n" + json.dumps(
+                        observed["supplemental_checks"], ensure_ascii=False
+                    )
+                can_review_candidate = bool(
+                    reviews and observed["tests"] and observed["tests"].get("passed")
+                )
                 if test_log:
                     try:
                         excerpt = safe_path(root_for(self.project), test_log).read_text(
@@ -1040,7 +1060,9 @@ class Runner:
                     )
                     self.event("node.started", definition["title"], plan_node["id"])
                     guidance = data.get("instruction")
-                    prompt = "根据真实失败决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
+                    prompt = "根据真实证据决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
+                    if can_review_candidate:
+                        prompt += "当前冻结候选已有通过的测试。如果新增证据足以复审，且没有需要先改代码的缺陷，选择 action=review_candidate。在原候选上复审和沿用同版通过的测试。用户已经明确允许暂缓的独立范围按约定记录。\n"
                     if guidance:
                         prompt += "\n用户追加的说明：\n" + guidance + "\n"
                     try:
@@ -1092,7 +1114,9 @@ class Runner:
                     )
                 else:
                     decision = plan_node["data"]["decision"]
-                if decision.get("action") != "repair_code":
+                action = decision.get("action")
+                review_only = action == "review_candidate" and can_review_candidate
+                if action != "repair_code" and not review_only:
                     self.update(
                         status="needs_input",
                         message=decision.get("reason", "需要用户确认需求或设计"),
@@ -1114,23 +1138,54 @@ class Runner:
                     "fix_evidence": evidence,
                     "owned_files": [],
                 }
-                f = self.ensure_node(fix, round)
-                if not await self.repair_stage(f):
-                    return
-                if self.data().get("sealed_round", 1) < round:
-                    self.seal(f"repair_{round}")
-                    self.update(sealed_round=round)
+                if not review_only:
+                    f = self.ensure_node(fix, round)
+                    if not await self.repair_stage(f):
+                        return
+                    if self.data().get("sealed_round", 1) < round:
+                        self.seal(f"repair_{round}")
+                        self.update(sealed_round=round)
                 updated = []
                 for r in reviews:
+                    review_sources = list(
+                        dict.fromkeys(
+                            issue["file"]
+                            for issue in (r["data"].get("issues") or [])
+                            if isinstance(issue, dict)
+                            and isinstance(issue.get("file"), str)
+                        )
+                    )[:6]
                     d = {
                         **r["data"]["definition"],
                         "id": r["data"]["stage_id"].split("_r")[0] + f"_r{round}",
-                        "depends_on": [fix["id"]],
+                        "depends_on": (
+                            [definition["id"]] if review_only else [fix["id"]]
+                        ),
+                        "fix_evidence": evidence if review_only else "",
+                        "review_sources": review_sources if review_only else [],
                     }
                     item = self.ensure_node(d, round)
                     if not await self.repair_stage(item):
                         return
                     updated.append(self.store.get(item["id"]))
+                reviews = updated
+                if review_only:
+                    self.update(round=round)
+                    if (
+                        reviews
+                        and all(
+                            r["data"].get("verdict") == "pass"
+                            and r["data"].get("code_version")
+                            == self.data()["candidate_version"]
+                            for r in reviews
+                        )
+                        and tests[-1]["data"].get("test_result", {}).get("passed")
+                        and tests[-1]["data"].get("code_version")
+                        == self.data()["candidate_version"]
+                    ):
+                        await self.deliver()
+                        return
+                    continue
                 test_node = next(
                     r
                     for r in reversed(tests)
@@ -1144,7 +1199,6 @@ class Runner:
                 t = self.ensure_node(d, round)
                 if not await self.repair_stage(t, retest=True):
                     return
-                reviews = updated
                 tests = [self.store.get(t["id"])]
                 self.update(round=round)
             if (
@@ -1324,6 +1378,10 @@ class Runner:
                 evidence["usage"],
             ),
             ("真实测试日志", evidence["test_log"]),
+            *(
+                (item.get("title", "补测证据"), item["path"])
+                for item in evidence["supplemental_checks"]
+            ),
             *((item["title"], item["path"]) for item in evidence["review_reports"]),
         ):
             if path:

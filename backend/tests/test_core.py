@@ -394,6 +394,32 @@ def test_frozen_verification_runs_local_entry_without_model_calls(store, tmp_pat
     assert runner.data()["status"] == "needs_input"
 
 
+def test_review_only_round_keeps_candidate_and_passing_test_evidence(store, tmp_path):
+    class NeedsReview(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["stage_id"] == "replan_2":
+                return {
+                    "action": "review_candidate",
+                    "reason": "Recheck existing evidence",
+                }
+            value = await super().model(record, system, prompt)
+            if record["data"]["stage_id"] == "review":
+                value["verdict"] = "changes_requested"
+                value["issues"] = [{"file": "service.py"}]
+            if record["data"]["stage_id"] == "review_r2":
+                assert "冻结候选源码 service.py" in prompt
+            return value
+
+    runner = build_runner(store, tmp_path, NeedsReview)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    assert (
+        runner.latest()["review_r2"]["data"]["code_version"]
+        == runner.data()["candidate_version"]
+    )
+    assert "fix_2" not in runner.latest() and "retest_2" not in runner.latest()
+
+
 def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_path):
     class MalformedFirst(FixtureRunner):
         attempts = 0

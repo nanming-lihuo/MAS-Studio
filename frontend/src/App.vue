@@ -2299,6 +2299,7 @@ watch(
             <template v-if="rightTab === 'assistant'"
               ><AssistantPanel
                 :project-id="project.id"
+                :run-id="run?.run.id"
                 :node-id="stageRun?.id"
                 @applied="assistantApplied"
                 @proposal="showProposal"
@@ -3176,6 +3177,16 @@ watch(
               "
             >
               {{ report.title }}报告
+            </button>
+            <button
+              v-for="check in evidence?.supplemental_checks"
+              :key="check.path"
+              @click="
+                modal = '';
+                openFile(check.path);
+              "
+            >
+              {{ check.title || "补测证据" }}
             </button>
           </div>
         </template>

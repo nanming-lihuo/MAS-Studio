@@ -16,10 +16,11 @@ import OperationProgress from "./OperationProgress.vue";
 const props = withDefaults(
   defineProps<{
     projectId?: string;
+    runId?: string;
     nodeId?: string;
     conversationId?: string;
   }>(),
-  { projectId: "", nodeId: "", conversationId: "" },
+  { projectId: "", runId: "", nodeId: "", conversationId: "" },
 );
 const emit = defineEmits<{
   (e: "applied", result: any): void;
@@ -101,6 +102,8 @@ const labels: Record<string, string> = {
   feedback: "修改要求",
   question: "规划要求",
   run_id: "目标运行",
+  candidate_version: "冻结候选版本",
+  instruction: "续办说明",
   document_paths: "导入资料目录",
   paths: "本地文件/目录",
   source_directory: "源代码目录",
@@ -181,6 +184,7 @@ async function send() {
       payload: {
         conversation_id: props.conversationId,
         message,
+        run_id: props.runId || null,
         node_id: props.nodeId || null,
         attachment_ids: attached.value.map((a) => a.id),
       },
