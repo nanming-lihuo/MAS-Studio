@@ -93,6 +93,7 @@ export interface DeliveryCheck {
   exit_codes?: number[];
   error?: string;
   log?: string;
+  log_truncated?: boolean;
 }
 export interface ProjectDetail {
   recommended_run_id?: string;

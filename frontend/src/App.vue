@@ -165,6 +165,7 @@ async function refreshSkills() {
 }
 const modal = ref(""),
   draft = ref<ProjectDraft>(projectDraft()),
+  creationDraft = ref<ProjectDraft>(projectDraft()),
   feedback = ref(""),
   instruction = ref(""),
   documentForm = ref<any>({ name: "团队规范.md", text: "" }),
@@ -275,6 +276,7 @@ const projectRequest = latestRequest();
 const runRequest = latestRequest();
 const navigationRequest = latestRequest();
 const navigating = ref(false);
+const briefOwner = ref("");
 const nodeMembers = computed(
   () =>
     run.value?.nodes.filter((n) => n.data.member_of === stageRun.value?.id) ||
@@ -384,6 +386,7 @@ async function choose(id: string) {
   const loaded = await api<ProjectDetail>("/projects/" + id);
   if (!current()) return;
   detail.value = loaded;
+  loadBrief(loaded.project);
   const planJobs = (detail.value?.assistant_jobs || []).filter(
     (j) => j.data.task_kind === "plan",
   );
@@ -530,14 +533,13 @@ async function refreshRun(syncProject = false) {
   }
 }
 function newProject() {
-  draft.value = projectDraft(boot.value.default_provider);
   modal.value = "project";
   const cached = readDraft("new-project");
-  if (cached) draft.value = cached;
+  creationDraft.value = cached || projectDraft(boot.value.default_provider);
 }
 async function create() {
   await task("创建项目", async () => {
-    const p = await post("/projects", draft.value);
+    const p = await post("/projects", creationDraft.value);
     projects.value = await api("/projects");
     modal.value = "";
     clearDraft("new-project");
@@ -546,25 +548,31 @@ async function create() {
     tell("项目已创建。补充资料后，可让领航设计执行拓扑。");
   });
 }
+function loadBrief(target: ProjectDetail["project"], restore = true) {
+  briefOwner.value = target.id;
+  const cached = restore ? readDraft("brief." + target.id) : undefined;
+  const scoped = cached?.projectId === target.id ? cached.value : undefined;
+  const legacy = cached?.graph_id === target.data.graph_id && cached?.root === target.data.root ? cached : undefined;
+  const matching = scoped ?? legacy;
+  draft.value = matching?.version === target.version
+    ? matching : { ...clone(target.data), version: target.version };
+}
 function editBrief() {
-  draft.value = {
-    ...clone(project.value!.data),
-    version: project.value!.version,
-  };
+  if (!project.value) return;
+  if (briefOwner.value !== project.value.id || draft.value.version !== project.value.version)
+    loadBrief(project.value);
   view.value = "brief";
-  const cached = readDraft("brief." + project.value!.id);
-  if (cached?.version === project.value!.version) draft.value = cached;
 }
 async function saveBrief() {
   await task("保存需求", async () => {
-    await put("/projects/" + project.value!.id, draft.value);
+    const target = project.value;
+    if (!target || briefOwner.value !== target.id || draft.value.version !== target.version)
+      throw Error("需求草稿与当前开发版本不一致，请重新打开需求页");
+    await put("/projects/" + target.id, clone(draft.value));
     await reloadProject();
-    draft.value = {
-      ...clone(project.value!.data),
-      version: project.value!.version,
-    };
+    if (project.value?.id === target.id) loadBrief(project.value, false);
     tell("需求已保存；执行前将重新确认拓扑版本。");
-    clearDraft("brief." + project.value!.id);
+    clearDraft("brief." + target.id);
   });
 }
 function changeGraph(g: Graph) {
@@ -1071,7 +1079,7 @@ async function moreContext() {
 }
 async function browse(target: "source_directory" | "output_directory") {
   folderTarget.value = target;
-  folderInput.value = draft.value[target] || "";
+  folderInput.value = creationDraft.value[target] || "";
   folder.value = await api(
     "/filesystem?path=" + encodeURIComponent(folderInput.value),
   );
@@ -1082,7 +1090,7 @@ async function listFolder(path: string) {
   folderInput.value = folder.value.path;
 }
 function selectFolder() {
-  draft.value[folderTarget.value] = folder.value.path;
+  creationDraft.value[folderTarget.value] = folder.value.path;
   modal.value = modal.value === "project-folder" ? "project" : "";
 }
 async function backup() {
@@ -1168,12 +1176,12 @@ function warnUnsaved(e: BeforeUnloadEvent) {
 watch(
   draft,
   (value) => {
-    if (modal.value === "project") writeDraft("new-project", value);
-    else if (view.value === "brief" && project.value)
-      writeDraft("brief." + project.value.id, value);
+    if (briefOwner.value && view.value === "brief")
+      writeDraft("brief." + briefOwner.value, { projectId: briefOwner.value, value });
   },
-  { deep: true },
+  { deep: true, flush: "sync" },
 );
+watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, flush: "sync" });
 </script>
 
 <template>
@@ -1878,7 +1886,7 @@ watch(
                 </div>
                 <button
                   class="primary"
-                  :disabled="!!busy || editLocked"
+                  :disabled="!!busy || navigating || editLocked || briefOwner !== project.id"
                   @click="saveBrief"
                 >
                   <Check :size="16" />保存需求
@@ -2937,37 +2945,37 @@ watch(
         ><template v-if="modal === 'project'"
           ><label
             >项目名称<input
-              v-model="draft.name"
+              v-model="creationDraft.name"
               placeholder="例如：带可视化界面的待办清单" /></label
           ><label
             >你希望团队完成什么？<textarea
-              v-model="draft.task"
+              v-model="creationDraft.task"
               rows="6"
               placeholder="描述目标、功能、约束和如何验收。无需替团队编写中间文档。"
             />
           </label>
           <div class="field-grid">
             <label
-              >技术环境<select v-model="draft.executor">
+              >技术环境<select v-model="creationDraft.executor">
                 <option value="python">Python</option>
                 <option value="node">Node.js / 前端</option>
                 <option value="java">Java / Maven</option>
               </select></label
             ><label
-              >工程文档<select v-model="draft.profile">
+              >工程文档<select v-model="creationDraft.profile">
                 <option value="standard">完整（默认）</option>
                 <option value="light">轻量（合并设计）</option>
                 <option value="patch">小修复（复用已有契约）</option>
               </select></label
             >
           </div>
-          <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" />
+          <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" />
           <label
             >模型供应商<select
-              v-model="draft.provider_id"
+              v-model="creationDraft.provider_id"
               @change="
-                draft.model = '';
-                draft.reasoning_effort = '';
+                creationDraft.model = '';
+                creationDraft.reasoning_effort = '';
               "
             >
               <option v-for="p in boot.providers" :value="p.id">
@@ -2978,13 +2986,13 @@ watch(
           <div class="field-grid">
             <label
               >所用模型<ModelPicker
-                v-model="draft.model"
-                :provider-id="draft.provider_id" /></label
+                v-model="creationDraft.model"
+                :provider-id="creationDraft.provider_id" /></label
             ><label
               >思考强度<ReasoningPicker
-                v-model="draft.reasoning_effort"
-                :provider-id="draft.provider_id"
-                :model="draft.model"
+                v-model="creationDraft.reasoning_effort"
+                :provider-id="creationDraft.provider_id"
+                :model="creationDraft.model"
                 inherit-label="跟随供应商默认强度"
             /></label>
           </div>
@@ -2994,18 +3002,18 @@ watch(
               <label
                 >模型请求总上限<input
                   type="number"
-                  v-model.number="draft.budget.max_calls"
+                  v-model.number="creationDraft.budget.max_calls"
                   min="1"
                   max="10000"
-                  :disabled="draft.budget.max_calls === null"
+                  :disabled="creationDraft.budget.max_calls === null"
                   placeholder="不限" /></label
               ><label
                 >Token 总上限<input
                   type="number"
-                  v-model.number="draft.budget.max_tokens"
+                  v-model.number="creationDraft.budget.max_tokens"
                   min="5000"
                   max="50000000"
-                  :disabled="draft.budget.max_tokens === null"
+                  :disabled="creationDraft.budget.max_tokens === null"
                   placeholder="不限"
               /></label>
             </div>
@@ -3013,19 +3021,19 @@ watch(
               <label
                 ><input
                   type="checkbox"
-                  :checked="draft.budget.max_calls === null"
+                  :checked="creationDraft.budget.max_calls === null"
                   @change="
                     (e: any) =>
-                      (draft.budget.max_calls = e.target.checked ? null : 60)
+                      (creationDraft.budget.max_calls = e.target.checked ? null : 60)
                   "
                 />不限调用次数</label
               ><label
                 ><input
                   type="checkbox"
-                  :checked="draft.budget.max_tokens === null"
+                  :checked="creationDraft.budget.max_tokens === null"
                   @change="
                     (e: any) =>
-                      (draft.budget.max_tokens = e.target.checked
+                      (creationDraft.budget.max_tokens = e.target.checked
                         ? null
                         : 300000)
                   "
@@ -3039,14 +3047,14 @@ watch(
               >源项目目录（可选）
               <div class="input-action">
                 <input
-                  v-model="draft.source_directory"
+                  v-model="creationDraft.source_directory"
                   placeholder="导入代码副本，保留原目录"
                 /><button @click="browse('source_directory')">
                   <FolderOpen :size="16" />
                 </button></div></label
             ><label
               >输出目录（留空自动创建）<input
-                v-model="draft.output_directory"
+                v-model="creationDraft.output_directory"
                 placeholder="必须为空目录或尚不存在的目录"
             /></label>
           </details>
@@ -3195,7 +3203,7 @@ watch(
             <p v-if="deliveryCheck.missing.length">缺失产物 {{ deliveryCheck.missing.join('、') }}</p>
             <div class="button-row">
               <button v-for="item in deliveryCheck.outputs" :key="item.path" @click="modal = ''; openFile(item.artifact)">{{ item.path }}</button>
-              <button v-if="deliveryCheck.log" @click="modal = ''; openFile(deliveryCheck.log!)">实跑原始日志</button>
+              <button v-if="deliveryCheck.log" @click="modal = ''; openFile(deliveryCheck.log!)">{{ deliveryCheck.log_truncated ? '实跑原始日志（已截断）' : '实跑原始日志' }}</button>
             </div>
           </section>
           <ul v-if="evidence?.diagnostic?.length" class="run-diagnostic-lines">
@@ -3418,7 +3426,7 @@ watch(
         ><button
           v-if="modal === 'project'"
           class="primary"
-          :disabled="!!busy || !draft.name || draft.task.length < 5"
+          :disabled="!!busy || !creationDraft.name || creationDraft.task.length < 5"
           @click="create"
         >
           创建项目 <ArrowUpRight :size="15" /></button

@@ -34,8 +34,8 @@ def run_browser(url, storage):
                 headers=headers,
                 data={
                     "name": name,
-                    "task": "修复一个既有应用并保留回归测试",
-                    "profile": "patch",
+                    "task": f"为{name}完成修改并保留回归测试",
+                    "profile": "patch" if name.endswith("甲") else "standard",
                 },
             )
             assert response.ok, response.text()
@@ -65,6 +65,34 @@ def run_browser(url, storage):
             "result.csv"
         ]
         assert not response.json()["graph"]["data"]["approved"]
+
+        expect(page.get_by_role("button", name="保存需求")).to_be_enabled()
+        page.get_by_label("任务需求").fill("甲项目尚未保存的独立需求")
+        page.get_by_role("button", name="工作区乙", exact=False).click()
+        expect(page.get_by_role("heading", name="工作区乙")).to_be_visible()
+        expect(page.get_by_label("项目名称")).to_have_value("工作区乙")
+        expect(page.get_by_label("任务需求")).to_have_value(
+            "为工作区乙完成修改并保留回归测试"
+        )
+        expect(page.get_by_label("文档模式")).to_have_value("standard")
+        with page.expect_response(
+            lambda response: response.request.method == "PUT"
+            and response.url.endswith(ids[1])
+        ) as save:
+            page.get_by_role("button", name="保存需求").click()
+        assert save.value.ok
+        saved = page.request.get(url + "/api/projects/" + ids[1]).json()["project"][
+            "data"
+        ]
+        assert (saved["name"], saved["task"], saved["profile"]) == (
+            "工作区乙",
+            "为工作区乙完成修改并保留回归测试",
+            "standard",
+        )
+        assert not saved["delivery_entry"]
+        expect(page.get_by_role("button", name="保存需求")).to_be_enabled()
+        page.get_by_role("button", name="工作区甲", exact=False).click()
+        expect(page.get_by_label("任务需求")).to_have_value("甲项目尚未保存的独立需求")
 
         source = Path(data["root"]) / "workspace" / "sample.py"
         source.write_text("VALUE = 1\n", encoding="utf-8")
@@ -113,7 +141,9 @@ def run_browser(url, storage):
         page.get_by_role("button", name="已移除的运行", exact=False).click()
         page.get_by_role("button", name="恢复到列表", exact=True).click()
         expect(selector.locator(f"option[value='{runs[1]}']")).to_have_count(1)
-        page.locator(".modal footer").get_by_role("button", name="关闭", exact=True).click()
+        page.locator(".modal footer").get_by_role(
+            "button", name="关闭", exact=True
+        ).click()
 
         store.patch(runs[0], {"status": "paused"})
         store.event(

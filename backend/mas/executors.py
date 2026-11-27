@@ -9,9 +9,11 @@ import shutil
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+from hashlib import sha256
 from pathlib import Path
 from .config import DomainError
 from .security import redact
+from .files import IGNORE
 
 IMAGES = {
     "python": os.environ.get("MAS_DOCKER_PYTHON_IMAGE", "python:3.10-slim"),
@@ -21,11 +23,45 @@ IMAGES = {
 LOG_LIMIT = 2_000_000
 
 
+class LogLimitExceeded(DomainError):
+    def __init__(self):
+        super().__init__("执行日志超过 2 MB 上限")
+
+
+def execution_manifest(work, permitted=()):
+    """Track files outside tool caches and explicitly designated output paths."""
+    entries = {}
+    root = work.resolve()
+    for directory, folders, files in os.walk(work, followlinks=False):
+        for name in folders[:]:
+            path = Path(directory) / name
+            if name.casefold() in IGNORE:
+                folders.remove(name)
+            elif path.is_symlink() or not path.resolve().is_relative_to(root):
+                entries[path.relative_to(work).as_posix()] = ("link",)
+                folders.remove(name)
+        for name in files:
+            path = Path(directory) / name
+            relative = path.relative_to(work).as_posix()
+            if relative in permitted:
+                continue
+            if path.is_symlink() or not path.is_file():
+                entries[relative] = ("nonregular",)
+                continue
+            with path.open("rb") as stream:
+                checksum = sha256()
+                while block := stream.read(65536):
+                    checksum.update(block)
+                entries[relative] = (stream.tell(), checksum.hexdigest())
+    return entries
+
+
 async def read_output(process, callback, secrets):
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     output = []
     pending = []
     size = 0
+    interrupted = True
 
     def emit(text):
         value = redact(text, secrets)
@@ -33,21 +69,37 @@ async def read_output(process, callback, secrets):
         if callback:
             callback(value)
 
-    while chunk := await process.stdout.read(8192):
-        size += len(chunk)
-        if size > LOG_LIMIT:
-            raise DomainError("测试日志超过 2 MB 上限")
-        decoded = decoder.decode(chunk)
-        complete, sep, tail = decoded.rpartition("\n")
-        if sep:
-            pending.append(complete + sep)
-            emit("".join(pending))
-            pending.clear()
-            decoded = tail
-        pending.append(decoded)
-    pending.append(decoder.decode(b"", final=True))
-    if pending:
-        emit("".join(pending))
+    try:
+        while chunk := await process.stdout.read(8192):
+            remaining = LOG_LIMIT - size
+            decoded = decoder.decode(chunk[:remaining])
+            size += len(chunk)
+            complete, sep, tail = decoded.rpartition("\n")
+            if sep:
+                pending.append(complete + sep)
+                emit("".join(pending))
+                pending.clear()
+                decoded = tail
+            pending.append(decoded)
+            if size > LOG_LIMIT:
+                raise LogLimitExceeded()
+        interrupted = False
+    finally:
+        tail = "".join(pending) + decoder.decode(b"", final=True)
+        if tail:
+            for secret in secrets if interrupted else ():
+                if secret and len(secret) > 5:
+                    length = next(
+                        (
+                            i
+                            for i in range(len(secret) - 1, 5, -1)
+                            if tail.endswith(secret[:i])
+                        ),
+                        0,
+                    )
+                    if length:
+                        tail = tail[:-length] + "[已脱敏]"
+            emit(tail)
     await process.wait()
     return "".join(output)
 
@@ -217,6 +269,8 @@ async def execute(
     on_command=None,
     python_launch=None,
     program=None,
+    protect_workspace=False,
+    permitted_outputs=(),
 ):
     await preflight(executor, mode)
     if mode != "trusted_local" and runtime_env:
@@ -289,6 +343,8 @@ async def execute(
             command + ["-Dsurefire.reportNameSuffix=" + report_suffix]
             for command in cmds
         ]
+    before = execution_manifest(work, permitted_outputs) if protect_workspace else {}
+    integrity_changes = []
     for command in cmds:
         # Windows .cmd execution is restricted to the resolved npm/mvn executable and fixed arguments.
         process = await asyncio.create_subprocess_exec(
@@ -352,7 +408,15 @@ async def execute(
             raise
         logs.append(log)
         codes.append(code)
-        if code:
+        if protect_workspace:
+            after = execution_manifest(work, permitted_outputs)
+            integrity_changes = sorted(
+                path
+                for path in before.keys() | after.keys()
+                if before.get(path) != after.get(path)
+                and not (path.startswith("results/") and path not in before)
+            )
+        if code or integrity_changes:
             break
     log = "\n".join(logs)
     count = 0
@@ -385,15 +449,19 @@ async def execute(
             except (ET.ParseError, ValueError, OSError):
                 report_errors += 1
                 log += f"\n无法解析本次测试报告 {p.name}"
+    if integrity_changes:
+        log += "\n验收期间工作区内容发生变化：" + "、".join(integrity_changes[:30])
     return {
         "passed": bool(codes)
         and all(c == 0 for c in codes)
         and (bool(program) or count > skipped)
-        and not report_errors,
+        and not report_errors
+        and not integrity_changes,
         "exit_codes": codes,
         "total": count,
         "skipped": skipped,
         "commands": cmds[: len(codes)],
         "log": log,
         "mode": mode,
+        **({"integrity_changes": integrity_changes[:30]} if protect_workspace else {}),
     }
