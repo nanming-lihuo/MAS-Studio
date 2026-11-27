@@ -52,6 +52,7 @@ function newCreationConversation() {
 import FileWorkspace from "./components/FileWorkspace.vue";
 import ProviderSettings from "./components/ProviderSettings.vue";
 import ModelActivity from "./components/ModelActivity.vue";
+import LiveCallPreview from "./components/LiveCallPreview.vue";
 import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames } from "./types";
@@ -2157,7 +2158,7 @@ watch(
                   >
                     中断当前节点
                   </button>
-                  <div v-for="c in nodeCalls" class="call-item">
+                  <div v-for="c in nodeCalls" :key="c.id" class="call-item">
                     <strong>{{ c.data.model }}</strong><small
                       >{{ c.data.status }} · {{ c.data.provider_id }} · 思考
                       {{ c.data.reasoning_effort || "auto" }}</small
@@ -2172,16 +2173,13 @@ watch(
                         可见输出
                       </button>
                     </div>
-                    <pre
-                      v-if="c.data.status === 'running' && c.data.output"
-                      class="live-output"
-                      >{{ c.data.output }}</pre>
-                    <p
-                      v-else-if="c.data.status === 'running'"
-                      class="field-hint"
-                    >
-                      模型请求进行中，等待可见输出…
-                    </p>
+                    <LiveCallPreview
+                      v-if="
+                        c.data.status === 'running' && callView?.id !== c.id
+                      "
+                      :call-id="c.id"
+                      compact
+                    />
                   </div>
                   <button
                     v-for="p in stageRun.data.artifacts || []"

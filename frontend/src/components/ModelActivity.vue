@@ -2,6 +2,7 @@
 import { ref, watch, onBeforeUnmount } from "vue";
 import { api } from "../api";
 import { renderMarkdown } from "../markdown";
+import LiveCallPreview from "./LiveCallPreview.vue";
 const props = defineProps<{ callId: string }>();
 const emit = defineEmits<{ (e: "open-file", path: string): void }>();
 const data = ref<any>(),
@@ -36,7 +37,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="model-activity">
     <p v-if="error" class="error-text">{{ error }}</p>
-    <div v-if="data">
+    <LiveCallPreview v-if="data?.status === 'running'" :call-id="callId" />
+    <div v-else-if="data">
       <div
         class="assistant-markdown"
         v-if="data.summary"
