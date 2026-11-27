@@ -1790,6 +1790,14 @@ async def assistant_job(body: dict):
         message = str(payload.get("message", "")).strip()
         if not message or len(message) > 20000:
             raise DomainError("请输入1–20000字符的消息")
+        if payload.get("run_id"):
+            selected_run = store.get(payload["run_id"], "run")
+            if (
+                not pid
+                or selected_run["project_id"] != pid
+                or selected_run["data"].get("archived_at")
+            ):
+                raise DomainError("该运行不在当前开发版本的运行列表", 409)
         data["payload"]["message"] = message
     record = store.create("assistant_job", data, project_id=pid)
     if kind == "chat":
@@ -1971,6 +1979,16 @@ async def assistant_action_preview(id: str):
             )
         }
         preview["graph"] = graph_for(p)["data"]["graph"]
+    if d["kind"] == "verify_candidate":
+        run = store.get(args.get("run_id", ""), "run")
+        if run["project_id"] != d.get("project_id") or run["data"].get("archived_at"):
+            preview["error"] = "该运行不在当前开发版本的运行列表"
+        elif run["data"]["status"] in ACTIVE or run["data"]["status"] == "passed":
+            preview["error"] = "当前运行状态无法发起冻结候选复验"
+        elif not acceptance.profile(run) or args.get("candidate_version") != run[
+            "data"
+        ].get("candidate_version"):
+            preview["error"] = "候选版本或验收配置已变化，请重新向领航确认"
     return preview
 
 
@@ -2158,6 +2176,20 @@ async def confirm_assistant_action(id: str, body: dict):
                 "project_id": pid,
                 "run_id": rid,
                 "message": "上限已增加，已用额度保留",
+            }
+        elif kind == "verify_candidate":
+            rid = args.get("run_id")
+            r = store.get(rid, "run")
+            if r["project_id"] != pid:
+                raise DomainError("运行不属于当前开发版本")
+            await verify_candidate(
+                rid,
+                {"confirm": True, "candidate_version": args.get("candidate_version")},
+            )
+            result = {
+                "project_id": pid,
+                "run_id": rid,
+                "message": "已提交冻结候选复验，无模型调用",
             }
         elif kind in {"pause_run", "resume_run", "cancel_run"}:
             rid = args.get("run_id")

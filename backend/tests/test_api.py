@@ -118,6 +118,48 @@ def test_resume_paused_run_updates_visible_status(client):
     assert result.json()["data"]["pause_requested"] is False
 
 
+def test_pilot_verification_requires_confirmation_and_the_same_candidate(
+    client, monkeypatch
+):
+    p = make_project(client)
+    run = module.store.create(
+        "run",
+        {"status": "needs_input", "candidate_version": "frozen"},
+        project_id=p["id"],
+    )
+    monkeypatch.setattr(module.acceptance, "profile", lambda _: {"entry": "check.py"})
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    graph = module.graph_for(p)
+    action = module.store.create(
+        "assistant_action",
+        {
+            "project_id": p["id"],
+            "project_version": p["version"],
+            "graph_version": graph["version"],
+            "status": "pending",
+            "kind": "verify_candidate",
+            "title": "复验",
+            "summary": "复跑原样测试",
+            "args": {"run_id": run["id"], "candidate_version": "frozen"},
+        },
+        project_id=p["id"],
+    )
+    route = f"/api/assistant/actions/{action['id']}"
+    assert not client.get(route + "/preview").raise_for_status().json().get("error")
+    assert client.post(route + "/confirm", json={}).status_code != 200
+    module.store.patch(run["id"], {"candidate_version": "changed"})
+    assert client.get(route + "/preview").json()["error"]
+    assert client.post(route + "/confirm", json={"confirm": True}).status_code == 409
+    module.store.patch(run["id"], {"candidate_version": "frozen"})
+    result = (
+        client.post(route + "/confirm", json={"confirm": True})
+        .raise_for_status()
+        .json()
+    )
+    assert result["run_id"] == run["id"]
+    assert module.store.get(run["id"])["data"]["verification_pending"] is True
+
+
 def test_model_effort_inheritance_is_frozen_for_run_and_changes_invalidate_confirmation(
     client,
 ):

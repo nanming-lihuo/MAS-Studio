@@ -1,4 +1,5 @@
 import asyncio
+import json
 from mas.assistant import Assistant, normalize_proposal, visible_text, import_candidates
 from mas.graph import template
 from mas.store import Store
@@ -83,3 +84,93 @@ def test_assistant_queue_has_reserved_claim_type(tmp_path):
     store.enqueue(op["id"])
     assert store.claim("assistant-worker", kind="assistant_job") == op["id"]
     assert store.claim("development-worker", kind="run") == run["id"]
+
+
+def test_chat_uses_selected_run_and_latest_same_candidate_evidence(
+    tmp_path, monkeypatch
+):
+    from mas import assistant
+
+    store = Store(tmp_path / "assistant.sqlite3")
+    project = store.create(
+        "project",
+        {
+            "name": "Fixture",
+            "root": str(tmp_path),
+            "task": "Build a module",
+            "profile": "light",
+        },
+    )
+    graph = store.create(
+        "graph", {"graph": template("light")}, project_id=project["id"]
+    )
+    store.patch(project["id"], {"graph_id": graph["id"]})
+    run = store.create(
+        "run",
+        {"status": "needs_input", "candidate_version": "frozen"},
+        project_id=project["id"],
+    )
+    store.create("run", {"status": "cancelled"}, project_id=project["id"])
+    evidence = f"runs/{run['id']}/logs/test-execution.txt"
+    log = tmp_path / evidence
+    log.parent.mkdir(parents=True)
+    log.write_text("Ran 20 tests\nOK\n", encoding="utf-8")
+    store.create(
+        "node",
+        {"code_version": "frozen", "test_result": {"passed": False, "total": 2}},
+        parent_id=run["id"],
+    )
+    store.create(
+        "node",
+        {"code_version": "frozen", "verdict": "changes_requested"},
+        parent_id=run["id"],
+    )
+    store.create(
+        "node",
+        {
+            "code_version": "frozen",
+            "test_result": {"passed": True, "total": 20},
+            "artifacts": [evidence],
+        },
+        parent_id=run["id"],
+    )
+    monkeypatch.setattr(
+        assistant.acceptance, "profile", lambda _run: {"entry": "test.py"}
+    )
+    job = store.create(
+        "assistant_job",
+        {
+            "task_kind": "chat",
+            "payload": {"message": "请复验", "run_id": run["id"]},
+            "scope": project["id"],
+        },
+        project_id=project["id"],
+    )
+
+    class FixtureAssistant(Assistant):
+        async def model(self, prompt):
+            context = json.JSONDecoder().raw_decode(prompt)[0]
+            state = context["current_run_evidence"]
+            assert state["run_id"] == context["runs"][0]["id"] == run["id"]
+            assert state["tests"] == {"passed": True, "total": 20}
+            assert (
+                state["review"] == "changes_requested"
+                and "Ran 20 tests" in state["test_log_excerpt"]
+            )
+            return {
+                "answer": "测试通过，评审需修改",
+                "actions": [
+                    {
+                        "kind": "verify_candidate",
+                        "args": {"run_id": run["id"], "candidate_version": "invented"},
+                    }
+                ],
+            }
+
+    asyncio.run(FixtureAssistant(store, job["id"]).run())
+    assert store.get(job["id"])["data"]["status"] == "completed"
+    action = store.list("assistant_action", parent_id=job["id"])[0]
+    assert action["data"]["args"] == {
+        "run_id": run["id"],
+        "candidate_version": "frozen",
+    }

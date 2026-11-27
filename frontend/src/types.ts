@@ -117,6 +117,7 @@ export interface RunDetail {
     review?: "pass" | "changes_requested";
     review_reports?: { title: string; path: string }[];
     diagnostic?: string[];
+    supplemental_checks?: { title?: string; path: string }[];
   };
 }
 export function nodeRunStatus(data?: RecordData["data"]) {
