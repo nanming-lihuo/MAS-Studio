@@ -1,6 +1,7 @@
 """Readable file navigation over existing, provenance-preserving physical paths."""
 
 import json
+import re
 from pathlib import Path
 from .files import root_for
 from .config import DomainError
@@ -26,6 +27,24 @@ def supplemental_checks(project, run):
         except (DomainError, OSError, ValueError, AttributeError):
             continue
     return results
+
+
+def current_reviews(nodes, version):
+    """Select the latest verdict per review role for the same candidate."""
+    latest = {}
+    for record in nodes:
+        node = record["data"]
+        if (
+            not node.get("verdict")
+            or node.get("code_version") != version
+            or node.get("member_of")
+        ):
+            continue
+        stage = node.get("stage_id") or record["id"]
+        if (node.get("round") or 1) > 1:
+            stage = re.sub(r"_r\d+$", "", stage)
+        latest[stage] = node
+    return list(latest.values())
 
 
 def run_evidence(project, run, nodes):
@@ -58,9 +77,7 @@ def run_evidence(project, run, nodes):
         ),
         {},
     )
-    reviews = [
-        n for n in stage_nodes if n.get("verdict") and n.get("code_version") == version
-    ]
+    reviews = current_reviews(nodes, version)
     report = next(
         (
             doc

@@ -15,7 +15,7 @@ from .providers import (
     image_context,
 )
 from . import acceptance, attachments
-from .catalog import run_evidence
+from .catalog import current_reviews, run_evidence
 from .security import safe_path, digest, redact
 from .telemetry import preferred_run
 from .prompts import BASE, PLAN
@@ -100,12 +100,7 @@ def run_brief(project, run, nodes, secrets):
                 )
         except OSError:
             pass
-    reviews = [
-        n["data"]
-        for n in nodes
-        if n["data"].get("verdict")
-        and n["data"].get("code_version") == data.get("candidate_version")
-    ]
+    reviews = current_reviews(nodes, data.get("candidate_version"))
     issues = [
         issue
         for review in reviews

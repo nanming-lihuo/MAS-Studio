@@ -418,6 +418,8 @@ def test_review_only_round_keeps_candidate_and_passing_test_evidence(store, tmp_
         == runner.data()["candidate_version"]
     )
     assert "fix_2" not in runner.latest() and "retest_2" not in runner.latest()
+    report = (runner.root / "report.md").read_text(encoding="utf-8")
+    assert "代码评审要求修改。" not in report
 
 
 def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_path):
