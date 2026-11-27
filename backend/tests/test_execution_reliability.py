@@ -32,6 +32,29 @@ def test_long_and_many_short_lines_from_real_subprocess(tmp_path):
     assert len(lines) == 20_002 and lines[-1] == "done"
 
 
+def test_source_under_mixed_case_cache_name_remains_protected(tmp_path):
+    source = tmp_path / "Target"
+    source.mkdir()
+    (source / "service.py").write_text("result = 3 - 2\n")
+    (tmp_path / "check.py").write_text(
+        "from pathlib import Path\nfrom runpy import run_path\n"
+        "Path('Target/service.py').write_text('result = 3 + 2\\n')\n"
+        "assert run_path('Target/service.py')['result'] == 5\n"
+    )
+    result = asyncio.run(
+        executors.execute(
+            "python",
+            tmp_path,
+            "trusted_local",
+            program=["python", "check.py"],
+            protect_workspace=True,
+        )
+    )
+    assert result["exit_codes"] == [0]
+    assert not result["passed"]
+    assert result["integrity_changes"] == ["Target/service.py"]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_execution_stops_on_timeout_or_cancel(tmp_path, cancel):
     (tmp_path / "slow.py").write_text(

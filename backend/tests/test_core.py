@@ -354,6 +354,118 @@ def test_delivery_requires_a_new_output_from_the_frozen_candidate(
     assert "项目交付总览" in (runner.root / "delivery.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("workspace_conflict", [False, True])
+def test_delivery_collision_repair_respects_the_project_workspace(
+    store, tmp_path, workspace_conflict
+):
+    class Experiment(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["stage_id"] == "implementation":
+                value["files"]["results.csv"] = "candidate-only\n"
+                value["files"]["service.py"] += (
+                    "\nif __name__ == '__main__':\n"
+                    "    from pathlib import Path\n"
+                    "    Path('results.csv').write_bytes(b'total\\n5\\n')\n"
+                )
+            if record["data"]["stage_id"] == "fix_2":
+                assert "delete_files" in prompt
+                return {
+                    "files": {},
+                    "delete_files": ["results.csv"],
+                    "summary": "删除误提交的结果文件",
+                }
+            return value
+
+    runner = build_runner(store, tmp_path, Experiment)
+    runner.project["data"].update(
+        delivery_entry="service.py", delivery_outputs=["results.csv"]
+    )
+    workspace = tmp_path / "project" / "workspace"
+    if workspace_conflict:
+        write_batch(workspace, {"results.csv": "user file"})
+    asyncio.run(runner.run_job())
+    data = runner.data()
+    if workspace_conflict:
+        assert data["status"] == "needs_input"
+        assert data["delivery_check"]["workspace_conflicts"] == ["results.csv"]
+        assert (workspace / "results.csv").read_text() == "user file"
+        assert not any(
+            r["data"]["stage_id"].startswith("replan_") for r in runner.records()
+        )
+    else:
+        assert data["status"] == "passed", data
+        assert (
+            runner.latest()["fix_2"]["data"]["file_changes"][0]["status"] == "deleted"
+        )
+        assert not (workspace / "results.csv").exists()
+        artifact = (
+            tmp_path / "project" / data["delivery_check"]["outputs"][0]["artifact"]
+        )
+        assert artifact.read_bytes() == b"total\n5\n"
+
+
+def test_repair_deletion_cannot_remove_regression_tests_or_unowned_outputs(
+    store, tmp_path
+):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"]["delivery_outputs"] = [
+        "tests/test_service.py",
+        "results.csv",
+    ]
+    definition = {
+        "id": "fix_2",
+        "removable_outputs": ["tests/test_service.py", "results.csv"],
+        "owned_files": ["service.py", "tests/test_service.py"],
+    }
+    for name in ("tests/test_service.py", "results.csv"):
+        with pytest.raises(DomainError, match="显式删除"):
+            runner.stage_deletions(definition, 2, {"files": {}, "delete_files": [name]})
+
+
+def test_delivery_snapshot_retains_tests_added_in_a_later_run(store, tmp_path):
+    class ExtraTestRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] == "tests":
+                value["files"]["tests/test_extra.py"] = (
+                    "import unittest\nfrom service import add\nclass Extra(unittest.TestCase):\n"
+                    " def test_zero(self): self.assertEqual(add(0, 0), 0)\n"
+                )
+            return value
+
+    first = build_runner(store, tmp_path)
+    asyncio.run(first.run_job())
+    data = first.data()
+    record = store.create_run(
+        first.project["id"],
+        {
+            "status": "queued",
+            "graph": data["graph"],
+            "project_snapshot": first.project["data"],
+            "execution_mode": data["execution_mode"],
+            "budget": data["budget"],
+            "round": 1,
+        },
+        "second-delivery",
+    )
+    second = ExtraTestRunner(store, record["id"], "test-worker")
+    asyncio.run(second.run_job())
+    assert data["status"] == second.data()["status"] == "passed"
+    assert data["candidate_version"] == second.data()["candidate_version"]
+    (old,) = store.list("version", parent_id=first.id)
+    (new,) = store.list("version", parent_id=second.id)
+    assert (
+        old["data"]["delivery_snapshot_sha256"]
+        != new["data"]["delivery_snapshot_sha256"]
+    )
+    assert not (Path(old["data"]["path"]) / "tests/test_extra.py").exists()
+    assert (Path(new["data"]["path"]) / "tests/test_extra.py").is_file()
+    assert new["data"]["delivery_snapshot_id"] in (
+        second.root / "delivery.md"
+    ).read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("reason", ["timeout", "limit", "cancel"])
 def test_delivery_archives_partial_logs(store, tmp_path, monkeypatch, reason):
     runner = build_runner(store, tmp_path)
@@ -458,7 +570,7 @@ def test_acceptance_rejects_tests_that_make_an_incorrect_candidate_pass(
     original = (Path(data["candidate_snapshot"]) / "service.py").read_bytes()
     assert b"return a-b" in original
     assert not (root / "workspace" / "service.py").exists()
-    assert not (root / "versions" / data["candidate_version"]).exists()
+    assert not store.list("version", parent_id=runner.id)
     test = next(
         r["data"]["test_result"]
         for r in runner.records()

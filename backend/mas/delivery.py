@@ -129,14 +129,28 @@ async def verify(runner):
             copy_text(Path(data["candidate_snapshot"]), scratch)
             expected = project["delivery_outputs"]
             published = root_for(runner.project) / "workspace"
+            candidate_conflicts = [
+                path for path in expected if safe_path(scratch, path).exists()
+            ]
+            workspace_conflicts = [
+                path for path in expected if safe_path(published, path).exists()
+            ]
             collisions = [
                 path
                 for path in expected
-                if safe_path(scratch, path).exists()
-                or safe_path(published, path).exists()
+                if path in candidate_conflicts or path in workspace_conflicts
             ]
             if collisions:
-                evidence["conflicting_outputs"] = collisions
+                evidence.update(
+                    conflicting_outputs=collisions,
+                    candidate_conflicts=candidate_conflicts,
+                    workspace_conflicts=workspace_conflicts,
+                )
+                if workspace_conflicts:
+                    raise DomainError(
+                        "项目工作目录占用了必交产物路径。请移动同名文件后继续。若调整输出路径，请重新确认配置并开启新运行。冲突文件："
+                        + "、".join(workspace_conflicts)
+                    )
                 raise DomainError(
                     "必交产物路径已被源码或工作目录占用：" + "、".join(collisions)
                 )
@@ -232,7 +246,11 @@ def write_overview(runner, data, evidence, status):
         "[运行总报告](report.md)",
     ]
     if data["status"] == "passed":
-        version = root / "versions" / data["candidate_version"]
+        version = (
+            root
+            / "versions"
+            / (data.get("delivery_snapshot_id") or data["candidate_version"])
+        )
         lines.extend(
             [
                 "## 代码位置",
@@ -240,6 +258,10 @@ def write_overview(runner, data, evidence, status):
                 f"可编辑的项目工作目录 `{root / 'workspace'}`。",
             ]
         )
+        if data.get("delivery_snapshot_sha256"):
+            lines.append(
+                f"完整交付快照 SHA-256 `{data['delivery_snapshot_sha256']}`，包含本次交付的源码和测试。"
+            )
     else:
         lines.extend(
             [
