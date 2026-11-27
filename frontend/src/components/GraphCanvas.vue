@@ -14,7 +14,7 @@ import {
   GitBranch,
 } from "lucide-vue-next";
 import type { Graph, Stage, RecordData } from "../types";
-import { stageNames, statusNames } from "../types";
+import { stageNames, statusNames, nodeRunStatus } from "../types";
 const props = defineProps<{
   graph: Graph;
   runtime?: RecordData[];
@@ -68,7 +68,7 @@ function refresh() {
           : { x: level * 245 + 30, y: row * 135 + 90 },
       data: {
         ...n,
-        status: statuses.value[n.id]?.status || "pending",
+        status: nodeRunStatus(statuses.value[n.id]),
         telemetry: statuses.value[n.id]?.telemetry,
       },
       draggable: !props.readonly,

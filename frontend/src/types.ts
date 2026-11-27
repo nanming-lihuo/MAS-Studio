@@ -102,6 +102,31 @@ export interface RunDetail {
   nodes: RecordData[];
   calls: RecordData[];
   artifacts: RecordData[];
+  evidence?: {
+    overall?: string;
+    summary?: string;
+    usage?: string;
+    test_log?: string;
+    tests?: {
+      passed: boolean;
+      total: number;
+      skipped: number;
+      exit_codes: number[];
+    };
+    review?: "pass" | "changes_requested";
+    review_reports?: { title: string; path: string }[];
+    diagnostic?: string[];
+  };
+}
+export function nodeRunStatus(data?: RecordData["data"]) {
+  if (data?.status === "completed") {
+    if (data.test_result)
+      return data.test_result.passed ? "tests_passed" : "tests_failed";
+    if (data.verdict)
+      return data.verdict === "pass" ? "review_passed" : "review_changes";
+    if (data.decision?.action === "needs_input") return "needs_input";
+  }
+  return data?.status || "pending";
 }
 export const stageNames: Record<string, string> = {
   requirements: "需求分析",
@@ -124,6 +149,10 @@ export const statusNames: Record<string, string> = {
   running: "执行中",
   paused: "已暂停",
   completed: "已完成",
+  tests_passed: "测试通过",
+  tests_failed: "测试未通过",
+  review_passed: "评审通过",
+  review_changes: "评审需修改",
   passed: "验收通过",
   failed: "执行失败",
   cancelled: "已取消",

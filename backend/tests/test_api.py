@@ -993,6 +993,61 @@ def test_node_metrics_accumulate_retries_without_counting_idle_time(client):
     )
 
 
+def test_permanent_run_delete_removes_only_confirmed_archived_run(client, tmp_path):
+    root = tmp_path / "project"
+    project = module.store.create("project", {"root": str(root), "name": "Fixture"})
+    run = module.store.create("run", {"status": "cancelled"}, project_id=project["id"])
+    other = module.store.create("run", {"status": "running"}, project_id=project["id"])
+    rid = run["id"]
+    route = f"/api/runs/{rid}/purge"
+    output = root / "runs" / rid
+    output.mkdir(parents=True)
+    report = output / "report.md"
+    report.write_text("test")
+    sibling = root / "runs" / other["id"]
+    sibling.mkdir()
+    node = module.store.create("node", {}, parent_id=rid)
+    artifact = module.store.create("artifact", {}, parent_id=node["id"])
+    module.store.event(rid, "run.started", {})
+    assert client.get(route + "-preview").status_code == 409
+    module.store.archive_run(rid, True)
+    preview = client.get(route + "-preview").raise_for_status().json()
+    assert preview["path"] == str(output.resolve())
+    assert (
+        client.post(route, json={"confirm": True, "path": str(root)}).status_code == 409
+    )
+    assert report.exists()
+    client.post(
+        route, json={"confirm": True, "path": preview["path"]}
+    ).raise_for_status()
+    assert not output.exists() and sibling.is_dir()
+    assert not module.store.events(rid) and not module.store.list("node", parent_id=rid)
+    assert not module.store.list("artifact", parent_id=node["id"])
+    assert client.get(f"/api/runs/{rid}").status_code == 404
+
+
+def test_waiting_run_requires_an_answer_before_requeue(client, monkeypatch):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    project = module.store.create("project", {"name": "Fixture"})
+    run = module.store.create(
+        "run", {"status": "needs_input"}, project_id=project["id"]
+    )
+    route = f"/api/runs/{run['id']}/control"
+    assert (
+        client.post(route, json={"action": "resume", "instruction": " "}).status_code
+        == 409
+    )
+    record = (
+        client.post(
+            route,
+            json={"action": "resume", "instruction": "Confirmed expected behavior"},
+        )
+        .raise_for_status()
+        .json()["data"]
+    )
+    assert record["status"] == "queued" and record["input_revision"] == 1
+
+
 @pytest.mark.parametrize("mode", ["records", "files"])
 def test_purge_trash_respects_file_mode_and_exact_confirmation(client, tmp_path, mode):
     root = tmp_path / "project-output"

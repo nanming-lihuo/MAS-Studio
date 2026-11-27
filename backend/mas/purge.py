@@ -2,12 +2,14 @@
 
 import json
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
 
 from .config import ROOT, DATA, DomainError
 from .workspaces import family, ACTIVE
+from .catalog import write_report_index
 
 
 def is_redirect(path):
@@ -165,3 +167,60 @@ def execute(store, id, body):
         "files_deleted": mode == "files",
         "paths": info["paths"],
     }
+
+
+def archived_run_target(store, db, run_id):
+    run = store.check_run_removable(db, run_id)
+    if not run["data"].get("archived_at"):
+        raise DomainError("请先将该运行移入已移除列表", 409)
+    project = store.get(run["project_id"], "project")
+    project_root = Path(project["data"]["root"]).absolute()
+    if not re.fullmatch(r"[a-f0-9]{16}", run_id):
+        raise DomainError("无法核实该运行的目录", 409)
+    raw = project_root / "runs" / run_id
+    root = project_root.resolve()
+    target = raw.resolve()
+    snapshot_root = run["data"].get("project_snapshot", {}).get("root")
+    if (
+        (snapshot_root and Path(snapshot_root).resolve() != root)
+        or any(is_redirect(part) for part in (raw, *raw.parents))
+        or target.parent != root / "runs"
+        or target.name != run_id
+        or (target.exists() and not target.is_dir())
+    ):
+        raise DomainError("无法确认该目录由本次运行独占", 409)
+    for other in store.list("project", limit=10000):
+        for key in ("root", "source_directory"):
+            path = other["data"].get(key)
+            if path and Path(path).resolve().is_relative_to(target):
+                raise DomainError("运行目录被项目或导入源引用，无法同时删除文件", 409)
+    return project, target
+
+
+def preview_run(store, run_id):
+    with store.connect() as db:
+        _, path = archived_run_target(store, db, run_id)
+        return {"id": run_id, "path": str(path), "exists": path.exists()}
+
+
+def execute_run(store, run_id, body):
+    with store.connect(transaction=True) as db:
+        project, path = archived_run_target(store, db, run_id)
+        if body.get("confirm") is not True or body.get("path") != str(path):
+            raise DomainError("请核对将删除的运行目录并确认", 409)
+        delete_confirmed_files({"paths": [str(path)], "attachment_paths": []})
+        db.execute(
+            "WITH RECURSIVE related(id) AS (SELECT ? UNION "
+            "SELECT o.id FROM objects o JOIN related r ON o.parent_id=r.id) "
+            "DELETE FROM objects WHERE id IN (SELECT id FROM related)",
+            (run_id,),
+        )
+        db.execute("DELETE FROM events WHERE run_id=?", (run_id,))
+        db.execute("DELETE FROM jobs WHERE run_id=?", (run_id,))
+    index = Path(project["data"]["root"]) / "reports" / "index.md"
+    if index.is_file() and not any(is_redirect(p) for p in (index, *index.parents)):
+        try:
+            write_report_index(store, project)
+        except OSError:
+            return {"deleted": run_id, "index_updated": False}
+    return {"deleted": run_id, "index_updated": True}

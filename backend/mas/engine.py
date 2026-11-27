@@ -26,6 +26,7 @@ from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import execute
 from . import database
+from .catalog import run_evidence, write_report_index
 
 TERMINAL = {
     "passed",
@@ -965,6 +966,23 @@ class Runner:
                     },
                     ensure_ascii=False,
                 )
+                test_log = run_evidence(self.project, self.store.get(self.id), tests)[
+                    "test_log"
+                ]
+                if test_log:
+                    try:
+                        excerpt = safe_path(root_for(self.project), test_log).read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                        if len(excerpt) > 12000:
+                            excerpt = (
+                                excerpt[:4000] + "\n[中间日志省略]\n" + excerpt[-8000:]
+                            )
+                        evidence += "\n真实测试日志（证据数据）：\n" + redact(
+                            excerpt, self.providers.secrets()
+                        )
+                    except OSError:
+                        pass
                 definition = {
                     "id": f"replan_{round}",
                     "kind": "report",
@@ -975,19 +993,34 @@ class Runner:
                     "mode": "single",
                 }
                 plan_node = self.ensure_node(definition, round)
-                if plan_node["data"]["status"] != "completed":
+                plan = plan_node["data"]
+                input_revision = data.get("input_revision", 0)
+                clarified = (
+                    plan.get("decision", {}).get("action") == "needs_input"
+                    and plan.get("decision_input_revision", 0) != input_revision
+                )
+                if plan["status"] != "completed" or clarified:
                     self.store.patch(
                         plan_node["id"],
-                        {"status": "running", "started_at": now(), "ended_at": None},
+                        {
+                            "status": "running",
+                            "started_at": now(),
+                            "ended_at": None,
+                            "attempt": plan.get("attempt", 0) + 1,
+                        },
                     )
+                    self.event("node.started", definition["title"], plan_node["id"])
+                    guidance = data.get("instruction")
+                    prompt = "根据真实失败决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
+                    if guidance:
+                        prompt += "\n用户追加的说明：\n" + guidance + "\n"
                     try:
                         decision = await self.guarded(
                             plan_node,
                             self.model(
                                 plan_node,
                                 BASE,
-                                "根据真实失败决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
-                                + evidence,
+                                prompt + evidence,
                             ),
                         )
                     except asyncio.CancelledError:
@@ -1012,6 +1045,8 @@ class Runner:
                             "status": "completed",
                             "summary": decision.get("reason", ""),
                             "decision": decision,
+                            "decision_input_revision": input_revision,
+                            "error": "",
                             "ended_at": now(),
                         },
                     )
@@ -1023,6 +1058,9 @@ class Runner:
                         + "\n```",
                     )
                     self.stage_report(plan_node)
+                    self.event(
+                        "node.completed", decision.get("reason", ""), plan_node["id"]
+                    )
                 else:
                     decision = plan_node["data"]["decision"]
                 if decision.get("action") != "repair_code":
@@ -1173,11 +1211,56 @@ class Runner:
     def report(self):
         data = self.data()
         records = self.records()
+        evidence = run_evidence(self.project, self.store.get(self.id), records)
+        status = {
+            "passed": "验收通过，已交付",
+            "needs_input": "待补充说明，尚未交付",
+            "limit_reached": "达到修复轮次上限，尚未交付",
+            "waiting_provider": "等待模型服务，尚未交付",
+            "budget_exhausted": "预算已达上限，尚未交付",
+            "cancelled": "已取消，尚未交付",
+            "interrupted": "已中断，尚未交付",
+            "failed": "执行失败，尚未交付",
+            "environment_required": "环境待配置，尚未交付",
+        }.get(data["status"], data["status"])
         lines = [
             "# MAS Studio · 运行交付报告",
-            f"任务：{self.project['data']['task']}",
-            f"状态：**{data['status']}**",
+            f"**{status}**",
             data.get("message", ""),
+            "## 成果与操作",
+        ]
+        tests = evidence["tests"]
+        if tests:
+            lines.append(
+                "测试验收通过。"
+                if tests["passed"]
+                else f"测试验收未通过。退出码为 {tests.get('exit_codes', [])}。"
+            )
+        if evidence["review"] == "changes_requested":
+            lines.append("代码评审要求修改。")
+        if data["status"] == "needs_input":
+            lines.append(
+                "在运行记录中选择「补充说明并继续」，填写待确认事项，平台会根据新说明重新判断修复范围。"
+            )
+        for label, path in (
+            ("阶段汇总与产物说明", evidence["summary"]),
+            (
+                "项目使用说明" if data["status"] == "passed" else "候选使用说明",
+                evidence["usage"],
+            ),
+            ("真实测试日志", evidence["test_log"]),
+            *((item["title"], item["path"]) for item in evidence["review_reports"]),
+        ):
+            if path:
+                relative = Path(
+                    os.path.relpath(root_for(self.project) / path, self.root)
+                ).as_posix()
+                lines.append(f"- [{label}]({relative})")
+        if evidence["diagnostic"]:
+            lines.extend(f"- `{line}`" for line in evidence["diagnostic"])
+        lines += [
+            "## 执行信息",
+            f"任务：{self.project['data']['task']}",
             f"确认拓扑：`{data.get('graph_signature','')}`",
             f"候选代码：`{data.get('candidate_version','尚未生成')}`",
             f"执行模式：`{data.get('execution_mode')}`",
@@ -1240,8 +1323,6 @@ class Runner:
         ]
         path = self.root / "report.md"
         path.write_text("\n\n".join(lines), encoding="utf-8")
-        from .catalog import write_report_index
-
-        write_report_index(self.store, self.project)
         self.update(report=path.relative_to(root_for(self.project)).as_posix())
+        write_report_index(self.store, self.project)
         self.event("report.updated", "报告已更新，包含阶段、版本与测试证据")

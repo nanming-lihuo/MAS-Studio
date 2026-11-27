@@ -43,7 +43,7 @@ from .executors import capabilities, preflight
 from . import database
 from . import workspaces
 from . import attachments
-from .catalog import navigation
+from .catalog import navigation, run_evidence
 from . import telemetry, skills, purge
 from .assistant import (
     Assistant,
@@ -707,6 +707,11 @@ async def run_detail(id: str):
         "run": run,
         "nodes": nodes,
         "telemetry": totals,
+        "evidence": (
+            run_evidence(store.get(run["project_id"], "project"), run, nodes)
+            if run["project_id"]
+            else {}
+        ),
         "timeline": store.events(id, limit=10000),
         "calls": [call_summary(c) for c in store.list("call", parent_id=id, limit=300)],
         "artifacts": store.list("artifact", parent_id=id, limit=1000),
@@ -743,12 +748,17 @@ async def control(id: str, body: dict):
             for r in store.list("run", project_id=run["project_id"])
         ):
             raise DomainError("本项目已有其他活动运行", 409)
-        instruction = str(body.get("instruction", ""))[:10000]
+        instruction = str(body.get("instruction", "") or "").strip()[:10000]
+        awaiting_input = run["data"]["status"] == "needs_input"
+        if awaiting_input and not instruction:
+            raise DomainError("请先补充待确认事项，再继续运行", 409)
         updates = {
             "pause_requested": False,
             "cancel_requested": False,
             "instruction": instruction or run["data"].get("instruction", ""),
         }
+        if awaiting_input:
+            updates["input_revision"] = run["data"].get("input_revision", 0) + 1
         requeue = run["data"]["status"] not in ACTIVE
         if run["data"]["status"] == "paused":
             updates["status"] = "running"
@@ -790,6 +800,16 @@ async def archive_run(id: str, body: dict):
     if type(archive) is not bool or body.get("confirm") is not True:
         raise DomainError("请确认移除或恢复所选运行")
     return store.archive_run(id, archive)
+
+
+@app.get("/api/runs/{id}/purge-preview")
+async def run_purge_preview(id: str):
+    return await asyncio.to_thread(purge.preview_run, store, id)
+
+
+@app.post("/api/runs/{id}/purge")
+async def run_purge(id: str, body: dict):
+    return await asyncio.to_thread(purge.execute_run, store, id, body)
 
 
 @app.get("/api/runs/{id}/events")
@@ -2218,8 +2238,15 @@ async def confirm_assistant_action(id: str, body: dict):
 async def increase_run_budget(id: str, body: dict):
     if body.get("confirm") is not True:
         raise DomainError("请确认追加运行上限")
-    if store.get(id, "run")["data"].get("archived_at"):
+    run = store.get(id, "run")
+    if run["data"].get("archived_at"):
         raise DomainError("请先将此运行恢复到运行列表", 409)
+    if (
+        body.get("resume")
+        and run["data"]["status"] == "needs_input"
+        and not str(body.get("instruction") or "").strip()
+    ):
+        raise DomainError("请先补充待确认事项，可先单独保存预算", 409)
     result = amend_budget(store, id, body)
     if body.get("resume") and result["data"]["status"] not in {
         "running",
