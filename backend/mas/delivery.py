@@ -3,10 +3,10 @@
 import asyncio
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from . import database
-from .executors import execute
+from .executors import LOG_LIMIT, LogLimitExceeded, execute
 from .store import now
 from .config import DomainError
 from .files import IGNORE, TEXT_EXTS, copy_text, root_for
@@ -44,7 +44,11 @@ def validate_delivery(root, entry, outputs, executor):
 
 def file_evidence(root, path):
     target = safe_path(root, path)
-    if not target.is_file() or not 0 < target.stat().st_size <= 500_000:
+    if (
+        target != root.resolve() / path
+        or not target.is_file()
+        or not 0 < target.stat().st_size <= 500_000
+    ):
         return None
     content = target.read_bytes()
     try:
@@ -98,13 +102,44 @@ async def verify(runner):
         "passed": False,
     }
     runtime_env = database.environment(runner.store, runner.id)
+    secrets = [*runner.providers.secrets(), runtime_env.get("MYSQL_PASSWORD", "")]
+    interrupted = False
+    output = TemporaryFile(dir=runner.root)
+
+    def capture(text):
+        text = redact(text, secrets)
+        chunk = text.encode("utf-8")
+        remaining = LOG_LIMIT - output.tell()
+        if len(chunk) > remaining:
+            evidence["log_truncated"] = True
+            chunk = chunk[:remaining].decode("utf-8", errors="ignore").encode("utf-8")
+        output.write(chunk)
+        output.flush()
+        runner.event("test.output", text[-2000:], record["id"])
+
+    def started(command):
+        evidence.setdefault("commands", []).append(command)
+        runner.event(
+            "test.command_started", "运行交付入口", record["id"], command=command
+        )
+
     try:
         with TemporaryDirectory(prefix=".delivery-", dir=runner.root) as temporary:
             scratch = Path(temporary)
             copy_text(Path(data["candidate_snapshot"]), scratch)
             expected = project["delivery_outputs"]
-            for path in expected:
-                safe_path(scratch, path).unlink(missing_ok=True)
+            published = root_for(runner.project) / "workspace"
+            collisions = [
+                path
+                for path in expected
+                if safe_path(scratch, path).exists()
+                or safe_path(published, path).exists()
+            ]
+            if collisions:
+                evidence["conflicting_outputs"] = collisions
+                raise DomainError(
+                    "必交产物路径已被源码或工作目录占用：" + "、".join(collisions)
+                )
             if not safe_path(scratch, entry).is_file():
                 raise DomainError("冻结候选缺少验收运行入口")
             result = await runner.guarded(
@@ -115,35 +150,25 @@ async def verify(runner):
                     data["execution_mode"],
                     data["budget"]["test_timeout"],
                     runtime_env=runtime_env,
-                    on_output=lambda text: runner.event(
-                        "test.output", text[-2000:], record["id"]
-                    ),
-                    on_command=lambda command: runner.event(
-                        "test.command_started",
-                        "运行交付入口",
-                        record["id"],
-                        command=command,
-                    ),
+                    on_output=capture,
+                    on_command=started,
                     program=[project["executor"], "./" + entry],
+                    protect_workspace=True,
+                    permitted_outputs=expected,
                 ),
             )
             evidence["commands"] = result["commands"]
             evidence["exit_codes"] = result["exit_codes"]
-            evidence["log"] = runner.artifact(
-                record, "logs/delivery-execution.txt", result["log"].encode("utf-8")
-            )
+            if result.get("integrity_changes"):
+                evidence["error"] = "实跑修改了候选文件：" + "、".join(
+                    result["integrity_changes"]
+                )
             outputs = {}
             for path in expected:
                 item = file_evidence(scratch, path)
                 if item:
                     decoded = item[1].decode("utf-8")
-                    if decoded != redact(
-                        decoded,
-                        [
-                            *runner.providers.secrets(),
-                            runtime_env.get("MYSQL_PASSWORD", ""),
-                        ],
-                    ):
+                    if decoded != redact(decoded, secrets):
                         raise DomainError("必交产物含凭据，请修复导出程序后重新验收")
                     outputs[path] = item
                 else:
@@ -156,11 +181,20 @@ async def verify(runner):
                     evidence["outputs"].append(item)
                 evidence["passed"] = True
     except asyncio.CancelledError:
-        runner.store.patch(record["id"], {"status": "interrupted", "ended_at": now()})
-        runner.stage_report(record)
-        raise
+        interrupted = True
+        evidence["error"] = "交付入口运行已中断"
+    except LogLimitExceeded as exc:
+        evidence.update(error=str(exc), log_truncated=True)
     except (DomainError, OSError, asyncio.TimeoutError) as exc:
         evidence["error"] = str(exc) or "交付入口运行超时"
+    finally:
+        with output:
+            if evidence.get("commands"):
+                output.seek(0)
+                evidence["log"] = runner.artifact(
+                    record, "logs/delivery-execution.txt", output.read()
+                )
+        runner.update(delivery_check=evidence)
     message = (
         "交付入口运行成功，已归档本次生成的必交产物"
         if evidence["passed"]
@@ -171,13 +205,18 @@ async def verify(runner):
     runner.store.patch(
         record["id"],
         {
-            "status": "completed" if evidence["passed"] else "needs_input",
+            "status": (
+                "interrupted"
+                if interrupted
+                else "completed" if evidence["passed"] else "needs_input"
+            ),
             "summary": message,
             "ended_at": now(),
         },
     )
-    runner.update(delivery_check=evidence)
     runner.stage_report(record)
+    if interrupted:
+        raise asyncio.CancelledError
     if not evidence["passed"]:
         runner.update(status="needs_input", message=message)
     return evidence["passed"]
@@ -217,7 +256,7 @@ def write_overview(runner, data, evidence, status):
         link("项目使用说明", evidence["usage"])
     if evidence["test_log"]:
         link("本次测试原始日志", evidence["test_log"])
-    lines.append("## 实际运行与成果")
+    lines.append("## 本次实跑成果归档")
     if check := data.get("delivery_check"):
         lines.append("在候选代码根目录运行以下命令。")
         interpreter = (
@@ -225,13 +264,22 @@ def write_overview(runner, data, evidence, status):
         )
         lines.append(f'```text\n{interpreter} "./{check["entry"]}"\n```')
         lines.append(f"运行退出码 `{check.get('exit_codes', [])}`。")
+        if check.get("error"):
+            lines.append(check["error"])
         for item in check["outputs"]:
             link(item["path"], item["artifact"])
             lines.append(f"  {item['bytes']} 字节，SHA-256 `{item['sha256']}`。")
         for path in check["missing"]:
             lines.append(f"- 待生成 `{path}`")
         if check.get("log"):
-            link("实跑原始日志", check["log"])
+            link(
+                (
+                    "实跑原始日志（已截断）"
+                    if check.get("log_truncated")
+                    else "实跑原始日志"
+                ),
+                check["log"],
+            )
     elif runner.project["data"].get("delivery_entry"):
         lines.append("交付入口已有配置，实跑验收尚未完成。")
     else:

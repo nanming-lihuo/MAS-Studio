@@ -11,6 +11,7 @@ from mas.security import safe_path, protect, reveal, digest
 from mas.files import write_batch, workspace_hash, retrieve
 from mas.executors import execute
 from mas.engine import Runner
+from mas import delivery, executors
 from mas.providers import ProviderFailure
 
 
@@ -307,15 +308,18 @@ def test_workflow_delivers_documents_and_real_test_evidence(store, tmp_path):
     assert command == test["data"]["test_result"]["commands"][0]
 
 
-@pytest.mark.parametrize("generates", [False, True])
+@pytest.mark.parametrize(
+    "generates, collision", [(False, False), (True, False), (True, True)]
+)
 def test_delivery_requires_a_new_output_from_the_frozen_candidate(
-    store, tmp_path, generates
+    store, tmp_path, generates, collision
 ):
     class Experiment(FixtureRunner):
         async def model(self, record, system, prompt):
             value = await super().model(record, system, prompt)
             if record["data"]["definition"]["kind"] == "implementation":
-                value["files"]["results.csv"] = "prefilled\n"
+                if collision:
+                    value["files"]["results.csv"] = "prefilled\n"
                 if generates:
                     value["files"]["service.py"] += (
                         "\nif __name__ == '__main__':\n"
@@ -333,10 +337,14 @@ def test_delivery_requires_a_new_output_from_the_frozen_candidate(
     asyncio.run(runner.run_job())
     data = runner.data()
     check = data["delivery_check"]
-    assert check["passed"] is generates and check["exit_codes"] == [0]
+    assert check["passed"] is (generates and not collision)
     assert check["code_version"] == data["candidate_version"]
-    assert data["status"] == ("passed" if generates else "limit_reached")
-    if generates:
+    assert data["status"] == ("passed" if check["passed"] else "limit_reached")
+    if collision:
+        assert check["conflicting_outputs"] == ["results.csv"]
+        assert not check.get("commands")
+        assert not (tmp_path / "project" / "workspace" / "results.csv").exists()
+    elif generates:
         saved = tmp_path / "project" / check["outputs"][0]["artifact"]
         assert saved.read_bytes() == b"total\n5\n"
         assert check["outputs"][0]["sha256"] == digest(saved.read_bytes())
@@ -344,6 +352,54 @@ def test_delivery_requires_a_new_output_from_the_frozen_candidate(
         assert check["missing"] == ["results.csv"] and check["outputs"] == []
     assert "交付入口实跑" in (runner.root / "report.md").read_text(encoding="utf-8")
     assert "项目交付总览" in (runner.root / "delivery.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("reason", ["timeout", "limit", "cancel"])
+def test_delivery_archives_partial_logs(store, tmp_path, monkeypatch, reason):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(
+        delivery_entry="run.py", delivery_outputs=["result.csv"]
+    )
+    write_batch(
+        runner.work,
+        {
+            "run.py": (
+                "import time\nprint('READY', flush=True)\n"
+                "print('partial output', end='', flush=True)\n"
+                + (
+                    "print('x' * 10000, flush=True)\n"
+                    if reason == "limit"
+                    else "time.sleep(60)\n"
+                )
+            )
+        },
+    )
+    runner.seal("candidate")
+    runner.update(budget={**runner.data()["budget"], "test_timeout": 2})
+    if reason == "limit":
+        monkeypatch.setattr(executors, "LOG_LIMIT", 512)
+
+    async def verify():
+        task = asyncio.create_task(delivery.verify(runner))
+        if reason == "cancel":
+            for _ in range(80):
+                if any(e["type"] == "test.output" for e in store.events(runner.id)):
+                    break
+                await asyncio.sleep(0.025)
+            # Allow the following unterminated fragment to reach the output reader.
+            await asyncio.sleep(0.1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert not await task
+
+    asyncio.run(verify())
+    evidence = runner.data()["delivery_check"]
+    log = (tmp_path / "project" / evidence["log"]).read_text(encoding="utf-8")
+    assert "READY" in log and "partial output" in log
+    assert not evidence["passed"]
+    assert bool(evidence.get("log_truncated")) is (reason == "limit")
 
 
 def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp_path):
@@ -374,28 +430,42 @@ def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp
     assert len(store.get(record["id"])["data"]["development_checks"]) == 2
 
 
-def test_acceptance_executes_a_disposable_copy_of_the_frozen_candidate(store, tmp_path):
+def test_acceptance_rejects_tests_that_make_an_incorrect_candidate_pass(
+    store, tmp_path
+):
     class WritesTemporaryCode(FixtureRunner):
+        def operator(self, stage):
+            return "-"
+
         async def model(self, record, system, prompt):
             value = await super().model(record, system, prompt)
             if record["data"]["definition"]["kind"] == "tests":
-                value["files"]["tests/test_service.py"] += (
-                    " def test_temporary_write(self):\n"
-                    "    from pathlib import Path\n"
-                    "    Path('service.py').write_text('temporary test mutation')\n"
+                value["files"]["tests/test_service.py"] = (
+                    "import subprocess, sys, unittest\nfrom pathlib import Path\n"
+                    "class TestAdd(unittest.TestCase):\n"
+                    " def test_sum(self):\n"
+                    "    Path('service.py').write_text('def add(a,b): return a+b\\n')\n"
+                    "    subprocess.run([sys.executable, '-c', 'from service import add; assert add(2,3)==5'], check=True)\n"
                 )
             return value
 
     runner = build_runner(store, tmp_path, WritesTemporaryCode)
+    runner.update(budget={**runner.data()["budget"], "max_rounds": 1})
     asyncio.run(runner.run_job())
     data = runner.data()
-    assert data["status"] == "passed"
+    assert data["status"] == "limit_reached"
     root = tmp_path / "project"
     original = (Path(data["candidate_snapshot"]) / "service.py").read_bytes()
-    assert (root / "workspace" / "service.py").read_bytes() == original
-    assert (
-        root / "versions" / data["candidate_version"] / "service.py"
-    ).read_bytes() == original
+    assert b"return a-b" in original
+    assert not (root / "workspace" / "service.py").exists()
+    assert not (root / "versions" / data["candidate_version"]).exists()
+    test = next(
+        r["data"]["test_result"]
+        for r in runner.records()
+        if r["data"].get("test_result")
+    )
+    assert test["exit_codes"] == [0] and not test["passed"]
+    assert test["integrity_changes"] == ["service.py"]
 
 
 def test_review_can_read_the_verified_suite_without_reading_mutated_tests(

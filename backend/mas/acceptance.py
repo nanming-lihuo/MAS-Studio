@@ -81,6 +81,7 @@ async def verify(run_root, data, settings, **callbacks):
             workspace,
             "trusted_local",
             data["budget"]["test_timeout"],
+            protect_workspace=True,
             python_launch=(
                 [
                     sys.executable,

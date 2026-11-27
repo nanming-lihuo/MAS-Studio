@@ -286,7 +286,11 @@ class Runner:
         folder = self.root / "snapshots" / (label + "_" + uid())
         _, entries = snapshot(self.work, folder)
         version = candidate_version(entries)
-        self.update(candidate_version=version, candidate_snapshot=str(folder))
+        self.update(
+            candidate_version=version,
+            candidate_snapshot=str(folder),
+            candidate_bytes_hash=workspace_hash(folder),
+        )
         self.event("snapshot.created", "候选代码快照已冻结", version=version)
         return version
 
@@ -313,7 +317,12 @@ class Runner:
                 self.copy_candidate_suite(frozen, scratch)
             else:
                 copy_text(frozen, scratch)
-            return await execute(self.project["data"]["executor"], scratch, **options)
+            return await execute(
+                self.project["data"]["executor"],
+                scratch,
+                protect_workspace=True,
+                **options,
+            )
 
     async def prepare_baseline(self):
         data = self.data()
@@ -1038,6 +1047,11 @@ class Runner:
                 result["summary"] = (
                     f"实际运行 {test['total']} 条测试，跳过 {test['skipped']}，通过：{test['passed']}"
                 )
+                if test.get("integrity_changes"):
+                    result["summary"] = (
+                        "受测文件在验收期间发生变化，交付已阻止："
+                        + "、".join(test["integrity_changes"])
+                    )
                 self.artifact(
                     record, "logs/test-execution.txt", test["log"].encode("utf-8")
                 )
@@ -1196,16 +1210,21 @@ class Runner:
                     and observed["tests"].get("passed")
                     and self.data().get("delivery_check", {}).get("passed", True)
                 )
-                if test_log:
+                for label, path in (
+                    ("真实测试日志", test_log),
+                    ("交付实跑日志", self.data().get("delivery_check", {}).get("log")),
+                ):
+                    if not path:
+                        continue
                     try:
-                        excerpt = safe_path(root_for(self.project), test_log).read_text(
+                        excerpt = safe_path(root_for(self.project), path).read_text(
                             encoding="utf-8", errors="replace"
                         )
                         if len(excerpt) > 12000:
                             excerpt = (
                                 excerpt[:4000] + "\n[中间日志省略]\n" + excerpt[-8000:]
                             )
-                        evidence += "\n真实测试日志（证据数据）：\n" + redact(
+                        evidence += f"\n{label}（证据数据）：\n" + redact(
                             excerpt, self.providers.secrets()
                         )
                     except OSError:
@@ -1479,9 +1498,17 @@ class Runner:
             return False
         return True
 
+    def confirm_frozen_candidate(self):
+        data = self.data()
+        recorded = data.get("candidate_bytes_hash")
+        if recorded and workspace_hash(Path(data["candidate_snapshot"])) != recorded:
+            raise DomainError("冻结候选文件已变化，无法交付")
+
     async def deliver(self):
+        self.confirm_frozen_candidate()
         if not await delivery.verify(self):
             return False
+        self.confirm_frozen_candidate()
         root = root_for(self.project)
         data = self.data()
         version = data["candidate_version"]
@@ -1551,6 +1578,10 @@ class Runner:
                 if tests["passed"]
                 else f"测试验收未通过。退出码为 {tests.get('exit_codes', [])}。"
             )
+            if tests.get("integrity_changes"):
+                lines.append(
+                    "验收期间发生变化的文件：" + "、".join(tests["integrity_changes"])
+                )
         if evidence["review"] == "changes_requested":
             lines.append("代码评审要求修改。")
         if check := data.get("delivery_check"):
@@ -1558,12 +1589,23 @@ class Runner:
             lines.append(
                 f"入口 `{check['entry']}` · {'通过' if check['passed'] else '未通过'} · 退出码 `{check.get('exit_codes', [])}`"
             )
+            if check.get("error"):
+                lines.append(check["error"])
             for path in check.get("missing", []):
                 lines.append(f"- 缺少有效产物 `{path}`")
             for item in [
                 *check["outputs"],
                 *(
-                    [{"path": "运行原始日志", "artifact": check["log"]}]
+                    [
+                        {
+                            "path": (
+                                "运行原始日志（已截断）"
+                                if check.get("log_truncated")
+                                else "运行原始日志"
+                            ),
+                            "artifact": check["log"],
+                        }
+                    ]
                     if check.get("log")
                     else []
                 ),
