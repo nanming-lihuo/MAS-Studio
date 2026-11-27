@@ -3173,6 +3173,12 @@ summary {
   max-width: 100%;
   padding: 4px 8px;
 }
+.run-live-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
 .run-outcome {
   border-bottom: 1px solid #dfe5f1;
   padding: 12px 24px;

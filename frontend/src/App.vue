@@ -179,6 +179,11 @@ const project = computed(() => detail.value?.project),
 const active = computed(() =>
   ["queued", "running", "paused"].includes(run.value?.run.data.status),
 );
+const runningStages = computed(() =>
+  (run.value?.nodes || []).filter(
+    (n) => !n.data.member_of && n.data.status === "running",
+  ),
+);
 const projectActive = computed(
   () =>
     active.value ||
@@ -229,6 +234,15 @@ const currentStatus = computed(
 const evidence = computed(() => run.value?.evidence);
 const awaitingInput = computed(() => currentStatus.value === "needs_input");
 const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
+watch(runningStages, (stages) => {
+  if (
+    view.value === "graph" &&
+    runtimeMode.value &&
+    !selected.value &&
+    stages.length
+  )
+    selectNode(stages[0].data.stage_id);
+});
 function tell(text: string) {
   notice.value = text;
   clearTimeout(toastTimer);
@@ -303,8 +317,11 @@ async function choose(id: string) {
   if (cached?.version === detail.value!.graph.version && !active.value) {
     graph.value = cached.graph;
     graphDirty.value = true;
-    runtimeMode.value = false;
-    tell("已恢复本机拓扑草稿，尚未提交执行。");
+    tell(
+      runtimeMode.value
+        ? "本机拓扑草稿已保留，可切到设计拓扑查看。"
+        : "已恢复本机拓扑草稿，尚未提交执行。",
+    );
   }
   localStorage.setItem("mas.project", id);
 }
@@ -386,17 +403,23 @@ async function purgeArchivedRun() {
     );
   });
 }
-async function refreshRun() {
+async function refreshRun(syncProject = false) {
   if (!run.value) return;
   const id = run.value.run.id;
+  const projectId = project.value?.id;
   try {
-    const result = await api("/runs/" + id);
-    if (run.value?.run.id !== id) return;
+    const result = await api<RunDetail>("/runs/" + id);
+    if (run.value?.run.id !== id || result.run.version < run.value.run.version)
+      return;
     const changed = result.run.data.status !== run.value.run.data.status;
+    const wasActive = active.value;
     run.value = result;
-    if (changed) {
+    if (!wasActive && active.value) runtimeMode.value = true;
+    if ((changed || syncProject) && projectId) {
       await refreshFiles();
-      detail.value = await api("/projects/" + project.value!.id);
+      const updated = await api<ProjectDetail>("/projects/" + projectId);
+      if (project.value?.id !== projectId) return;
+      detail.value = updated;
       projects.value = await api("/projects");
     }
   } catch (e: any) {
@@ -794,16 +817,32 @@ async function start() {
 }
 async function control(action: string) {
   await task("运行控制", async () => {
-    await post("/runs/" + run.value!.run.id + "/control", {
+    const id = run.value!.run.id;
+    const result = await post<RecordData>("/runs/" + id + "/control", {
       action,
       instruction: instruction.value,
       node_id: stageRun.value?.id,
     });
+    if (run.value?.run.id !== id) return;
     modal.value = "";
     instruction.value = "";
-    await refreshRun();
-    tell(action === "pause" ? "将在当前阶段结束后暂停" : "控制指令已提交");
+    if (action === "resume") {
+      if (result.version >= run.value.run.version)
+        run.value = { ...run.value, run: result };
+      view.value = "graph";
+      runtimeMode.value = true;
+      selected.value = "";
+      tell(`已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
+    }
+    await refreshRun(action === "resume");
+    if (action !== "resume")
+      tell(action === "pause" ? "将在当前阶段结束后暂停" : "控制指令已提交");
   });
+}
+function viewRunningStage(stageId: string) {
+  view.value = "graph";
+  runtimeMode.value = true;
+  selectNode(stageId);
 }
 async function revise() {
   await task("创建修改轮次", async () => {
@@ -1341,6 +1380,24 @@ watch(
             </select></label
           >
           <span v-if="run">已执行 {{ completed }} 个节点</span>
+          <div v-if="active" class="run-live-status" aria-live="polite">
+            <span v-if="currentStatus === 'queued'">已提交，等待后台调度</span>
+            <span v-else-if="currentStatus === 'paused'"
+              >已暂停，可继续执行</span
+            >
+            <template v-else-if="runningStages.length">
+              <button
+                v-for="stage in runningStages"
+                :key="stage.id"
+                class="small quiet"
+                @click="viewRunningStage(stage.data.stage_id)"
+              >
+                <Activity :size="14" />第 {{ stage.data.round }} 轮 ·
+                {{ stage.data.definition.title }}
+              </button>
+            </template>
+            <span v-else>执行中 · 正在调度下一阶段</span>
+          </div>
           <button
             v-if="evidence?.overall"
             class="small"
@@ -1953,13 +2010,19 @@ watch(
                   <button
                     v-if="run"
                     :class="{ primary: runtimeMode }"
-                    :disabled="active"
+                    :disabled="active && runtimeMode"
                     @click="
                       runtimeMode = !runtimeMode;
                       selected = '';
                     "
                   >
-                    {{ runtimeMode ? "执行记录" : "编辑拓扑" }}</button><button
+                    {{
+                      runtimeMode
+                        ? active
+                          ? "执行记录"
+                          : "切换到设计拓扑"
+                        : "查看执行记录"
+                    }}</button><button
                     :disabled="!!busy || graphReadonly"
                     @click="plan('design')"
                   >
@@ -2961,9 +3024,7 @@ watch(
         <template v-if="modal === 'purge-run' && runPurgePreview">
           <p>
             将永久删除运行
-            {{
-              runPurgePreview.id.slice(0, 8)
-            }}
+            {{ runPurgePreview.id.slice(0, 8) }}
             的记录及其专用目录。此操作不可恢复。
           </p>
           <p class="purge-run-path">
