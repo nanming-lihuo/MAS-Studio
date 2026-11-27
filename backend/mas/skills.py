@@ -1,0 +1,90 @@
+"""Small, role-specific guidance. Immutable snapshots are attached to new runs."""
+
+import hashlib
+from .config import DomainError
+
+BUILTINS = [
+    (
+        "topology",
+        "拓扑设计与校验",
+        ["plan"],
+        "按产物依赖、文件归属与预算安排角色。优先复用已确认的设计决定。为真正独立的工作并行，按阶段合并，以实际验收为交付依据。修复只变更校验指出的字段。",
+    ),
+    (
+        "requirements",
+        "需求分析与追踪",
+        ["requirements"],
+        "按来源提取编号需求、验收条件和未决问题。区分事实、用户决定与推断；不擅自扩展范围。交接包含下游必读约束与资料引用。",
+    ),
+    (
+        "contracts",
+        "设计与契约",
+        ["architecture", "detailed", "interfaces", "database"],
+        "按已确认需求定义模块边界、接口、数据结构和错误行为，说明取舍与兼容约束。无数据库任务明确不适用，不生成虚假设计。",
+    ),
+    (
+        "implementation",
+        "实现与可读性",
+        ["implementation"],
+        "沿用已冻结契约。先读取上游设计和当前代码，仅修改授权工作包。清晰命名、必要注释、边界检查；凭据来自环境。交付可运行源码，不把伪代码或待执行命令称为完成。",
+    ),
+    (
+        "review",
+        "有据代码评审",
+        ["review"],
+        "问题附文件、原文证据、关联需求与复现/验证方法。区分阻断缺陷和非阻断建议；不因风格偏好反复返工，不修改候选代码。",
+    ),
+    (
+        "testing",
+        "测试与据证修复",
+        ["tests"],
+        "按独立预期和真实接口生成可执行测试。保留原回归用例，覆盖边界和异常。实际执行由平台负责；报告区分通过、失败、未执行，记录真实命令和日志。",
+    ),
+    (
+        "handoff",
+        "阶段交接与报告",
+        ["feasibility", "document", "report"],
+        "交接简明说明本阶段结论、产物、证据、未决问题及下一步。报告链接对应真实文件；不得把缺失、超时或模型声明写成已验证通过。",
+    ),
+]
+
+
+def catalog(store):
+    items = [
+        {
+            "id": "builtin-" + id,
+            "name": name,
+            "roles": roles,
+            "content": content,
+            "builtin": True,
+        }
+        for id, name, roles, content in BUILTINS
+    ]
+    items += [
+        {**r["data"], "id": r["id"], "builtin": False}
+        for r in store.list("skill", limit=100)
+    ]
+    for item in items:
+        item["version"] = hashlib.sha256(item["content"].encode()).hexdigest()[:12]
+    return items
+
+
+def snapshot(store, project):
+    selected = project.get("skill_ids", [])
+    items = catalog(store)
+    known = {i["id"] for i in items}
+    if set(selected) - known:
+        raise DomainError("所选 Skill 不存在，请重新选择")
+    return [
+        i
+        for i in items
+        if i["id"] in selected or (i["builtin"] and project.get("builtin_skills", True))
+    ]
+
+
+def for_node(snapshot, definition):
+    return [
+        s
+        for s in snapshot
+        if definition["kind"] in s.get("roles", []) or "*" in s.get("roles", [])
+    ]

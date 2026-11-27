@@ -1,0 +1,136 @@
+export interface RecordData<T = any> {
+  telemetry?: any;
+  revisions?: {
+    id: string;
+    number: number;
+    status: string;
+    created_at: string;
+  }[];
+  id: string;
+  kind: string;
+  project_id: string | null;
+  parent_id: string | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  data: T;
+}
+export interface Stage {
+  id: string;
+  kind: string;
+  title: string;
+  role: string;
+  agent_id: string;
+  depends_on: string[];
+  reason: string;
+  mode: "single" | "parallel" | "challenge";
+  owned_files: string[];
+  position?: { x: number; y: number };
+  provider_id?: string;
+  model?: string;
+  reasoning_effort?: string;
+  work_packages?: { scope: string; files: string[] }[];
+}
+export interface Graph {
+  complexity: string;
+  rationale: string;
+  uses_database: boolean;
+  engineering_standards: string;
+  nodes: Stage[];
+}
+export interface FileEntry {
+  category?: string;
+  display_path?: string;
+  report_type?: string | null;
+  path: string;
+  name: string;
+  size: number;
+  editable: boolean;
+}
+export interface Project {
+  family_id?: string;
+  revision_number?: number;
+  name: string;
+  task: string;
+  standards: string;
+  executor: string;
+  profile: string;
+  provider_id: string;
+  model: string;
+  reasoning_effort?: string;
+  execution_mode: string;
+  root: string;
+  budget: {
+    concurrency: number;
+    max_rounds: number;
+    max_calls: number | null;
+    max_tokens: number | null;
+    output_tokens: number;
+    test_timeout: number;
+  };
+  graph_id: string;
+  status: string;
+  current_version?: string;
+  dirty?: boolean;
+  parent_project_id?: string;
+}
+export interface ProjectDetail {
+  recommended_run_id?: string;
+  project_telemetry?: any;
+  assistant_jobs?: RecordData[];
+  family?: {
+    id: string;
+    name: string;
+    revisions: {
+      id: string;
+      number: number;
+      created_at: string;
+      status: string;
+    }[];
+  };
+  project: RecordData<Project>;
+  graph: RecordData<{ graph: Graph; approved: boolean; signature: string }>;
+  documents: RecordData[];
+  runs: RecordData[];
+  versions: RecordData[];
+}
+export interface RunDetail {
+  telemetry?: any;
+  timeline?: any[];
+  run: RecordData;
+  nodes: RecordData[];
+  calls: RecordData[];
+  artifacts: RecordData[];
+}
+export const stageNames: Record<string, string> = {
+  requirements: "需求分析",
+  feasibility: "可行性分析",
+  architecture: "概要设计",
+  detailed: "详细设计",
+  interfaces: "接口契约",
+  database: "数据库设计",
+  implementation: "代码实现",
+  review: "代码评审",
+  tests: "测试验收",
+  document: "专项设计",
+  report: "汇总报告",
+};
+export const statusNames: Record<string, string> = {
+  draft: "待规划",
+  historical: "历史项目",
+  ready: "已交付",
+  queued: "等待调度",
+  running: "执行中",
+  paused: "已暂停",
+  completed: "已完成",
+  passed: "验收通过",
+  failed: "执行失败",
+  cancelled: "已取消",
+  pending: "等待执行",
+  interrupted: "运行中断",
+  waiting_provider: "等待模型服务",
+  environment_required: "环境待配置",
+  budget_exhausted: "预算已达上限",
+  needs_input: "待确认",
+  limit_reached: "达到轮次上限",
+};

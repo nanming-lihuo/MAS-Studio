@@ -1,0 +1,1080 @@
+import pytest
+from fastapi.testclient import TestClient
+from mas import api as module
+from mas.store import Store
+from mas.providers import Providers
+from mas.security import protect
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    store = Store(tmp_path / "api.sqlite3")
+    providers = Providers(store)
+    store.create(
+        "provider",
+        {
+            "name": "Fixture",
+            "base_url": "https://example.com",
+            "protocol": "chat",
+            "model": "fixture",
+            "secret": protect("fixture-key"),
+            "enabled": True,
+        },
+        id="fixture",
+    )
+    store.create("settings", {"default_provider": "fixture"}, id="settings")
+    monkeypatch.setattr(module, "store", store)
+    monkeypatch.setattr(module, "providers", providers)
+    with TestClient(module.app) as client:
+        result = client.get("/api/bootstrap")
+        client.headers["X-CSRF-Token"] = result.json()["csrf"]
+        yield client
+
+
+def test_authentication_and_host_binding(client):
+    assert (
+        client.get("/api/projects", headers={"host": "attacker.example"}).status_code
+        == 400
+    )
+    assert (
+        client.post("/api/projects", json={}, headers={"X-CSRF-Token": ""}).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            "/api/projects", headers={"origin": "https://attacker.example"}
+        ).status_code
+        == 403
+    )
+    raw = TestClient(module.app)
+    assert raw.get("/api/projects").status_code == 401
+
+
+def test_document_revision_invalidates_confirmation_and_old_version_is_retained(client):
+    p = client.post(
+        "/api/projects",
+        json={
+            "name": "API fixture",
+            "task": "Build addition module",
+            "profile": "light",
+            "provider_id": "fixture",
+            "execution_mode": "trusted_local",
+        },
+    ).json()
+    detail = client.get("/api/projects/" + p["id"]).json()
+    g = detail["graph"]
+    assert (
+        client.post(
+            "/api/projects/" + p["id"] + "/graph/approve",
+            json={"version": g["version"]},
+        ).status_code
+        == 200
+    )
+    first = client.post(
+        "/api/projects/" + p["id"] + "/documents/text",
+        json={"name": "norms.md", "text": "original"},
+    ).json()
+    second = client.post(
+        "/api/projects/" + p["id"] + "/documents/text",
+        json={
+            "name": "norms.md",
+            "text": "new",
+            "expected_hash": first["data"]["hash"],
+        },
+    ).json()
+    assert (
+        second["data"]["revision"] == 2
+        and module.store.get(first["id"])["data"]["text"] == "original"
+    )
+    assert (
+        client.post(
+            "/api/projects/" + p["id"] + "/runs",
+            json={"request_id": "changed-documents"},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.get(
+            "/api/projects/" + p["id"] + "/file", params={"path": "../studio.sqlite3"}
+        ).status_code
+        == 422
+    )
+
+
+def test_provider_public_data_has_no_key(client):
+    result = client.get("/api/providers").json()
+    assert "fixture-key" not in str(result) and "dpapi:" not in str(result)
+    assert result["providers"][0]["data"]["has_key"]
+
+
+def test_resume_paused_run_updates_visible_status(client):
+    p = module.store.create("project", {"name": "Paused test"})
+    r = module.store.create(
+        "run", {"status": "paused", "pause_requested": True}, project_id=p["id"]
+    )
+    result = client.post("/api/runs/" + r["id"] + "/control", json={"action": "resume"})
+    assert result.status_code == 200
+    assert result.json()["data"]["status"] == "running"
+    assert result.json()["data"]["pause_requested"] is False
+
+
+def test_model_effort_inheritance_is_frozen_for_run_and_changes_invalidate_confirmation(
+    client,
+):
+    module.store.patch(
+        "fixture", {"model": "gpt-6.2-sol", "reasoning_effort": "medium"}
+    )
+    p = client.post(
+        "/api/projects",
+        json={
+            "name": "Reasoning fixture",
+            "task": "Build addition module",
+            "profile": "light",
+            "provider_id": "fixture",
+            "execution_mode": "trusted_local",
+        },
+    ).json()
+    assert p["data"]["model"] == ""
+    detail = client.get("/api/projects/" + p["id"]).json()
+    g = detail["graph"]
+    g["data"]["graph"]["nodes"][2]["reasoning_effort"] = "high"
+    saved = client.put(
+        "/api/projects/" + p["id"] + "/graph",
+        json={"graph": g["data"]["graph"], "version": g["version"]},
+    ).json()
+    client.post(
+        "/api/projects/" + p["id"] + "/graph/approve",
+        json={"version": saved["version"]},
+    ).raise_for_status()
+    run = client.post(
+        "/api/projects/" + p["id"] + "/runs", json={"request_id": "reasoning-frozen"}
+    ).json()
+    assert (
+        run["data"]["model"] == "gpt-6.2-sol"
+        and run["data"]["reasoning_effort"] == "medium"
+    )
+    assert run["data"]["graph"]["nodes"][2]["reasoning_effort"] == "high"
+    module.store.patch("fixture", {"model": "gpt-6.1-sol", "reasoning_effort": "low"})
+    frozen = client.get("/api/runs/" + run["id"]).json()["run"]["data"]
+    assert (
+        frozen["model"] == "gpt-6.2-sol"
+        and frozen["graph"]["nodes"][2]["reasoning_effort"] == "high"
+    )
+    config = client.get("/api/providers/fixture/model-options?model=gpt-6.2-sol").json()
+    assert "max" in [x["value"] for x in config["options"]]
+
+
+def make_project(client, name="Control fixture"):
+    response = client.post(
+        "/api/projects",
+        json={
+            "name": name,
+            "task": "Build a validated addition module",
+            "profile": "light",
+            "provider_id": "fixture",
+            "execution_mode": "trusted_local",
+        },
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def test_delete_provider_requires_confirmation_erases_key_and_keeps_history(client):
+    client.put(
+        "/api/providers/unused",
+        json={
+            "data": {
+                "name": "Unused fixture",
+                "base_url": "https://example.org",
+                "protocol": "chat",
+                "model": "fixture",
+                "api_key": "test-only-delete-key",
+                "enabled": False,
+            }
+        },
+    ).raise_for_status()
+    old = module.store.get("unused")
+    call = module.store.create(
+        "call",
+        {"provider_id": "unused", "status": "completed", "output": "retained history"},
+    )
+    assert client.delete("/api/providers/unused").status_code == 422
+    result = client.request(
+        "DELETE",
+        "/api/providers/unused",
+        json={"confirm": True, "version": old["version"]},
+    )
+    assert result.status_code == 200
+    assert "unused" not in [
+        p["id"] for p in client.get("/api/providers").json()["providers"]
+    ]
+    assert (
+        not module.store.get("unused")["data"]["secret"]
+        and module.store.get(call["id"])["data"]["output"] == "retained history"
+    )
+
+
+def test_delete_active_provider_is_blocked_and_default_is_reassigned(client):
+    p = make_project(client)
+    r = module.store.create(
+        "run", {"status": "running", "provider_id": "fixture"}, project_id=p["id"]
+    )
+    original = module.store.get("fixture")
+    assert (
+        client.request(
+            "DELETE",
+            "/api/providers/fixture",
+            json={"confirm": True, "version": original["version"]},
+        ).status_code
+        == 409
+    )
+    module.store.patch(r["id"], {"status": "passed"})
+    client.put(
+        "/api/providers/backup",
+        json={
+            "data": {
+                "name": "Backup fixture",
+                "base_url": "https://example.org",
+                "protocol": "chat",
+                "model": "fixture",
+                "api_key": "backup-test-key",
+                "enabled": True,
+                "fallback_id": "fixture",
+            }
+        },
+    ).raise_for_status()
+    result = client.request(
+        "DELETE",
+        "/api/providers/fixture",
+        json={"confirm": True, "version": original["version"]},
+    )
+    assert result.status_code == 200
+    assert client.get("/api/providers").json()["default"] == "backup"
+    assert not module.store.get("backup")["data"].get("fallback_id")
+
+
+def test_draft_feedback_changes_current_configuration_and_revisions_share_one_project(
+    client,
+):
+    p = make_project(client)
+    changed = client.post(
+        "/api/projects/" + p["id"] + "/revise", json={"feedback": "增加输入校验"}
+    ).json()
+    assert changed["id"] == p["id"] and len(client.get("/api/projects").json()) == 1
+    client.post(
+        "/api/projects/" + p["id"] + "/documents/text",
+        json={"name": "team.md", "text": "风格保持一致"},
+    ).raise_for_status()
+    module.store.patch(p["id"], {"current_version": "test-baseline", "status": "ready"})
+    root = module.store.get(p["id"])
+    g = module.store.get(root["data"]["graph_id"])
+    child = client.post(
+        "/api/projects/" + p["id"] + "/revise", json={"feedback": "增加新的独立函数"}
+    ).json()
+    grouped = client.get("/api/projects").json()
+    assert len(grouped) == 1 and len(grouped[0]["revisions"]) == 2
+    detail = client.get("/api/projects/" + child["id"]).json()
+    assert detail["family"]["id"] == p["id"]
+    assert (
+        detail["project"]["data"]["budget"] == root["data"]["budget"]
+        and len(detail["documents"]) == 1
+    )
+    assert (
+        detail["graph"]["data"]["graph"] == g["data"]["graph"]
+        and not detail["graph"]["data"]["approved"]
+    )
+    old_config = {
+        k: v for k, v in root["data"].items() if k in module.ProjectInput.model_fields
+    }
+    assert (
+        client.put(
+            "/api/projects/" + p["id"],
+            json={
+                **old_config,
+                "version": root["version"],
+                "standards": "should not mutate delivered config",
+            },
+        ).status_code
+        == 409
+    )
+    new_graph = detail["graph"]["data"]["graph"]
+    new_graph["nodes"][0]["title"] = "新版本专属需求节点"
+    client.put(
+        "/api/projects/" + child["id"] + "/graph",
+        json={"graph": new_graph, "version": detail["graph"]["version"]},
+    ).raise_for_status()
+    assert (
+        module.store.get(root["data"]["graph_id"])["data"]["graph"]["nodes"][0]["title"]
+        != "新版本专属需求节点"
+    )
+    result = client.request(
+        "DELETE", "/api/projects/" + child["id"], json={"confirm": True}
+    )
+    assert result.status_code == 200
+    assert (
+        client.get("/api/projects").json() == []
+        and len(client.get("/api/projects/trash").json()) == 1
+    )
+    client.post("/api/projects/" + p["id"] + "/restore").raise_for_status()
+    assert len(client.get("/api/projects").json()) == 1
+
+
+def test_budget_extension_preserves_usage_and_completed_nodes(client):
+    p = make_project(client)
+    r = module.store.create_run(
+        p["id"],
+        {
+            "status": "budget_exhausted",
+            "budget": {"max_calls": 4, "max_tokens": 5000, "max_rounds": 2},
+            "calls_reserved": 4,
+            "tokens_charged": 4000,
+        },
+        "budget-extension",
+    )
+    good = module.store.create("node", {"status": "completed"}, parent_id=r["id"])
+    blocked = module.store.create(
+        "node", {"status": "budget_exhausted"}, parent_id=r["id"]
+    )
+    result = client.post(
+        "/api/runs/" + r["id"] + "/budget",
+        json={"confirm": True, "max_calls": 12, "max_tokens": 50000, "resume": True},
+    )
+    result.raise_for_status()
+    d = result.json()["data"]
+    assert (
+        d["calls_reserved"] == 4
+        and d["tokens_charged"] == 4000
+        and d["status"] == "queued"
+    )
+    assert (
+        module.store.get(good["id"])["data"]["status"] == "completed"
+        and module.store.get(blocked["id"])["data"]["status"] == "pending"
+    )
+    assert (
+        client.post(
+            "/api/runs/" + r["id"] + "/budget", json={"confirm": True, "max_calls": 2}
+        ).status_code
+        == 422
+    )
+
+
+def run_assistant_fixture(client, monkeypatch, pid, response):
+    import asyncio
+    from mas.assistant import Assistant
+
+    async def model(self, prompt, system=""):
+        return response
+
+    monkeypatch.setattr(Assistant, "model", model)
+    result = client.post(
+        "/api/assistant/jobs",
+        json={
+            "kind": "chat",
+            "project_id": pid,
+            "payload": {"message": "按要求提出操作，确认前不要执行"},
+        },
+    )
+    result.raise_for_status()
+    id = result.json()["id"]
+    asyncio.run(Assistant(module.store, id).run())
+    job = client.get("/api/assistant/jobs/" + id).json()
+    assert job["data"]["status"] == "completed", job
+    return job["data"]["result"]
+
+
+def test_assistant_creation_import_requires_confirmation_and_is_idempotent(
+    client, monkeypatch, tmp_path
+):
+    doc = tmp_path / "requirements.md"
+    doc.write_text("# 需求\n实现加法，非数字输入报错", encoding="utf-8")
+    result = run_assistant_fixture(
+        client,
+        monkeypatch,
+        None,
+        {
+            "answer": "准备创建项目并导入资料，等待确认。",
+            "actions": [
+                {
+                    "kind": "create_project",
+                    "title": "创建验收项目",
+                    "summary": "导入指定资料",
+                    "args": {
+                        "name": "Confirmed fixture",
+                        "task": "Build a validated addition module",
+                        "profile": "light",
+                        "provider_id": "fixture",
+                        "document_paths": [str(doc)],
+                    },
+                }
+            ],
+        },
+    )
+    assert client.get("/api/projects").json() == []
+    action = result["actions"][0]
+    url = "/api/assistant/actions/" + action["id"] + "/confirm"
+    assert client.post(url, json={"confirm": False}).status_code == 422
+    applied = client.post(url, json={"confirm": True})
+    applied.raise_for_status()
+    pid = applied.json()["project_id"]
+    assert len(client.get("/api/projects/" + pid).json()["documents"]) == 1
+    assert (
+        client.post(url, json={"confirm": True}).json()["project_id"] == pid
+        and len(client.get("/api/projects").json()) == 1
+    )
+
+
+def test_assistant_config_updates_current_version_and_context_is_isolated(
+    client, monkeypatch
+):
+    p = make_project(client)
+    other = make_project(client, "Separate project")
+    module.store.create(
+        "chat",
+        {"role": "user", "content": "other-project-private-marker"},
+        project_id=other["id"],
+    )
+    result = run_assistant_fixture(
+        client,
+        monkeypatch,
+        p["id"],
+        {
+            "answer": "仅调整当前项目并发。",
+            "actions": [
+                {
+                    "kind": "update_project",
+                    "title": "调整并发",
+                    "summary": "并发改成3",
+                    "args": {"patch": {"budget": {"concurrency": 3}}},
+                }
+            ],
+        },
+    )
+    assert module.store.get(p["id"])["data"]["budget"]["concurrency"] == 2
+    action = result["actions"][0]
+    client.post(
+        "/api/assistant/actions/" + action["id"] + "/confirm", json={"confirm": True}
+    ).raise_for_status()
+    assert (
+        module.store.get(p["id"])["data"]["budget"]["concurrency"] == 3
+        and len(client.get("/api/projects").json()) == 2
+    )
+    assert "other-project-private-marker" not in str(
+        client.get("/api/assistant/history", params={"project_id": p["id"]}).json()
+    )
+
+
+def test_confirmed_planning_rebases_following_start_action(client, monkeypatch):
+    import copy
+    from mas.graph import inspect, signature
+
+    p = make_project(client)
+    result = run_assistant_fixture(
+        client,
+        monkeypatch,
+        p["id"],
+        {
+            "answer": "先规划再确认运行",
+            "actions": [
+                {"kind": "design_topology", "title": "规划", "args": {}},
+                {"kind": "start_run", "title": "运行", "args": {}},
+            ],
+        },
+    )
+    plan_action, start_action = result["actions"]
+    client.post(
+        "/api/assistant/actions/" + plan_action["id"] + "/confirm",
+        json={"confirm": True},
+    ).raise_for_status()
+    current = client.get("/api/projects/" + p["id"]).json()
+    graph = copy.deepcopy(current["graph"]["data"]["graph"])
+    graph["nodes"][0]["title"] = "已重新设计的需求分析"
+    proposal = module.store.create(
+        "proposal",
+        {
+            "status": "pending",
+            "value": {"graph": graph},
+            "check": inspect(graph, p["data"]["profile"]),
+            "source_action_id": plan_action["id"],
+        },
+        project_id=p["id"],
+    )
+    client.put(
+        "/api/projects/" + p["id"] + "/graph",
+        json={
+            "version": current["graph"]["version"],
+            "graph": graph,
+        },
+    ).raise_for_status()
+    assert module.store.get(proposal["id"])["data"]["status"] == "applied"
+    updated = client.get("/api/projects/" + p["id"]).json()
+    action = module.store.get(start_action["id"])["data"]
+    assert action["graph_version"] == updated["graph"]["version"]
+    assert action["source_signature"] == signature(updated["project"]["data"], graph)
+    started = client.post(
+        "/api/assistant/actions/" + start_action["id"] + "/confirm",
+        json={"confirm": True},
+    )
+    started.raise_for_status()
+    run = module.store.get(started.json()["run_id"])
+    assert run["project_id"] == p["id"]
+    assert run["data"]["graph"]["nodes"][0]["title"] == graph["nodes"][0]["title"]
+    assert [n["id"] for n in run["data"]["graph"]["nodes"]] == [
+        n["id"] for n in graph["nodes"]
+    ]
+
+
+def test_small_changes_reuse_draft_and_no_branch_before_delivery(client):
+    p = make_project(client)
+    pid = p["id"]
+    module.store.create(
+        "version",
+        {"path": "unused", "hash": "fixture"},
+        id="fixture-snapshot",
+        project_id=pid,
+    )
+    assert (
+        client.post(f"/api/projects/{pid}/versions/fixture-snapshot/branch").status_code
+        == 409
+    )
+    first = client.post(
+        f"/api/projects/{pid}/revise",
+        json={
+            "feedback": "small change before delivery",
+            "patch": {"budget": {"concurrency": 16}},
+        },
+    )
+    first.raise_for_status()
+    assert first.json()["id"] == pid
+    assert first.json()["data"]["budget"]["concurrency"] == 16
+    module.store.patch(pid, {"current_version": "fixture-snapshot", "status": "ready"})
+    draft = client.post(
+        f"/api/projects/{pid}/revise", json={"feedback": "add feature"}
+    ).json()
+    next_change = client.post(
+        f"/api/projects/{pid}/revise",
+        json={
+            "feedback": "adjust feature label",
+            "patch": {"budget": {"concurrency": 8}},
+        },
+    )
+    next_change.raise_for_status()
+    assert next_change.json()["id"] == draft["id"]
+    assert next_change.json()["data"]["budget"]["concurrency"] == 8
+    assert len(client.get(f"/api/projects/{pid}").json()["family"]["revisions"]) == 2
+
+
+def test_revision_archive_restore_and_rollback_preserve_versions(client):
+    p = make_project(client)
+    pid = p["id"]
+    module.store.patch(pid, {"current_version": "fixture", "status": "ready"})
+    child = client.post(
+        f"/api/projects/{pid}/revise", json={"feedback": "new feature"}
+    ).json()
+    cid = child["id"]
+    assert client.get("/api/projects").json()[0]["id"] == cid
+    url = f"/api/projects/{pid}/development-version"
+    assert client.post(url, json={"action": "activate"}).status_code == 422
+    assert (
+        client.post(
+            f"/api/projects/{cid}/development-version",
+            json={"action": "activate", "confirm": True},
+        ).status_code
+        == 422
+    )
+    client.post(url, json={"action": "activate", "confirm": True}).raise_for_status()
+    assert client.get("/api/projects").json()[0]["id"] == pid
+    client.post(
+        f"/api/projects/{cid}/development-version",
+        json={"action": "archive", "confirm": True},
+    ).raise_for_status()
+    assert len(client.get(f"/api/projects/{pid}").json()["family"]["revisions"]) == 1
+    versions = client.get(f"/api/projects/{pid}/development-versions").json()
+    assert versions[-1]["archived"] and versions[-1]["number"] == 2
+    assert (
+        client.post(url, json={"action": "archive", "confirm": True}).status_code == 422
+    )
+    client.post(
+        f"/api/projects/{cid}/development-version",
+        json={"action": "restore", "confirm": True},
+    ).raise_for_status()
+    assert len(client.get(f"/api/projects/{pid}").json()["family"]["revisions"]) == 2
+    module.store.create("run", {"status": "running"}, project_id=cid)
+    assert (
+        client.post(url, json={"action": "activate", "confirm": True}).status_code
+        == 409
+    )
+
+
+def test_docx_upload_preserves_body_tables_and_handles_broken_metadata(client):
+    import io, zipfile
+    from docx import Document
+
+    p = make_project(client)
+    doc = Document()
+    doc.add_paragraph("requirements before table")
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "interface"
+    table.cell(0, 1).text = "POST /tasks"
+    doc.add_paragraph("requirements after table")
+    source = io.BytesIO()
+    doc.save(source)
+    damaged = io.BytesIO()
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(damaged, "w") as out:
+        for entry in original.infolist():
+            content = original.read(entry.filename)
+            if entry.filename == "[Content_Types].xml":
+                content = content.replace(
+                    b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                    b"application/vnd.openxmlformats-officedocument.themeManager+xml",
+                )
+            out.writestr(entry, content)
+    for content in (source.getvalue(), damaged.getvalue()):
+        uploaded = client.post(
+            f"/api/projects/{p['id']}/documents",
+            files={
+                "file": (
+                    "requirements.docx",
+                    content,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        uploaded.raise_for_status()
+        text = uploaded.json()["data"]["text"]
+        assert (
+            text.index("before table")
+            < text.index("interface | POST /tasks")
+            < text.index("after table")
+        )
+    invalid = client.post(
+        f"/api/projects/{p['id']}/documents",
+        files={"file": ("invalid.docx", b"not a zip")},
+    )
+    assert invalid.status_code == 422 and "DOCX" in invalid.json()["detail"]
+
+
+def test_creation_conversations_are_isolated_from_old_workspace_history(client):
+    from mas.assistant import scope_for
+
+    module.store.create(
+        "chat",
+        {"role": "user", "content": "old-global-test-marker"},
+        project_id="__workspace__",
+    )
+    scope = scope_for(module.store, None, "fresh-draft")
+    module.store.create(
+        "chat", {"role": "user", "content": "fresh-marker"}, project_id=scope
+    )
+    fresh = client.get(
+        "/api/assistant/history", params={"conversation_id": "fresh-draft"}
+    ).json()
+    assert "fresh-marker" in str(fresh) and "old-global-test-marker" not in str(fresh)
+    assert (
+        client.get(
+            "/api/assistant/history", params={"conversation_id": "another-draft"}
+        ).json()
+        == []
+    )
+    job = client.post(
+        "/api/assistant/jobs",
+        json={
+            "kind": "chat",
+            "payload": {"message": "new request", "conversation_id": "another-draft"},
+        },
+    ).json()
+    assert module.store.get(job["id"])["data"]["scope"] == "__workspace__:another-draft"
+
+
+def test_file_catalog_preserves_paths_and_reveal_is_scoped(client, monkeypatch):
+    from mas.files import root_for
+
+    p = make_project(client)
+    root = root_for(p)
+    for name in (
+        "workspace/main.py",
+        "workspace/tests/test_main.py",
+        "workspace/docs/design.md",
+        "runs/run1/report.md",
+    ):
+        f = root / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("fixture", encoding="utf-8")
+    files = client.get("/api/projects/" + p["id"] + "/files").json()
+    by = {f["path"]: f for f in files}
+    assert by["workspace/main.py"]["category"] == "code"
+    assert by["workspace/tests/test_main.py"]["category"] == "tests"
+    assert by["workspace/docs/design.md"]["category"] == "documents"
+    assert by["runs/run1/report.md"]["report_type"] == "overall"
+    called = []
+    monkeypatch.setattr(
+        module.subprocess, "Popen", lambda args, **kwargs: called.append(args)
+    )
+    response = client.post(
+        "/api/projects/" + p["id"] + "/reveal", json={"path": "workspace/main.py"}
+    )
+    response.raise_for_status()
+    assert called[0][0] == "explorer.exe" and called[0][-1] == str(
+        root / "workspace/main.py"
+    )
+    assert (
+        client.post(
+            "/api/projects/" + p["id"] + "/reveal", json={"path": "../outside.txt"}
+        ).status_code
+        >= 400
+    )
+
+
+def test_revalidate_corrects_old_false_negative_without_model_or_graph_mutation(client):
+    import copy
+    from mas.graph import signature
+
+    p = make_project(client)
+    detail = client.get("/api/projects/" + p["id"]).json()
+    candidate = copy.deepcopy(detail["graph"]["data"]["graph"])
+    candidate["nodes"].append(
+        {
+            "id": "freeze",
+            "kind": "document",
+            "title": "Frozen evidence",
+            "role": "Document completed implementation",
+            "agent_id": "freeze",
+            "depends_on": ["implementation"],
+            "mode": "single",
+            "owned_files": [],
+        }
+    )
+    for n in candidate["nodes"]:
+        if n["kind"] in ("review", "tests"):
+            n["depends_on"] = ["freeze"]
+    source = signature(p["data"], detail["graph"]["data"]["graph"])
+    proposal = module.store.create(
+        "proposal",
+        {
+            "status": "pending",
+            "value": {"graph": candidate},
+            "check": {"valid": False, "errors": ["old validator false negative"]},
+            "source_signature": source,
+        },
+        project_id=p["id"],
+    )
+    response = client.post("/api/proposals/" + proposal["id"] + "/revalidate")
+    response.raise_for_status()
+    value = response.json()["data"]
+    assert (
+        value["check"]["valid"]
+        and value["value"]["graph"] == candidate
+        and value["source_signature"] == source
+    )
+    assert (
+        module.store.get(detail["graph"]["id"])["version"] == detail["graph"]["version"]
+    )
+    assert not module.store.list("call") and not module.store.list("assistant_job")
+
+
+def test_chat_attachments_are_scoped_and_enter_real_model_context(client, monkeypatch):
+    import io, asyncio, json
+    from PIL import Image
+    from mas.assistant import Assistant
+    from mas.providers import image_context, Providers
+
+    p = make_project(client)
+    other = make_project(client, "other")
+    png = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(png, format="PNG")
+
+    def upload(name, blob):
+        r = client.post(
+            "/api/assistant/attachments",
+            params={"project_id": p["id"]},
+            files={"file": (name, blob)},
+        )
+        r.raise_for_status()
+        return r.json()
+
+    image = upload("clipboard.png", png.getvalue())
+    doc = upload("task.md", b"attachment-context-marker")
+    assert client.get(image["url"]).content == png.getvalue()
+    denied = client.post(
+        "/api/assistant/jobs",
+        json={
+            "kind": "chat",
+            "project_id": other["id"],
+            "payload": {"message": "read", "attachment_ids": [image["id"]]},
+        },
+    )
+    assert denied.status_code == 403
+    seen = []
+
+    async def generate(self, provider, model, system, prompt, **kwargs):
+        seen.append((prompt, image_context.get()))
+        return {"text": json.dumps({"answer": "fixture inspected", "actions": []})}
+
+    monkeypatch.setattr(Providers, "generate", generate)
+    job = client.post(
+        "/api/assistant/jobs",
+        json={
+            "kind": "chat",
+            "project_id": p["id"],
+            "payload": {
+                "message": "read attached materials",
+                "attachment_ids": [image["id"], doc["id"]],
+            },
+        },
+    ).json()
+    asyncio.run(Assistant(module.store, job["id"]).run())
+    assert module.store.get(job["id"])["data"]["status"] == "completed"
+    assert (
+        "attachment-context-marker" in seen[0][0]
+        and seen[0][1][0]["mime"] == "image/png"
+    )
+    assert image_context.get() is None
+    follow = client.post(
+        "/api/assistant/jobs",
+        json={"kind": "plan", "project_id": p["id"], "payload": {}},
+    ).json()
+    assert set(module.store.get(follow["id"])["data"]["attachment_ids"]) == {
+        image["id"],
+        doc["id"],
+    }
+    assert (
+        client.post(
+            "/api/assistant/attachments",
+            params={"project_id": p["id"]},
+            files={"file": ("bad.png", b"invalid")},
+        ).status_code
+        == 422
+    )
+
+
+def test_resume_prefers_progress_and_preserves_old_run(client):
+    p = make_project(client)
+    pid = p["id"]
+    old = module.store.create_run(
+        pid,
+        {
+            "status": "waiting_provider",
+            "budget": {"max_calls": 1, "max_tokens": 5000, "max_rounds": 2},
+            "calls_reserved": 1,
+            "tokens_charged": 5000,
+        },
+        "recover-old",
+    )
+    newer = module.store.create_run(pid, {"status": "cancelled"}, "accidental-new")
+    complete = module.store.create("node", {"status": "completed"}, parent_id=old["id"])
+    blocked = module.store.create(
+        "node", {"status": "waiting_provider"}, parent_id=old["id"]
+    )
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["recommended_run_id"] == old["id"]
+    assert (
+        client.post(
+            f"/api/projects/{pid}/runs", json={"request_id": "unconfirmed-restart"}
+        ).status_code
+        == 409
+    )
+    client.post(
+        f"/api/runs/{old['id']}/budget",
+        json={"confirm": True, "max_calls": None, "max_tokens": None, "resume": True},
+    ).raise_for_status()
+    module.store.reserve_call(old["id"], 8000)
+    assert module.store.get(old["id"])["data"]["tokens_charged"] == 13000
+    assert module.store.get(complete["id"])["data"]["status"] == "completed"
+    assert module.store.get(blocked["id"])["data"]["status"] == "pending"
+    assert module.store.get(newer["id"])["data"]["status"] == "cancelled"
+    updated = client.get(f"/api/projects/{pid}").json()
+    assert updated["project"]["data"]["status"] == "queued"
+    assert updated["family"]["revisions"][0]["status"] == "queued"
+    assert client.get("/api/projects").json()[0]["data"]["status"] == "queued"
+
+
+@pytest.mark.parametrize("mode", ["records", "files"])
+def test_purge_trash_respects_file_mode_and_exact_confirmation(client, tmp_path, mode):
+    root = tmp_path / "project-output"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "source.py").write_text("source")
+    p = (
+        client.post(
+            "/api/projects",
+            json={
+                "name": "Purge fixture",
+                "task": "Exercise local deletion options",
+                "source_directory": str(source),
+                "output_directory": str(root),
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    pid = p["id"]
+    record = module.store.create("chat", {"content": "fixture"}, project_id=pid)
+    assert client.get(f"/api/projects/{pid}/purge-preview").status_code == 422
+    client.request(
+        "DELETE", f"/api/projects/{pid}", json={"confirm": True}
+    ).raise_for_status()
+    preview = client.get(f"/api/projects/{pid}/purge-preview").raise_for_status().json()
+    assert preview["paths"] == [str(root.resolve())] and not preview["files_blocked"]
+    body = {
+        "mode": mode,
+        "confirm": True,
+        "confirm_name": preview["name"],
+        "paths": preview["paths"],
+        "attachment_paths": preview["attachment_paths"],
+    }
+    assert (
+        client.post(
+            f"/api/projects/{pid}/purge", json={**body, "confirm_name": "wrong"}
+        ).status_code
+        == 422
+    )
+    if mode == "files":
+        assert (
+            client.post(
+                f"/api/projects/{pid}/purge", json={**body, "paths": [str(source)]}
+            ).status_code
+            == 409
+        )
+    client.post(f"/api/projects/{pid}/purge", json=body).raise_for_status()
+    assert root.exists() == (mode == "records")
+    assert (source / "source.py").is_file()
+    assert not client.get("/api/projects/trash").json()
+    assert not module.store.list("chat", project_id=pid)
+
+
+def test_model_presentation_and_node_accounting_distinguish_usage(client):
+    import json
+
+    p = make_project(client)
+    run = module.store.create_run(
+        p["id"], {"status": "waiting_provider", "tokens_charged": 950}, "metrics-run"
+    )
+    node = module.store.create(
+        "node",
+        {
+            "status": "completed",
+            "started_at": "2026-01-01T10:00:00+00:00",
+            "ended_at": "2026-01-01T10:01:00+00:00",
+        },
+        parent_id=run["id"],
+    )
+    member = module.store.create(
+        "node", {"status": "completed", "member_of": node["id"]}, parent_id=run["id"]
+    )
+    call = module.store.create(
+        "call",
+        {
+            "node_id": member["id"],
+            "status": "completed",
+            "output": json.dumps(
+                {
+                    "summary": "Ready",
+                    "files": {"docs/spec.md": "# Requirements\n\nKeep this."},
+                }
+            ),
+            "usage_known": True,
+            "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+        },
+        parent_id=run["id"],
+    )
+    module.store.create(
+        "call",
+        {
+            "node_id": node["id"],
+            "status": "failed",
+            "usage_known": False,
+            "reservation_tokens": 800,
+        },
+        parent_id=run["id"],
+    )
+    result = client.get(f"/api/runs/{run['id']}").raise_for_status().json()
+    m = next(n["data"]["telemetry"] for n in result["nodes"] if n["id"] == node["id"])
+    assert (
+        m["actual_tokens"],
+        m["reserved_tokens"],
+        m["unknown_calls"],
+        m["elapsed_seconds"],
+    ) == (150, 800, 1, 60)
+    assert result["telemetry"]["budget_tokens"] == 950
+    shown = (
+        client.get(f"/api/calls/{call['id']}/presentation").raise_for_status().json()
+    )
+    assert (
+        shown["summary"] == "Ready"
+        and shown["files"][0]["content"] == "# Requirements\n\nKeep this."
+    )
+
+
+def test_planning_repair_uses_project_history_and_only_applies_graph_patch(
+    client, monkeypatch
+):
+    import asyncio
+    from mas.assistant import Assistant
+    from mas.graph import template
+
+    project = make_project(client)
+    pid = project["id"]
+    module.store.create(
+        "chat",
+        {"role": "user", "content": "Keep the public interface stable."},
+        project_id=pid,
+    )
+    custom = (
+        client.post(
+            "/api/skills",
+            json={
+                "name": "Review fixture",
+                "roles": ["review"],
+                "content": "Require a concrete file and line.",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    module.store.patch(pid, {"skill_ids": [custom["id"]]})
+    candidate = template(project["data"]["profile"])
+    implementation = next(
+        n for n in candidate["nodes"] if n["kind"] == "implementation"
+    )
+    old_dependencies = implementation["depends_on"]
+    implementation["depends_on"] = []
+    requests = []
+
+    async def model(self, prompt, system, use_attachments=True):
+        requests.append((prompt, system, use_attachments))
+        return {
+            "summary": "Restore implementation prerequisites.",
+            "graph_patch": {
+                "update_nodes": [
+                    {"id": implementation["id"], "depends_on": old_dependencies}
+                ]
+            },
+        }
+
+    monkeypatch.setattr(Assistant, "model", model)
+    job = (
+        client.post(
+            "/api/assistant/jobs",
+            json={
+                "kind": "plan",
+                "project_id": pid,
+                "payload": {"repair": True, "graph": candidate},
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    asyncio.run(Assistant(module.store, job["id"]).run())
+    job_data = module.store.get(job["id"])["data"]
+    proposal = job_data["result"]["proposal"]["data"]
+    assert proposal["check"]["valid"]
+    assert (
+        len(requests) == 1
+        and "Keep the public interface stable." in requests[0][0]
+        and requests[0][2] is False
+    )
+    assert (
+        "拓扑设计与校验" in requests[0][1]
+        and "Require a concrete file" not in requests[0][1]
+    )
+    assert proposal["value"]["graph"] == template(project["data"]["profile"])
+    assert [s["id"] for s in job_data["skill_refs"]] == ["builtin-topology"]
