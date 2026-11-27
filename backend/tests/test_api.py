@@ -887,6 +887,112 @@ def test_resume_prefers_progress_and_preserves_old_run(client):
     assert client.get("/api/projects").json()[0]["data"]["status"] == "queued"
 
 
+def test_archive_one_run_keeps_active_run_and_usage(client):
+    p = make_project(client)
+    pid = p["id"]
+    cancelled = module.store.create(
+        "run", {"status": "cancelled", "tokens_charged": 5000}, project_id=pid
+    )
+    active = module.store.create("run", {"status": "running"}, project_id=pid)
+    delivered = module.store.create("run", {"status": "passed"}, project_id=pid)
+    call = module.store.create("call", {"output": "partial"}, parent_id=cancelled["id"])
+    archive = {"confirm": True, "archive": True}
+    for protected in (active, delivered):
+        assert (
+            client.post(
+                f"/api/runs/{protected['id']}/archive", json=archive
+            ).status_code
+            == 409
+        )
+
+    run_id = cancelled["id"]
+    client.post(f"/api/runs/{run_id}/archive", json=archive).raise_for_status()
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["recommended_run_id"] == active["id"]
+    assert run_id not in {r["id"] for r in detail["runs"]}
+    assert detail["archived_runs"][0]["id"] == run_id
+    assert detail["project_telemetry"]["budget_tokens"] == 5000
+    assert module.store.get(call["id"])["data"]["output"] == "partial"
+    assert (
+        client.post(
+            f"/api/runs/{run_id}/control", json={"action": "resume"}
+        ).status_code
+        == 409
+    )
+
+    client.post(
+        f"/api/runs/{run_id}/archive", json={"confirm": True, "archive": False}
+    ).raise_for_status()
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert not detail["archived_runs"]
+    assert run_id in {r["id"] for r in detail["runs"]}
+
+
+def test_node_metrics_accumulate_retries_without_counting_idle_time(client):
+    run = module.store.create(
+        "run", {"status": "waiting_provider", "tokens_charged": 950}
+    )
+    node = module.store.create(
+        "node",
+        {
+            "status": "waiting_provider",
+            "attempt": 2,
+            "started_at": "2026-01-01T10:10:00+00:00",
+            "ended_at": "2026-01-01T10:10:30+00:00",
+        },
+        parent_id=run["id"],
+    )
+    with module.store.connect() as db:
+        db.executemany(
+            "INSERT INTO events(run_id,node_id,type,at,data) VALUES(?,?,?,?,'{}')",
+            [
+                (run["id"], node["id"], event, f"2026-01-01T{at}+00:00")
+                for event, at in (
+                    ("node.started", "10:00:00"),
+                    ("node.failed", "10:01:00"),
+                    ("node.started", "10:10:00"),
+                    ("node.failed", "10:10:30"),
+                )
+            ],
+        )
+    for data in (
+        {
+            "started_at": "2026-01-01T10:00:01+00:00",
+            "usage_known": True,
+            "usage": {"total_tokens": 150},
+        },
+        {
+            "started_at": "2026-01-01T10:10:01+00:00",
+            "usage_known": False,
+            "reservation_tokens": 800,
+        },
+    ):
+        module.store.create(
+            "call", {**data, "node_id": node["id"]}, parent_id=run["id"]
+        )
+
+    telemetry = (
+        client.get(f"/api/runs/{run['id']}")
+        .raise_for_status()
+        .json()["nodes"][0]["data"]["telemetry"]
+    )
+    assert telemetry["elapsed_seconds"] == 90
+    assert telemetry["actual_tokens"] == 150
+    assert telemetry["unknown_calls"] == 1
+    assert telemetry["attempt_count"] == 2
+    first, second = telemetry["attempts"]
+    assert (first["calls"], first["actual_tokens"], first["elapsed_seconds"]) == (
+        1,
+        150,
+        60,
+    )
+    assert (second["calls"], second["reserved_tokens"], second["elapsed_seconds"]) == (
+        1,
+        800,
+        30,
+    )
+
+
 @pytest.mark.parametrize("mode", ["records", "files"])
 def test_purge_trash_respects_file_mode_and_exact_confirmation(client, tmp_path, mode):
     root = tmp_path / "project-output"

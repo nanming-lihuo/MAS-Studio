@@ -96,11 +96,16 @@ const rawContext = ref(false),
   purgeName = ref("");
 function duration(value: any) {
   if (value == null) return "尚未开始";
-  const s = Math.floor(value);
+  const s = Math.round(value);
   return `${Math.floor(s / 3600)}时${Math.floor((s % 3600) / 60)}分${s % 60}秒`;
 }
 function timeLabel(value: any) {
   return value ? new Date(value).toLocaleString() : "尚无记录";
+}
+function tokenLabel(metrics: any) {
+  if (!metrics.calls) return "尚无模型调用";
+  if (metrics.unknown_calls === metrics.calls) return "实际 Token 待确认";
+  return `已确认 ${metrics.actual_tokens.toLocaleString()} Token`;
 }
 async function previewPurge(id: string) {
   purgePreview.value = await api("/projects/" + id + "/purge-preview");
@@ -158,9 +163,9 @@ const canvasGraph = computed(() => {
   return g;
 });
 const published = computed(() => Boolean(project.value?.data.current_version));
-const editLocked = computed(() => active.value || published.value);
+const editLocked = computed(() => projectActive.value || published.value);
 const graphReadonly = computed(() =>
-  Boolean(active.value || runtimeMode.value || published.value),
+  Boolean(projectActive.value || runtimeMode.value || published.value),
 );
 let events: EventSource | undefined,
   poll: any,
@@ -172,6 +177,26 @@ const project = computed(() => detail.value?.project),
   );
 const active = computed(() =>
   ["queued", "running", "paused"].includes(run.value?.run.data.status),
+);
+const projectActive = computed(
+  () =>
+    active.value ||
+    detail.value?.runs.some(
+      (r) =>
+        r.id !== run.value?.run.id &&
+        ["queued", "running", "paused"].includes(r.data.status),
+    ),
+);
+const canArchiveRun = computed(
+  () =>
+    !!run.value &&
+    !active.value &&
+    run.value.run.data.status !== "passed" &&
+    !detail.value?.versions.some(
+      (v) =>
+        v.parent_id === run.value?.run.id ||
+        v.data.run_id === run.value?.run.id,
+    ),
 );
 const stageRun = computed(() =>
   run.value?.nodes.filter((n) => n.data.stage_id === selected.value).at(-1),
@@ -304,6 +329,31 @@ async function chooseRun(id: string) {
     refreshTimer = setTimeout(() => refreshRun(), 350);
   };
   events.onerror = () => {};
+}
+async function setRunArchived(id: string, archive: boolean) {
+  const projectId = project.value?.id;
+  if (!projectId) return;
+  await task(archive ? "移除运行记录" : "恢复到运行列表", async () => {
+    await post("/runs/" + id + "/archive", { archive, confirm: true });
+    const updated = await api<ProjectDetail>("/projects/" + projectId);
+    if (project.value?.id !== projectId) return;
+    detail.value = updated;
+    if (archive && run.value?.run.id === id) {
+      const next = updated.recommended_run_id || updated.runs[0]?.id;
+      if (next) await chooseRun(next);
+      else {
+        events?.close();
+        run.value = undefined;
+        runtimeMode.value = false;
+        selected.value = "";
+      }
+    } else if (!run.value) {
+      await chooseRun(id);
+    }
+    projects.value = await api("/projects");
+    if (archive) modal.value = "";
+    tell(archive ? "运行已从列表移除" : "运行已恢复到列表");
+  });
 }
 async function refreshRun() {
   if (!run.value) return;
@@ -1175,7 +1225,7 @@ watch(
               :disabled="
                 (!project.data.current_version &&
                   !project.data.parent_project_id) ||
-                active ||
+                projectActive ||
                 !!busy
               "
               :title="
@@ -1202,12 +1252,12 @@ watch(
               追加运行预算</button
             ><button
               class="quiet danger"
-              :disabled="active"
+              :disabled="projectActive"
               @click="removeProject"
             >
               删除项目</button
             ><button
-              v-if="!active"
+              v-if="!projectActive"
               :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
               :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
               @click="start"
@@ -1215,7 +1265,7 @@ watch(
               <Play :size="15" />{{
                 run && currentStatus !== "passed" ? "从头重新运行" : "开始运行"
               }}</button
-            ><template v-else
+            ><template v-else-if="active"
               ><button
                 v-if="currentStatus === 'paused'"
                 class="primary"
@@ -1228,7 +1278,7 @@ watch(
                 <Square :size="14" />终止
               </button></template
             ><button
-              v-if="run && !active && currentStatus !== 'passed'"
+              v-if="run && !projectActive && currentStatus !== 'passed'"
               class="primary"
               @click="modal = 'resume'"
             >
@@ -1236,8 +1286,11 @@ watch(
             </button>
           </div>
         </div>
-        <div v-if="run" class="selected-run-banner">
-          <label
+        <div
+          v-if="run || detail?.archived_runs?.length"
+          class="selected-run-banner"
+        >
+          <label v-if="run"
             >当前查看的运行<select
               aria-label="选择运行记录"
               :value="run.run.id"
@@ -1252,7 +1305,7 @@ watch(
               </option>
             </select></label
           >
-          <span
+          <span v-if="run"
             >已完成 {{ completed }} 个阶段 ·
             {{
               run.run.data.message ||
@@ -1260,6 +1313,30 @@ watch(
               currentStatus
             }}</span
           >
+          <button
+            v-if="projectActive && !active && detail?.recommended_run_id"
+            class="small"
+            @click="
+              task('查看活动运行', () => chooseRun(detail!.recommended_run_id!))
+            "
+          >
+            查看活动运行
+          </button>
+          <button
+            v-if="canArchiveRun"
+            class="quiet small"
+            :disabled="!!busy"
+            @click="modal = 'archive-run'"
+          >
+            <Trash2 :size="14" />移除当前运行
+          </button>
+          <button
+            v-if="detail?.archived_runs?.length"
+            class="quiet small"
+            @click="modal = 'archived-runs'"
+          >
+            已移除的运行（{{ detail.archived_runs.length }}）
+          </button>
         </div>
         <div class="workspace-tabs">
           <button
@@ -2098,27 +2175,85 @@ watch(
                     v-if="stageRun.data.telemetry"
                     class="node-telemetry"
                   >
-                    <h4>节点用量与计时</h4>
+                    <h4>节点累计用量与计时</h4>
                     <p>
-                      调用 {{ stageRun.data.telemetry.calls }} 次 · 输入
-                      {{ stageRun.data.telemetry.input_tokens }} / 输出
-                      {{ stageRun.data.telemetry.output_tokens }}
-                      Token<br />已知实际
-                      {{ stageRun.data.telemetry.actual_tokens }} · 未确认用量
-                      {{ stageRun.data.telemetry.unknown_calls }} 次 · 预留
-                      {{
-                        stageRun.data.telemetry.missing_reservations
-                          ? "部分历史预留未记录"
-                          : stageRun.data.telemetry.reserved_tokens
-                      }}
+                      {{ stageRun.data.telemetry.calls }} 次模型调用 ·
+                      {{ tokenLabel(stageRun.data.telemetry) }}
+                      <template
+                        v-if="
+                          stageRun.data.telemetry.calls >
+                          stageRun.data.telemetry.unknown_calls
+                        "
+                      >
+                        · 输入
+                        {{
+                          stageRun.data.telemetry.input_tokens.toLocaleString()
+                        }}
+                        / 输出
+                        {{
+                          stageRun.data.telemetry.output_tokens.toLocaleString()
+                        }} </template
+                      ><br />
+                      <span v-if="stageRun.data.telemetry.unknown_calls">
+                        {{ stageRun.data.telemetry.unknown_calls }} 次用量未确认
+                        · 已记录预留
+                        {{
+                          stageRun.data.telemetry.reserved_tokens.toLocaleString()
+                        }}
+                        Token
+                        <template
+                          v-if="stageRun.data.telemetry.missing_reservations"
+                        >
+                          ·
+                          {{
+                            stageRun.data.telemetry.missing_reservations
+                          }}
+                          次历史请求缺少预留明细
+                        </template>
+                      </span>
                     </p>
                     <p>
-                      开始 {{ timeLabel(stageRun.data.telemetry.started_at)
-                      }}<br />结束
-                      {{ timeLabel(stageRun.data.telemetry.ended_at)
-                      }}<br />耗时
+                      首次开始 {{ timeLabel(stageRun.data.telemetry.started_at)
+                      }}<br />
+                      最近结束 {{ timeLabel(stageRun.data.telemetry.ended_at)
+                      }}<br />
+                      累计执行
                       {{ duration(stageRun.data.telemetry.elapsed_seconds) }}
                     </p>
+                    <details v-if="stageRun.data.telemetry.attempts?.length">
+                      <summary>
+                        {{ stageRun.data.telemetry.attempt_count }} 次执行尝试
+                      </summary>
+                      <div
+                        v-for="a in stageRun.data.telemetry.attempts"
+                        :key="a.number"
+                        class="node-attempt"
+                      >
+                        <strong
+                          >第 {{ a.number }} 次 ·
+                          {{ statusNames[a.status] || a.status }}</strong
+                        >
+                        <p>
+                          {{ timeLabel(a.started_at) }} ～
+                          {{
+                            a.ended_at
+                              ? timeLabel(a.ended_at)
+                              : a.status === "running"
+                                ? "执行中"
+                                : "结束时间缺失"
+                          }}<br />
+                          {{
+                            a.elapsed_seconds == null
+                              ? "耗时缺少记录"
+                              : duration(a.elapsed_seconds)
+                          }}
+                          · {{ a.calls }} 次调用 · {{ tokenLabel(a) }}
+                          <template v-if="a.unknown_calls">
+                            · {{ a.unknown_calls }} 次用量未确认</template
+                          >
+                        </p>
+                      </div>
+                    </details>
                   </section>
                   <h4>实际执行</h4>
                   <details v-if="stageRun.data.skill_refs?.length">
@@ -2138,7 +2273,7 @@ watch(
                     {{ member.data.definition.role }} ·
                     {{ statusNames[member.data.status] }}
                     <span v-if="member.data.telemetry">
-                      · {{ member.data.telemetry.actual_tokens }} Token ·
+                      · {{ tokenLabel(member.data.telemetry) }} ·
                       {{
                         duration(member.data.telemetry.elapsed_seconds)
                       }}</span
@@ -2163,6 +2298,7 @@ watch(
                       >{{ c.data.status }} · {{ c.data.provider_id }} · 思考
                       {{ c.data.reasoning_effort || "auto" }}</small
                     >
+                    <small v-if="c.data.error">{{ c.data.error }}</small>
                     <div class="button-row">
                       <button class="small" @click="showContext(c.id, 'input')">
                         输入上下文</button
@@ -2239,6 +2375,8 @@ watch(
                   resume: "检查后继续运行",
                   interrupt: "中断当前节点",
                   cancel: "终止本次运行",
+                  "archive-run": "移除当前运行",
+                  "archived-runs": "已移除的运行",
                   document: "项目参考资料",
                   folder: "选择本地目录",
                   "project-folder": "选择本地目录",
@@ -2670,7 +2808,7 @@ watch(
             已完成 {{ completed }} 个阶段<br />{{ run.run.data.message }}
           </p>
           <p>
-            将沿用已确认的拓扑，保留已完成的阶段。失败或中断的节点会重试，预算继续累计。
+            将沿用已确认的拓扑和已完成的阶段。失败或中断的节点会发起新的模型请求，之前的可见输出、耗时和预算记录会保留。
           </p>
           <p class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
@@ -2689,6 +2827,32 @@ watch(
         <template v-if="modal === 'cancel'"
           ><p>终止本次模型与测试任务，保留已完成的文档和执行记录。</p></template
         >
+        <template v-if="modal === 'archive-run' && run">
+          <p>
+            移除 {{ run.run.id.slice(0, 8) }} ·
+            {{ timeLabel(run.telemetry?.started_at || run.run.created_at) }}？
+          </p>
+          <p>
+            运行将从下拉列表移除。产物、日志和用量会保留，可在「已移除的运行」恢复。
+          </p>
+        </template>
+        <template v-if="modal === 'archived-runs'">
+          <p v-if="!detail?.archived_runs?.length">暂无已移除的运行。</p>
+          <div
+            v-for="r in detail?.archived_runs"
+            :key="r.id"
+            class="history-item"
+          >
+            <span
+              >{{ r.id.slice(0, 8) }} ·
+              {{ statusNames[r.data.status] || r.data.status }} ·
+              {{ timeLabel(r.data.started_at || r.created_at) }}</span
+            >
+            <button :disabled="!!busy" @click="setRunArchived(r.id, false)">
+              恢复到列表
+            </button>
+          </div>
+        </template>
         <template v-if="modal === 'document'"
           ><label
             >资料名称<input
@@ -2767,6 +2931,13 @@ watch(
           修复并重新校验
         </button>
         <button @click="modal = ''">关闭</button
+        ><button
+          v-if="modal === 'archive-run' && run"
+          class="danger"
+          :disabled="!!busy || !canArchiveRun"
+          @click="setRunArchived(run.run.id, true)"
+        >
+          确认移除</button
         ><button
           v-if="modal === 'graph-json'"
           class="primary"

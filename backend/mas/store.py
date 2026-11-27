@@ -189,6 +189,38 @@ class Store:
             db.execute("INSERT INTO jobs(run_id,state) VALUES(?,'queued')", (id,))
         return self.get(id)
 
+    def archive_run(self, run_id, archive):
+        with self.connect(transaction=True) as db:
+            row = db.execute(
+                "SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)
+            ).fetchone()
+            if not row:
+                raise DomainError("运行记录不存在", 404)
+            data = json.loads(row["data"])
+            if archive:
+                job = db.execute(
+                    "SELECT state FROM jobs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if data.get("status") in {"queued", "running", "paused"} or (
+                    job and job["state"] in {"queued", "running"}
+                ):
+                    raise DomainError("运行仍在执行、等待调度或暂停，暂不能移除", 409)
+                delivered = db.execute(
+                    "SELECT 1 FROM objects WHERE kind='version' AND project_id=? "
+                    "AND (parent_id=? OR json_extract(data,'$.run_id')=?)",
+                    (row["project_id"], run_id, run_id),
+                ).fetchone()
+                if delivered or data.get("status") == "passed":
+                    raise DomainError("该运行是交付版本的依据，须保留", 409)
+                data.setdefault("archived_at", now())
+            else:
+                data.pop("archived_at", None)
+            db.execute(
+                "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
+                (json.dumps(data, ensure_ascii=False), now(), run_id),
+            )
+        return self.get(run_id, "run")
+
     def claim(self, owner, kind=None):
         with self.connect(transaction=True) as db:
             row = db.execute(

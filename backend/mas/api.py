@@ -370,6 +370,7 @@ async def project_detail(id: str):
         family_id=f["id"],
         revision_number=workspaces.revision_number(store, id),
     )
+    runs = store.list("run", project_id=id, limit=1000)
     return {
         "project": p,
         "family": {
@@ -390,7 +391,19 @@ async def project_detail(id: str):
         "documents": documents(id),
         "runs": [
             {**r, "telemetry": telemetry.run_metrics(store, r, nodes=[])[0]}
-            for r in store.list("run", project_id=id)
+            for r in runs
+            if not r["data"].get("archived_at")
+        ],
+        "archived_runs": [
+            {
+                "id": r["id"],
+                "created_at": r["created_at"],
+                "data": {
+                    k: r["data"].get(k) for k in ("status", "started_at", "archived_at")
+                },
+            }
+            for r in runs
+            if r["data"].get("archived_at")
         ],
         "recommended_run_id": recommended_run(id),
         "project_telemetry": family_telemetry(f),
@@ -613,9 +626,9 @@ async def start_run(id: str, body: RunInput):
     if same:
         return same
     if (
-        previous
-        and any(
-            r["data"].get("status") not in {"passed", "queued", "running", "paused"}
+        any(
+            not r["data"].get("archived_at")
+            and r["data"].get("status") not in {"passed", "queued", "running", "paused"}
             for r in previous
         )
         and not body.confirm_restart
@@ -704,6 +717,8 @@ async def run_detail(id: str):
 async def control(id: str, body: dict):
     run = store.get(id, "run")
     project(run["project_id"])
+    if run["data"].get("archived_at"):
+        raise DomainError("请先将此运行恢复到运行列表", 409)
     action = body.get("action")
     if action == "pause":
         if run["data"]["status"] not in ACTIVE:
@@ -765,6 +780,16 @@ async def control(id: str, body: dict):
         startup_worker()
         return store.get(id)
     raise DomainError("不支持的控制动作")
+
+
+@app.post("/api/runs/{id}/archive")
+async def archive_run(id: str, body: dict):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    archive = body.get("archive")
+    if type(archive) is not bool or body.get("confirm") is not True:
+        raise DomainError("请确认移除或恢复所选运行")
+    return store.archive_run(id, archive)
 
 
 @app.get("/api/runs/{id}/events")
@@ -2193,6 +2218,8 @@ async def confirm_assistant_action(id: str, body: dict):
 async def increase_run_budget(id: str, body: dict):
     if body.get("confirm") is not True:
         raise DomainError("请确认追加运行上限")
+    if store.get(id, "run")["data"].get("archived_at"):
+        raise DomainError("请先将此运行恢复到运行列表", 409)
     result = amend_budget(store, id, body)
     if body.get("resume") and result["data"]["status"] not in {
         "running",
