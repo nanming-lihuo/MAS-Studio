@@ -18,6 +18,7 @@ from .files import (
     retrieve,
     diff_files,
     workspace_hash,
+    candidate_version,
 )
 from .graph import validate, inspect
 from .providers import Providers, ProviderFailure, json_output
@@ -25,7 +26,7 @@ from .prompts import BASE, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import execute
-from . import database
+from . import acceptance, database
 from .catalog import run_evidence, write_report_index
 
 TERMINAL = {
@@ -107,6 +108,9 @@ class Runner:
                 default=now(),
             )
             self.update(started_at=first, ended_at=None, last_resumed_at=now())
+            if data.get("verification_pending"):
+                await self.verify_candidate()
+                return
             graph = data["graph"]
             ordered = validate(graph, self.project["data"]["profile"])
             if graph.get("uses_database"):
@@ -279,16 +283,7 @@ class Runner:
     def seal(self, label):
         folder = self.root / "snapshots" / (label + "_" + uid())
         _, entries = snapshot(self.work, folder)
-        version = digest(
-            json.dumps(
-                {
-                    k: v
-                    for k, v in entries.items()
-                    if not k.startswith(("tests/", "src/test/"))
-                },
-                sort_keys=True,
-            )
-        )
+        version = candidate_version(entries)
         self.update(candidate_version=version, candidate_snapshot=str(folder))
         self.event("snapshot.created", "候选代码快照已冻结", version=version)
         return version
@@ -821,12 +816,9 @@ class Runner:
                 )
             if kind == "tests":
                 data = self.data()
-                test = await execute(
-                    self.project["data"]["executor"],
-                    self.work,
-                    data["execution_mode"],
-                    data["budget"]["test_timeout"],
-                    lambda line: self.event(
+
+                def test_output(line):
+                    self.event(
                         "test.output",
                         redact(
                             line[:2000],
@@ -835,23 +827,45 @@ class Runner:
                             ],
                         ),
                         record["id"],
-                    ),
-                    runtime_env=database.environment(self.store, self.id),
-                    on_command=lambda command: self.event(
+                    )
+
+                def test_started(command):
+                    self.event(
                         "test.command_started",
                         "开始执行候选代码测试",
                         record["id"],
                         command=command,
-                    ),
-                )
+                    )
+
+                settings = data.get("acceptance_profile") if retest else None
+                if settings:
+                    test_root = Path(data["candidate_snapshot"])
+                    test = await acceptance.verify(
+                        self.root,
+                        data,
+                        settings,
+                        on_output=test_output,
+                        on_command=test_started,
+                    )
+                else:
+                    test_root = self.work
+                    test = await execute(
+                        self.project["data"]["executor"],
+                        self.work,
+                        data["execution_mode"],
+                        data["budget"]["test_timeout"],
+                        test_output,
+                        runtime_env=database.environment(self.store, self.id),
+                        on_command=test_started,
+                    )
                 tests_hash = digest(
                     json.dumps(
                         {
-                            p.relative_to(self.work).as_posix(): digest(
+                            p.relative_to(test_root).as_posix(): digest(
                                 p.read_text(encoding="utf-8", errors="replace")
                             )
-                            for p in text_files(self.work)
-                            if p.relative_to(self.work)
+                            for p in text_files(test_root)
+                            if p.relative_to(test_root)
                             .as_posix()
                             .startswith(("tests/", "src/test/"))
                         },
@@ -959,6 +973,21 @@ class Runner:
         ]
         for round in range(1, data["budget"]["max_rounds"] + 1):
             if round > 1:
+                if round == data.get("sealed_round", 1) + 1:
+                    verified = next(
+                        (
+                            r
+                            for r in reversed(self.records())
+                            if r["data"]["stage_id"].startswith("verification_")
+                            and r["data"].get("code_version")
+                            == data.get("candidate_version")
+                            and r["data"].get("test_result")
+                        ),
+                        None,
+                    )
+                    if verified:
+                        # Keep the configured test node definition for future repair rounds.
+                        tests = [*tests, verified]
                 evidence = json.dumps(
                     {
                         "reviews": [r["data"] for r in reviews],
@@ -1102,8 +1131,13 @@ class Runner:
                     if not await self.repair_stage(item):
                         return
                     updated.append(self.store.get(item["id"]))
+                test_node = next(
+                    r
+                    for r in reversed(tests)
+                    if not r["data"]["stage_id"].startswith("verification_")
+                )
                 d = {
-                    **tests[-1]["data"]["definition"],
+                    **test_node["data"]["definition"],
                     "id": f"retest_{round}",
                     "depends_on": [fix["id"]],
                 }
@@ -1132,6 +1166,47 @@ class Runner:
             status="limit_reached",
             message="达到自动开发轮次上限；未通过的验收证据已保留",
         )
+
+    async def verify_candidate(self):
+        data = self.data()
+        definition = {
+            "id": "verification_" + uid(),
+            "kind": "tests",
+            "title": "冻结候选复验",
+            "role": "使用本地配置的验收入口执行原测试",
+            "agent_id": "tester",
+            "mode": "single",
+            "depends_on": [],
+        }
+        record = self.new_node(definition, data.get("round", 1))
+        self.update(status="running", message="正在复验冻结候选")
+        try:
+            await self.guarded(record, self.stage(record, retest=True))
+            node = self.store.get(record["id"])["data"]
+            test = node.get("test_result")
+            if (
+                self.data().get("cancel_requested")
+                or node.get("status") == "interrupted"
+            ):
+                self.update(
+                    status="interrupted", message="冻结候选复验已中断，可重新复验"
+                )
+            elif test:
+                self.update(
+                    status="needs_input",
+                    message=(
+                        "冻结候选原样测试通过，仍需结合评审决定后续修复或交付。"
+                        if test["passed"]
+                        else "冻结候选原样测试未通过，请在运行诊断查看真实错误。"
+                    ),
+                )
+            else:
+                self.update(
+                    status="needs_input",
+                    message=node.get("error") or "冻结候选复验未完成",
+                )
+        finally:
+            self.update(verification_pending=False)
 
     def ensure_node(self, definition, round):
         return self.latest().get(definition["id"]) or self.new_node(definition, round)

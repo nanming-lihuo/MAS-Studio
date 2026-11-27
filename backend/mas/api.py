@@ -44,7 +44,7 @@ from . import database
 from . import workspaces
 from . import attachments
 from .catalog import navigation, run_evidence
-from . import telemetry, skills, purge
+from . import telemetry, skills, purge, acceptance
 from .assistant import (
     Assistant,
     NAME as ASSISTANT_NAME,
@@ -707,6 +707,7 @@ async def run_detail(id: str):
         "run": run,
         "nodes": nodes,
         "telemetry": totals,
+        "has_acceptance_entry": bool(acceptance.profile(run)),
         "evidence": (
             run_evidence(store.get(run["project_id"], "project"), run, nodes)
             if run["project_id"]
@@ -716,6 +717,20 @@ async def run_detail(id: str):
         "calls": [call_summary(c) for c in store.list("call", parent_id=id, limit=300)],
         "artifacts": store.list("artifact", parent_id=id, limit=1000),
     }
+
+
+@app.post("/api/runs/{id}/verify-candidate")
+async def verify_candidate(id: str, body: dict):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    settings = acceptance.profile(run)
+    if not settings or body.get("confirm") is not True:
+        raise DomainError("请确认本地配置的专用验收入口", 409)
+    if body.get("candidate_version") != run["data"].get("candidate_version"):
+        raise DomainError("候选版本已变更，请刷新后重试", 409)
+    result = store.queue_verification(id, settings)
+    startup_worker()
+    return result
 
 
 @app.post("/api/runs/{id}/control")

@@ -351,6 +351,49 @@ def test_replan_reads_test_log_and_reevaluates_after_clarification(store, tmp_pa
     assert runner.latest()["replan_2"]["data"]["attempt"] == 2
 
 
+def test_frozen_verification_runs_local_entry_without_model_calls(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    source = runner.work / "candidate"
+    source.mkdir()
+    (source / "check.py").write_text(
+        "import os, sys, unittest\n"
+        "from pathlib import Path\n"
+        "assert sys.flags.isolated and sys.dont_write_bytecode\n"
+        "assert len(os.environ['FIXTURE_SHA256']) == 64\n"
+        "assert Path(sys.argv[-1]).name == 'mounted'\n"
+        "suite = unittest.defaultTestLoader.discover('tests')\n"
+        "sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())\n",
+        encoding="utf-8",
+    )
+    tests = runner.work / "tests"
+    tests.mkdir()
+    (tests / "test_sample.py").write_text(
+        "import unittest\nclass Check(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    runner.seal("verification")
+    version = runner.data()["candidate_version"]
+    runner.update(status="needs_input")
+    with store.connect() as db:
+        db.execute("UPDATE jobs SET state='done' WHERE run_id=?", (runner.id,))
+    store.queue_verification(
+        runner.id,
+        {
+            "source": "candidate",
+            "mount": "mounted",
+            "entry": "check.py",
+            "digest_env": "FIXTURE_SHA256",
+            "files": ["check.py"],
+        },
+    )
+    asyncio.run(runner.run_job())
+    node = runner.records()[0]["data"]
+    assert node["test_result"]["passed"] and node["test_result"]["total"] == 1
+    assert node["code_version"] == version
+    assert not store.list("call", parent_id=runner.id)
+    assert runner.data()["status"] == "needs_input"
+
+
 def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_path):
     class MalformedFirst(FixtureRunner):
         attempts = 0
