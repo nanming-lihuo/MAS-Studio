@@ -2903,6 +2903,30 @@ summary {
   cursor: col-resize !important;
   user-select: none !important;
 }
+.resizing-rows,
+.resizing-rows * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
+.workspace-upper {
+  flex: none;
+  overflow: auto;
+  background: white;
+  scrollbar-gutter: stable;
+}
+.panel-resizer.panel-resizer-horizontal {
+  display: block;
+  width: 100%;
+  cursor: row-resize;
+  border-bottom: 1px solid var(--line);
+}
+.panel-resizer-horizontal i {
+  left: calc(50% - 16px);
+  top: 2px;
+  bottom: auto;
+  width: 32px;
+  height: 2px;
+}
 .revision-item {
   flex-wrap: wrap;
   gap: 12px;

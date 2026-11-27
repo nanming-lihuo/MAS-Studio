@@ -155,6 +155,37 @@ class Store:
                 (run_id,),
             )
 
+    def queue_verification(self, run_id, settings):
+        with self.connect(transaction=True) as db:
+            run = self.check_run_removable(db, run_id)
+            data = run["data"]
+            if data.get("archived_at"):
+                raise DomainError("请先将该运行恢复到列表", 409)
+            if db.execute(
+                "SELECT 1 FROM objects WHERE kind='run' AND project_id=? "
+                "AND json_extract(data,'$.status') IN ('queued','running','paused')",
+                (run["project_id"],),
+            ).fetchone():
+                raise DomainError("项目已有活动运行", 409)
+            data.update(
+                acceptance_profile=settings,
+                verification_pending=True,
+                status="queued",
+                cancel_requested=False,
+                pause_requested=False,
+                message="等待复验冻结候选",
+            )
+            db.execute(
+                "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
+                (json.dumps(data, ensure_ascii=False), now(), run_id),
+            )
+            db.execute(
+                "INSERT INTO jobs(run_id,state) VALUES(?,'queued') "
+                "ON CONFLICT(run_id) DO UPDATE SET state='queued',owner=NULL,lease_until=0",
+                (run_id,),
+            )
+        return self.get(run_id)
+
     def create_run(self, project_id, data, request_id):
         id, at = uid(), now()
         with self.connect(transaction=True) as db:

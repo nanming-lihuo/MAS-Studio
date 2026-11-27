@@ -95,6 +95,19 @@ def snapshot(source, target):
     return digest(json.dumps(entries, sort_keys=True)), entries
 
 
+def candidate_version(entries):
+    return digest(
+        json.dumps(
+            {
+                k: v
+                for k, v in entries.items()
+                if not k.startswith(("tests/", "src/test/"))
+            },
+            sort_keys=True,
+        )
+    )
+
+
 def workspace_hash(root):
     entries = {
         p.relative_to(root).as_posix(): digest(p.read_bytes()) for p in text_files(root)

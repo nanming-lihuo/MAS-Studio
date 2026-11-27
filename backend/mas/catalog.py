@@ -75,6 +75,8 @@ def run_evidence(project, run, nodes):
                                 "ModuleNotFoundError:",
                                 "ImportError:",
                                 "AssertionError:",
+                                "OSError:",
+                                "PermissionError:",
                                 "FAILED",
                             )
                         )

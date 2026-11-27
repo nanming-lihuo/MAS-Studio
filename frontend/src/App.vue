@@ -40,6 +40,33 @@ import ResizeHandle from "./components/ResizeHandle.vue";
 import { panelSize } from "./panelSizes";
 const sidebarWidth = ref(panelSize("mas.sidebar.width", 224, 190, 460));
 const inspectorWidth = ref(panelSize("mas.inspector.width", 350, 280, 760));
+const upperPanel = ref<HTMLElement>();
+const upperPanelHeight = ref(
+  panelSize("mas.workspace.upper-height", 0, 0, 720),
+);
+const measuredUpperHeight = ref(88);
+const viewportHeight = ref(window.innerHeight);
+const upperPanelLimit = computed(() =>
+  Math.max(120, Math.min(720, viewportHeight.value - 390)),
+);
+const upperDividerHeight = computed(() =>
+  Math.min(
+    upperPanelLimit.value,
+    Math.max(88, upperPanelHeight.value || measuredUpperHeight.value),
+  ),
+);
+function measureViewport() {
+  viewportHeight.value = window.innerHeight;
+}
+watch(upperPanel, (panel, _, onCleanup) => {
+  if (!panel) return;
+  measuredUpperHeight.value = panel.offsetHeight;
+  const observer = new ResizeObserver(() => {
+    measuredUpperHeight.value = panel.offsetHeight;
+  });
+  observer.observe(panel);
+  onCleanup(() => observer.disconnect());
+});
 const developmentVersions = ref<any[]>([]);
 const creationConversation = ref(
   localStorage.getItem("mas.creation.conversation") || crypto.randomUUID(),
@@ -875,6 +902,28 @@ async function control(action: string) {
       tell(action === "pause" ? "将在当前阶段结束后暂停" : "控制指令已提交");
   });
 }
+async function verifyCandidate() {
+  const record = run.value?.run;
+  if (!record) return;
+  await task("提交冻结候选复验", async () => {
+    const queued = await post<RecordData>(
+      "/runs/" + record.id + "/verify-candidate",
+      {
+        confirm: true,
+        candidate_version: record.data.candidate_version,
+      },
+    );
+    if (run.value?.run.id !== record.id) return;
+    run.value = { ...run.value, run: queued };
+    view.value = "graph";
+    runtimeMode.value = true;
+    selectedRunRound.value = undefined;
+    selected.value = "";
+    modal.value = "";
+    await refreshRun(true);
+    tell("已提交冻结候选复验");
+  });
+}
 function viewRunningStage(stageId: string) {
   view.value = "graph";
   runtimeMode.value = true;
@@ -1047,6 +1096,7 @@ function chatLink(e: MouseEvent) {
   else tell("报告可从文档与代码工作区查看，助手给出的链接未匹配实际文件。");
 }
 onMounted(async () => {
+  window.addEventListener("resize", measureViewport);
   window.addEventListener("beforeunload", warnUnsaved);
   await task("连接平台", async () => {
     await bootstrap();
@@ -1083,6 +1133,7 @@ onMounted(async () => {
   }, 5000);
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("resize", measureViewport);
   window.removeEventListener("beforeunload", warnUnsaved);
   events?.close();
   clearInterval(poll);
@@ -1298,203 +1349,244 @@ watch(
           </div>
         </main></template
       >
-      <template v-else
-        ><div class="project-top">
-          <div>
-            <div class="section-eyebrow">
-              PROJECT WORKSPACE
-              <span>/ {{ project.data.executor.toUpperCase() }}</span>
+      <template v-else>
+        <div
+          ref="upperPanel"
+          class="workspace-upper"
+          :style="{
+            height: upperPanelHeight ? upperDividerHeight + 'px' : undefined,
+            maxHeight: upperPanelLimit + 'px',
+          }"
+        >
+          <div class="project-top">
+            <div>
+              <div class="section-eyebrow">
+                PROJECT WORKSPACE
+                <span>/ {{ project.data.executor.toUpperCase() }}</span>
+              </div>
+              <h1>
+                {{ project.data.name
+                }}<span class="status-chip" :class="currentStatus">{{
+                  statusNames[currentStatus] || currentStatus
+                }}</span>
+              </h1>
+              <select
+                v-if="detail?.family"
+                class="revision-switch"
+                aria-label="开发版本"
+                :value="project.id"
+                @change="
+                  (e: any) => task('切换开发版本', () => choose(e.target.value))
+                "
+              >
+                <option v-for="r in detail.family.revisions" :value="r.id">
+                  开发版本 v{{ r.number }} ·
+                  {{ statusNames[r.status] || r.status }}
+                </option>
+              </select>
+              <button class="quiet small" @click="openDevelopmentVersions">
+                管理版本 / 回退
+              </button>
             </div>
-            <h1>
-              {{ project.data.name
-              }}<span class="status-chip" :class="currentStatus">{{
-                statusNames[currentStatus] || currentStatus
-              }}</span>
-            </h1>
-            <select
-              v-if="detail?.family"
-              class="revision-switch"
-              aria-label="开发版本"
-              :value="project.id"
-              @change="
-                (e: any) => task('切换开发版本', () => choose(e.target.value))
-              "
-            >
-              <option v-for="r in detail.family.revisions" :value="r.id">
-                开发版本 v{{ r.number }} ·
-                {{ statusNames[r.status] || r.status }}
-              </option>
-            </select>
-            <button class="quiet small" @click="openDevelopmentVersions">
-              管理版本 / 回退
-            </button>
-          </div>
-          <div class="button-row">
-            <button
-              :disabled="
-                (!project.data.current_version &&
-                  !project.data.parent_project_id) ||
-                projectActive ||
-                !!busy
-              "
-              :title="
-                !project.data.current_version
-                  ? '完成首个交付后可建立下一版本；当前请编辑需求'
-                  : ''
-              "
-              @click="
-                feedback = '';
-                modal = 'revision';
-              "
-            >
-              <MessageSquare :size="15" />{{
-                project.data.current_version
-                  ? "下一开发版本"
-                  : project.data.parent_project_id
-                    ? "追加修改意见"
-                    : "下一开发版本"
-              }}</button
-            ><button
-              v-if="run && currentStatus !== 'passed'"
-              @click="openBudget"
-            >
-              追加运行预算</button
-            ><button
-              class="quiet danger"
-              :disabled="projectActive"
-              @click="removeProject"
-            >
-              删除项目</button
-            ><button
-              v-if="!projectActive && !awaitingInput"
-              :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
-              :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
-              @click="start"
-            >
-              <Play :size="15" />{{
-                run && currentStatus !== "passed" ? "从头重新运行" : "开始运行"
-              }}</button
-            ><template v-else-if="active"
+            <div class="button-row">
+              <button
+                :disabled="
+                  (!project.data.current_version &&
+                    !project.data.parent_project_id) ||
+                  projectActive ||
+                  !!busy
+                "
+                :title="
+                  !project.data.current_version
+                    ? '完成首个交付后可建立下一版本；当前请编辑需求'
+                    : ''
+                "
+                @click="
+                  feedback = '';
+                  modal = 'revision';
+                "
+              >
+                <MessageSquare :size="15" />{{
+                  project.data.current_version
+                    ? "下一开发版本"
+                    : project.data.parent_project_id
+                      ? "追加修改意见"
+                      : "下一开发版本"
+                }}</button
               ><button
-                v-if="currentStatus === 'paused'"
+                v-if="run && currentStatus !== 'passed'"
+                @click="openBudget"
+              >
+                追加运行预算</button
+              ><button
+                class="quiet danger"
+                :disabled="projectActive"
+                @click="removeProject"
+              >
+                删除项目</button
+              ><button
+                v-if="!projectActive && !awaitingInput"
+                :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
+                :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
+                @click="start"
+              >
+                <Play :size="15" />{{
+                  run && currentStatus !== "passed"
+                    ? "从头重新运行"
+                    : "开始运行"
+                }}</button
+              ><template v-else-if="active"
+                ><button
+                  v-if="currentStatus === 'paused'"
+                  class="primary"
+                  @click="modal = 'resume'"
+                >
+                  <Play :size="15" />继续</button
+                ><button v-else @click="control('pause')">
+                  <Pause :size="15" />暂停</button
+                ><button class="danger quiet" @click="modal = 'cancel'">
+                  <Square :size="14" />终止
+                </button></template
+              ><button
+                v-if="run && !projectActive && currentStatus !== 'passed'"
                 class="primary"
                 @click="modal = 'resume'"
               >
-                <Play :size="15" />继续</button
-              ><button v-else @click="control('pause')">
-                <Pause :size="15" />暂停</button
-              ><button class="danger quiet" @click="modal = 'cancel'">
-                <Square :size="14" />终止
-              </button></template
-            ><button
-              v-if="run && !projectActive && currentStatus !== 'passed'"
-              class="primary"
-              @click="modal = 'resume'"
-            >
-              <RefreshCw :size="15" />{{
-                awaitingInput
-                  ? "补充说明并继续"
-                  : "恢复运行 " + run.run.id.slice(0, 8)
-              }}
-            </button>
+                <RefreshCw :size="15" />{{
+                  awaitingInput
+                    ? "补充说明并继续"
+                    : "恢复运行 " + run.run.id.slice(0, 8)
+                }}
+              </button>
+            </div>
           </div>
-        </div>
-        <div
-          v-if="run || detail?.archived_runs?.length"
-          class="selected-run-banner"
-        >
-          <label v-if="run"
-            >当前查看的运行<select
-              aria-label="选择运行记录"
-              :value="run.run.id"
-              @change="
-                (e: any) => task('切换运行', () => chooseRun(e.target.value))
+          <div
+            v-if="run || detail?.archived_runs?.length"
+            class="selected-run-banner"
+          >
+            <label v-if="run"
+              >当前查看的运行<select
+                aria-label="选择运行记录"
+                :value="run.run.id"
+                @change="
+                  (e: any) => task('切换运行', () => chooseRun(e.target.value))
+                "
+              >
+                <option v-for="r in detail!.runs" :key="r.id" :value="r.id">
+                  {{ r.id.slice(0, 8) }} ·
+                  {{ statusNames[r.data.status] || r.data.status }} ·
+                  {{ timeLabel(r.telemetry?.started_at || r.created_at) }}
+                </option>
+              </select></label
+            >
+            <span v-if="run">已执行 {{ completed }} 个节点</span>
+            <div v-if="active" class="run-live-status" aria-live="polite">
+              <span v-if="currentStatus === 'queued'"
+                >已提交，等待后台调度</span
+              >
+              <span v-else-if="currentStatus === 'paused'"
+                >已暂停，可继续执行</span
+              >
+              <template v-else-if="runningStages.length">
+                <button
+                  v-for="stage in runningStages"
+                  :key="stage.id"
+                  class="small quiet"
+                  @click="viewRunningStage(stage.data.stage_id)"
+                >
+                  <Activity :size="14" />第 {{ stage.data.round }} 轮 ·
+                  {{ stage.data.definition.title }}
+                </button>
+              </template>
+              <span v-else>执行中 · 正在调度下一阶段</span>
+            </div>
+            <button
+              v-if="evidence?.overall"
+              class="small"
+              @click="openFile(evidence.overall!)"
+            >
+              <FileText :size="15" />查看运行总报告
+            </button>
+            <button
+              v-if="projectActive && !active && detail?.recommended_run_id"
+              class="small"
+              @click="
+                task('查看活动运行', () =>
+                  chooseRun(detail!.recommended_run_id!),
+                )
               "
             >
-              <option v-for="r in detail!.runs" :key="r.id" :value="r.id">
-                {{ r.id.slice(0, 8) }} ·
-                {{ statusNames[r.data.status] || r.data.status }} ·
-                {{ timeLabel(r.telemetry?.started_at || r.created_at) }}
-              </option>
-            </select></label
-          >
-          <span v-if="run">已执行 {{ completed }} 个节点</span>
-          <div v-if="active" class="run-live-status" aria-live="polite">
-            <span v-if="currentStatus === 'queued'">已提交，等待后台调度</span>
-            <span v-else-if="currentStatus === 'paused'"
-              >已暂停，可继续执行</span
+              查看活动运行
+            </button>
+            <button
+              v-if="canArchiveRun"
+              class="quiet small"
+              :disabled="!!busy"
+              @click="modal = 'archive-run'"
             >
-            <template v-else-if="runningStages.length">
-              <button
-                v-for="stage in runningStages"
-                :key="stage.id"
-                class="small quiet"
-                @click="viewRunningStage(stage.data.stage_id)"
+              <Trash2 :size="14" />移除当前运行
+            </button>
+            <button
+              v-if="detail?.archived_runs?.length"
+              class="quiet small"
+              @click="modal = 'archived-runs'"
+            >
+              已移除的运行（{{ detail.archived_runs.length }}）
+            </button>
+          </div>
+          <section v-if="run && !active" class="run-outcome">
+            <div class="run-outcome-heading">
+              <strong>{{
+                currentStatus === "passed"
+                  ? "验收通过 · 已交付"
+                  : (statusNames[currentStatus] || currentStatus) +
+                    " · 尚未交付"
+              }}</strong>
+              <span
+                v-if="evidence?.review"
+                class="status-chip"
+                :class="
+                  evidence.review === 'pass' ? 'passed' : 'review_changes'
+                "
               >
-                <Activity :size="14" />第 {{ stage.data.round }} 轮 ·
-                {{ stage.data.definition.title }}
+                {{ evidence.review === "pass" ? "评审通过" : "评审需修改" }}
+              </span>
+              <span
+                v-if="evidence?.tests"
+                class="status-chip"
+                :class="evidence.tests.passed ? 'passed' : 'tests_failed'"
+              >
+                {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
+              </span>
+            </div>
+            <div class="button-row">
+              <button
+                v-if="
+                  run.has_acceptance_entry &&
+                  currentStatus !== 'passed' &&
+                  !projectActive
+                "
+                class="small"
+                :disabled="!!busy"
+                @click="modal = 'verify-candidate'"
+              >
+                复验冻结候选
               </button>
-            </template>
-            <span v-else>执行中 · 正在调度下一阶段</span>
-          </div>
-          <button
-            v-if="evidence?.overall"
-            class="small"
-            @click="openFile(evidence.overall!)"
-          >
-            <FileText :size="15" />查看运行总报告
-          </button>
-          <button
-            v-if="projectActive && !active && detail?.recommended_run_id"
-            class="small"
-            @click="
-              task('查看活动运行', () => chooseRun(detail!.recommended_run_id!))
-            "
-          >
-            查看活动运行
-          </button>
-          <button
-            v-if="canArchiveRun"
-            class="quiet small"
-            :disabled="!!busy"
-            @click="modal = 'archive-run'"
-          >
-            <Trash2 :size="14" />移除当前运行
-          </button>
-          <button
-            v-if="detail?.archived_runs?.length"
-            class="quiet small"
-            @click="modal = 'archived-runs'"
-          >
-            已移除的运行（{{ detail.archived_runs.length }}）
-          </button>
+              <button class="small" @click="modal = 'run-diagnostics'">
+                查看运行诊断
+              </button>
+            </div>
+          </section>
         </div>
-        <section v-if="run && !active" class="run-outcome">
-          <div class="run-outcome-heading">
-            <strong>{{
-              currentStatus === "passed"
-                ? "验收通过 · 已交付"
-                : (statusNames[currentStatus] || currentStatus) + " · 尚未交付"
-            }}</strong>
-            <span
-              v-if="evidence?.review"
-              class="status-chip"
-              :class="evidence.review === 'pass' ? 'passed' : 'review_changes'"
-            >
-              {{ evidence.review === "pass" ? "评审通过" : "评审需修改" }}
-            </span>
-            <span
-              v-if="evidence?.tests"
-              class="status-chip"
-              :class="evidence.tests.passed ? 'passed' : 'tests_failed'"
-            >
-              {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
-            </span>
-          </div>
-          <button class="small" @click="modal = 'run-diagnostics'">
-            查看运行诊断
-          </button>
-        </section>
+        <ResizeHandle
+          horizontal
+          :model-value="upperDividerHeight"
+          :min="88"
+          :max="upperPanelLimit"
+          label="调整上下工作区高度"
+          storage-key="mas.workspace.upper-height"
+          @update:model-value="upperPanelHeight = $event"
+        />
         <div class="workspace-tabs">
           <button
             v-for="tab in [
@@ -2579,6 +2671,7 @@ watch(
                   "archived-runs": "已移除的运行",
                   "purge-run": "永久删除运行与文件",
                   "run-diagnostics": "运行诊断",
+                  "verify-candidate": "复验冻结候选",
                   document: "项目参考资料",
                   folder: "选择本地目录",
                   "project-folder": "选择本地目录",
@@ -3086,6 +3179,14 @@ watch(
             </button>
           </div>
         </template>
+        <template v-if="modal === 'verify-candidate' && run">
+          <p>将用本地配置的 Python 验收入口复跑原测试，结果记录在当前运行。</p>
+          <p>
+            候选版本
+            <code>{{ run.run.data.candidate_version?.slice(0, 12) }}</code> ·
+            测试在快照副本里执行，无模型调用。
+          </p>
+        </template>
         <template v-if="modal === 'archive-run' && run">
           <p>
             移除 {{ run.run.id.slice(0, 8) }} ·
@@ -3173,6 +3274,14 @@ watch(
         >
       </div>
       <footer>
+        <button
+          v-if="modal === 'verify-candidate'"
+          class="primary"
+          :disabled="!!busy"
+          @click="verifyCandidate"
+        >
+          开始复验
+        </button>
         <button
           v-if="modal === 'budget'"
           class="primary"

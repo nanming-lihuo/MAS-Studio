@@ -96,6 +96,7 @@ export interface ProjectDetail {
   versions: RecordData[];
 }
 export interface RunDetail {
+  has_acceptance_entry?: boolean;
   telemetry?: any;
   timeline?: any[];
   run: RecordData;

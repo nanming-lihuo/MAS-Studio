@@ -179,6 +179,7 @@ async def execute(
     on_output=None,
     runtime_env=None,
     on_command=None,
+    python_launch=None,
 ):
     await preflight(executor, mode)
     if mode != "trusted_local" and runtime_env:
@@ -229,11 +230,16 @@ async def execute(
     )
     logs = []
     codes = []
-    cmds = (
-        container_commands(executor, work, container_name)
-        if container_name
-        else commands(executor, work)
-    )
+    if python_launch:
+        if executor != "python" or mode != "trusted_local":
+            raise DomainError("自定义 Python 验收入口仅适用于可信本地执行")
+        command, extra_env = python_launch
+        cmds = [command]
+        env.update(extra_env)
+    elif container_name:
+        cmds = container_commands(executor, work, container_name)
+    else:
+        cmds = commands(executor, work)
     for command in cmds:
         # Windows .cmd execution is restricted to the resolved npm/mvn executable and fixed arguments.
         process = await asyncio.create_subprocess_exec(
