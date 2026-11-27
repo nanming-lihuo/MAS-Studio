@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 
 ACTIVE = {"queued", "running", "paused"}
+ATTEMPT_END = {"node.completed", "node.interrupted", "node.failed"}
 
 
 def seconds(start, end=None):
@@ -62,6 +63,31 @@ def usage(calls):
     return result
 
 
+def node_attempts(store, run_id):
+    """Recover attempt boundaries from execution events, including historical runs."""
+    attempts = {}
+    with store.connect() as db:
+        events = db.execute(
+            "SELECT node_id,type,at FROM events WHERE run_id=? AND type IN "
+            "('node.started','node.completed','node.interrupted','node.failed') ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+    for event in events:
+        series = attempts.setdefault(event["node_id"], [])
+        if event["type"] == "node.started":
+            series.append(
+                {
+                    "started_at": event["at"],
+                    "number": len(series) + 1,
+                    "ended_at": None,
+                    "status": "running",
+                }
+            )
+        elif event["type"] in ATTEMPT_END and series and not series[-1]["ended_at"]:
+            series[-1].update(ended_at=event["at"], status=event["type"].split(".")[1])
+    return attempts
+
+
 def run_metrics(store, run, nodes=None, calls=None):
     nodes = (
         nodes
@@ -98,6 +124,7 @@ def run_metrics(store, run, nodes=None, calls=None):
             if not n["data"].get("member_of")
         ),
     )
+    histories = node_attempts(store, run["id"]) if nodes else {}
     for node in nodes:
         ids = {node["id"]}
         for child in nodes:
@@ -116,13 +143,63 @@ def run_metrics(store, run, nodes=None, calls=None):
         )
         if nd.get("status") == "running":
             en = None
-        m.update(started_at=st, ended_at=en, elapsed_seconds=seconds(st, en))
+        attempts = histories.get(node["id"], [])
+        if attempts:
+            for i, attempt in enumerate(attempts):
+                next_start = (
+                    attempts[i + 1]["started_at"] if i + 1 < len(attempts) else None
+                )
+                interval_calls = [
+                    c
+                    for c in own
+                    if (at := c["data"].get("started_at"))
+                    and attempt["started_at"] <= at
+                    and (not next_start or at < next_start)
+                ]
+                if not attempt["ended_at"] and (
+                    next_start or nd.get("status") != "running"
+                ):
+                    attempt["ended_at"] = max(
+                        (
+                            c["data"]["ended_at"]
+                            for c in interval_calls
+                            if c["data"].get("ended_at")
+                        ),
+                        default=None if next_start else en,
+                    )
+                    attempt["status"] = (
+                        "interrupted" if next_start else nd.get("status", "interrupted")
+                    )
+                attempt.update(usage(interval_calls))
+                if attempt["ended_at"] or attempt["status"] == "running":
+                    attempt["elapsed_seconds"] = seconds(
+                        attempt["started_at"], attempt["ended_at"]
+                    )
+                else:
+                    attempt["elapsed_seconds"] = None
+            st = attempts[0]["started_at"]
+            en = attempts[-1]["ended_at"] or en
+            # Do not include idle time between attempts in the node's cumulative duration.
+            elapsed = round(sum(a["elapsed_seconds"] or 0 for a in attempts), 2)
+        else:
+            elapsed = seconds(st, en)
+        m.update(
+            started_at=st,
+            ended_at=en,
+            elapsed_seconds=elapsed,
+            attempts=attempts,
+            attempt_count=max(len(attempts), nd.get("attempt") or 0),
+        )
         nd["telemetry"] = m
     return totals, nodes
 
 
 def preferred_run(store, project):
-    runs = store.list("run", project_id=project["id"], limit=1000)
+    runs = [
+        r
+        for r in store.list("run", project_id=project["id"], limit=1000)
+        if not r["data"].get("archived_at")
+    ]
     active = next((r for r in runs if r["data"].get("status") in ACTIVE), None)
     if active:
         return active

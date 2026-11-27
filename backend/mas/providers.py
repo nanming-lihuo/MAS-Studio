@@ -507,9 +507,12 @@ class Providers:
                 raise ProviderFailure("单次输出超出平台处理规模", 502)
             flush()
 
+        total_timeout = 900 if stream else 240
         try:
             async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=240, connect=20, sock_read=90)
+                timeout=aiohttp.ClientTimeout(
+                    total=total_timeout, connect=20, sock_read=90
+                )
             ) as client:
                 async with client.post(
                     self.endpoint(p), headers=headers, json=body
@@ -579,15 +582,24 @@ class Providers:
             }
         except BaseException as e:
             flush(True)
-            message = (
-                "模型请求已中断"
-                if isinstance(e, asyncio.CancelledError)
-                else (
-                    str(e)
-                    if isinstance(e, DomainError)
-                    else "模型连接超时或响应协议错误"
+            if isinstance(e, asyncio.CancelledError):
+                message = "模型请求已中断"
+            elif isinstance(e, aiohttp.ServerTimeoutError):
+                message = f"模型连接或读取超时（连接上限 20 秒，连续无数据上限 90 秒，已收到 {len(text)} 字符）"
+            elif isinstance(e, asyncio.TimeoutError):
+                message = (
+                    f"模型请求达到 {total_timeout} 秒总上限（已收到 {len(text)} 字符）"
                 )
-            )
+            elif isinstance(e, DomainError):
+                message = str(e)
+            elif isinstance(
+                e, (aiohttp.ContentTypeError, json.JSONDecodeError, UnicodeError)
+            ):
+                message = "模型响应无法按配置的协议解析，已保留收到的输出"
+            elif isinstance(e, aiohttp.ClientError):
+                message = f"模型连接异常中断（已收到 {len(text)} 字符）"
+            else:
+                message = "模型响应处理失败，已保留收到的输出"
             self.store.patch(
                 call_id,
                 {
@@ -598,6 +610,7 @@ class Providers:
                     ),
                     "error": message,
                     "ended_at": now(),
+                    "seconds": round(time.monotonic() - started, 2),
                     "usage_known": False,
                 },
             )

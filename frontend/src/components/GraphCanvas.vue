@@ -150,10 +150,19 @@ function removeEdge() {
           </div>
           <strong>{{ data.title }}</strong>
           <small v-if="data.telemetry" class="stage-usage"
-            >{{ data.telemetry.actual_tokens.toLocaleString() }} Token{{
-              data.telemetry.unknown_calls ? " +未知用量" : ""
-            }}
-            · {{ Math.round(data.telemetry.elapsed_seconds || 0) }}秒</small
+            >{{
+              !data.telemetry.calls
+                ? "尚无模型调用"
+                : data.telemetry.unknown_calls === data.telemetry.calls
+                  ? "Token 待确认"
+                  : data.telemetry.actual_tokens.toLocaleString() +
+                    " Token" +
+                    (data.telemetry.unknown_calls ? " + 待确认" : "")
+            }}<template v-if="data.telemetry.elapsed_seconds != null">
+              · {{ Math.round(data.telemetry.elapsed_seconds) }}秒 </template
+            ><template v-if="data.telemetry.attempt_count > 1">
+              · {{ data.telemetry.attempt_count }} 次尝试
+            </template></small
           >
           <div class="stage-card-bottom">
             <span>{{ data.agent_id }}</span><span>{{

@@ -92,6 +92,7 @@ export interface ProjectDetail {
   graph: RecordData<{ graph: Graph; approved: boolean; signature: string }>;
   documents: RecordData[];
   runs: RecordData[];
+  archived_runs?: Pick<RecordData, "id" | "created_at" | "data">[];
   versions: RecordData[];
 }
 export interface RunDetail {
