@@ -1372,6 +1372,7 @@ class Runner:
                 "在运行记录中选择「补充说明并继续」，填写待确认事项，平台会根据新说明重新判断修复范围。"
             )
         for label, path in (
+            ("项目交付总览（代码、运行方法与成果）", evidence["delivery_overview"]),
             ("阶段汇总与产物说明", evidence["summary"]),
             (
                 "项目使用说明" if data["status"] == "passed" else "候选使用说明",
