@@ -319,6 +319,57 @@ def test_node_decision_blocks_delivery_and_resumes_with_answer(
     assert runner.latest()["requirements"]["data"]["attempt"] == 1
 
 
+def test_node_reads_reply_document_and_receives_reply_image(
+    store, tmp_path, monkeypatch
+):
+    import base64
+    import io
+
+    from PIL import Image
+    from mas import attachments
+    from mas.decisions import answer
+    from mas.providers import image_context
+
+    monkeypatch.setattr(attachments, "DATA", tmp_path)
+    runner = build_runner(store, tmp_path)
+    scope = runner.project["id"]
+    png = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(png, format="PNG")
+    photo = attachments.save(store, scope, "formula.png", png.getvalue())
+    doc = attachments.save(store, scope, "formula.md", b"confirmed formula evidence")
+    definition = runner.data()["graph"]["nodes"][0]
+    node = runner.ensure_node(definition, 1)
+    store.patch(
+        node["id"],
+        {
+            "status": "needs_input",
+            "decision_request": {"id": "formula", "question": "Provide the formula"},
+        },
+    )
+    runner.update(status="needs_input")
+    answer(store, runner.id, {"formula": {"attachment_ids": [doc["id"], photo["id"]]}})
+    seen = []
+
+    async def generate(*args, **kwargs):
+        seen.append((args[3], image_context.get()))
+        reply = (
+            {"read": [{"ref": "reply:" + doc["id"]}]}
+            if len(seen) == 1
+            else {"summary": "Read the evidence"}
+        )
+        return {"text": json.dumps(reply), "call_id": str(len(seen))}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    assert (
+        asyncio.run(Runner.model(runner, node, "fixture", "inspect reply"))["summary"]
+        == "Read the evidence"
+    )
+    assert "confirmed formula evidence" not in seen[0][0]
+    assert "confirmed formula evidence" in seen[1][0]
+    assert base64.b64decode(seen[0][1][0]["data"]) == png.getvalue()
+    assert image_context.get() is None
+
+
 @pytest.mark.parametrize("ask_permission", [False, True])
 def test_public_reference_can_be_confirmed_and_reach_downstream(
     store, tmp_path, monkeypatch, ask_permission

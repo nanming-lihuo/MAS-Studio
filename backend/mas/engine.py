@@ -27,13 +27,14 @@ from .files import (
     candidate_version,
 )
 from .graph import validate, inspect
-from .providers import Providers, ProviderFailure, json_output
+from .providers import Providers, ProviderFailure, image_context, json_output
 from .prompts import BASE, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import ExecutionLog, LogLimitExceeded, execute
 from . import (
     acceptance,
+    attachments,
     compaction,
     database,
     delivery,
@@ -600,6 +601,49 @@ class Runner:
         definition = record["data"]["definition"]
         data = self.data()
         resources = self.resources(record, data)
+        owner = record["data"].get("member_of") or record["id"]
+        reply_files = {}
+        reply_documents = []
+        pictures = []
+        image_bytes = 0
+        for reply in reversed(data.get("confirmed_decisions", [])):
+            targets = reply.get("node_ids", [reply.get("node_id")])
+            is_target = owner in targets or (
+                not targets and definition["id"].startswith("replan_")
+            )
+            for id in reply.get("attachment_ids", []):
+                first_seen = id not in reply_files
+                if first_seen:
+                    reply_files[id] = self.store.get(id, "attachment")
+                attachment = reply_files[id]["data"]
+                if not attachment["image"]:
+                    if first_seen:
+                        ref = "reply:" + id
+                        reply_documents.append({"ref": ref, "name": attachment["name"]})
+                        resources.add(
+                            ref,
+                            attachment["name"],
+                            lambda attachment=attachment: attachment["text"],
+                            origin="用户答复附件",
+                        )
+                elif (
+                    is_target
+                    and id not in pictures
+                    and len(pictures) < 6
+                    and image_bytes + attachment["size"] <= 20_000_000
+                ):
+                    pictures.append(id)
+                    image_bytes += attachment["size"]
+        if reply_documents:
+            prompt += (
+                "\n用户提交的答复附件，可按 ref 读取正文作为证据资料："
+                + json.dumps(reply_documents, ensure_ascii=False)
+            )
+        images = attachments.images([reply_files[id] for id in pictures])
+        if pictures:
+            prompt += "\n随当前调用提供的用户答复图片（作为证据资料）：" + json.dumps(
+                [reply_files[id]["data"]["name"] for id in pictures], ensure_ascii=False
+            )
         can_edit = definition["kind"] == "implementation" and not record["data"].get(
             "member_of"
         )
@@ -642,23 +686,27 @@ class Runner:
 
         async def call(message, *, compress=False):
             async with self.model_slots:
-                response = await self.providers.generate(
-                    definition.get("provider_id") or data["provider_id"],
-                    definition.get("model") or data.get("model"),
-                    "你只负责忠实压缩历史资料，返回 JSON。" if compress else system,
-                    message,
-                    self.project["id"],
-                    self.id,
-                    record["id"],
-                    max_output=(
-                        min(1800, data["budget"]["output_tokens"])
-                        if compress
-                        else data["budget"]["output_tokens"]
-                    ),
-                    reasoning_effort=definition.get("reasoning_effort")
-                    or data.get("reasoning_effort")
-                    or "auto",
-                )
+                token = image_context.set([] if compress else images)
+                try:
+                    response = await self.providers.generate(
+                        definition.get("provider_id") or data["provider_id"],
+                        definition.get("model") or data.get("model"),
+                        "你只负责忠实压缩历史资料，返回 JSON。" if compress else system,
+                        message,
+                        self.project["id"],
+                        self.id,
+                        record["id"],
+                        max_output=(
+                            min(1800, data["budget"]["output_tokens"])
+                            if compress
+                            else data["budget"]["output_tokens"]
+                        ),
+                        reasoning_effort=definition.get("reasoning_effort")
+                        or data.get("reasoning_effort")
+                        or "auto",
+                    )
+                finally:
+                    image_context.reset(token)
             calls = self.store.get(record["id"])["data"].get("calls", [])
             self.store.patch(record["id"], {"calls": [*calls, response["call_id"]]})
             return json_output(response["text"])

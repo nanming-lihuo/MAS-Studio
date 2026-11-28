@@ -215,3 +215,10 @@ export const statusNames: Record<string, string> = {
   needs_input: "待确认",
   limit_reached: "达到轮次上限",
 };
+export type ReplyAttachment = {
+  id: string;
+  name: string;
+  size: number;
+  image: boolean;
+  url: string;
+};
