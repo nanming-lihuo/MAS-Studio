@@ -24,6 +24,7 @@ from .config import DomainError
 from .files import IGNORE, TEXT_EXTS, copy_text, root_for
 from .security import digest, redact, safe_path
 from .run_config import ExperimentBatch, config_for, entry_program
+from .batch_recovery import process_identity, reconcile
 
 OUTPUT_LIMIT = 32_000_000
 BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".npy", ".npz", ".parquet", ".bin"}
@@ -188,6 +189,12 @@ async def run_batches(
         )
     )
     previous = data.get("delivery_batches", {})
+    if previous.get("pending"):
+        previous = reconcile(previous)
+        if previous.get("pending"):
+            evidence["blocking"] = "orphan_process"
+            raise DomainError("上次中断批次的进程尚未确认退出，请稍后再恢复")
+        runner.update(delivery_batches=previous)
     checkpoint = (
         previous
         if previous.get("identity") == identity
@@ -196,6 +203,7 @@ async def run_batches(
             "completed": {},
             "seconds": previous.get("seconds", 0),
             "evaluations": previous.get("evaluations", 0),
+            "crash_charged_seconds": previous.get("crash_charged_seconds", 0),
         }
     )
     evidence.update(batches=[], exit_codes=[])
@@ -246,9 +254,22 @@ async def run_batches(
         argv = entry_program(scratch, project, [*config.args, *batch.args])
         before = time.monotonic()
         checkpoint["evaluations"] += batch.evaluations
+        checkpoint["pending"] = {
+            "id": batch.id,
+            "reserved_seconds": timeout,
+        }
         runner.update(delivery_batches=checkpoint)
         attempt = {"id": batch.id, "status": "failed"}
         evidence["batches"].append(attempt)
+
+        def record_process(pid, container_name):
+            checkpoint["pending"].update(
+                process=process_identity(pid),
+                launch_recorded=True,
+                container=container_name,
+            )
+            runner.update(delivery_batches=checkpoint)
+
         try:
             result = await runner.guarded(
                 record,
@@ -264,6 +285,7 @@ async def run_batches(
                     protect_workspace=True,
                     permitted_outputs=batch.outputs,
                     working_directory=config.cwd,
+                    on_spawn=record_process,
                 ),
             )
             evidence["exit_codes"].extend(result["exit_codes"])
@@ -301,6 +323,7 @@ async def run_batches(
             evidence["outputs"].extend(saved)
             attempt["status"] = "passed"
         finally:
+            checkpoint.pop("pending", None)
             checkpoint["seconds"] += round(time.monotonic() - before, 3)
             runner.update(delivery_batches=checkpoint)
     by_path = {item["path"]: item for item in evidence["outputs"]}

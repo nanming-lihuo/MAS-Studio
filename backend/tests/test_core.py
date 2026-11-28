@@ -2,6 +2,9 @@ import asyncio
 import copy
 import json
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 import pytest
 from mas.config import DomainError
@@ -590,6 +593,105 @@ else:
     ]
 
 
+@pytest.mark.parametrize("failure", ["child_running", "file_written"])
+def test_hard_worker_exit_preserves_only_committed_batches(store, tmp_path, failure):
+    runner = build_runner(store, tmp_path)
+    project = runner.project["data"]
+    project.update(
+        delivery_entry="run.py",
+        delivery_outputs=["results/a.csv", "results/b.csv"],
+        execution_config={
+            "batch_timeout": 15,
+            "max_seconds": 60,
+            "batches": [
+                {
+                    "id": "first",
+                    "args": ["a"],
+                    "outputs": ["results/a.csv"],
+                    "evaluations": 2,
+                },
+                {
+                    "id": "second",
+                    "args": ["b"],
+                    "outputs": ["results/b.csv"],
+                    "evaluations": 3,
+                },
+            ],
+        },
+    )
+    runner.update(project_snapshot=project)
+    delay = 4 if failure == "child_running" else 0
+    write_batch(
+        runner.work,
+        {"run.py": f"""import sys, time
+from pathlib import Path
+output = Path('results')
+output.mkdir(exist_ok=True)
+if sys.argv[1] == 'b':
+    assert (output / 'a.csv').is_file()
+    time.sleep({delay})
+(output / (sys.argv[1] + '.csv')).write_text('value\\n1\\n')
+"""},
+    )
+    runner.seal("candidate")
+    worker = """import asyncio, os, sys
+from mas import delivery
+from mas.store import Store
+from mas.engine import Runner
+runner = Runner(Store(sys.argv[1]), sys.argv[2], 'test-worker')
+if sys.argv[3] == 'file_written':
+    original = runner.artifact
+    def write_and_crash(record, path, body):
+        result = original(record, path, body)
+        if path == 'outputs/results/b.csv':
+            os._exit(81)
+        return result
+    runner.artifact = write_and_crash
+asyncio.run(delivery.verify(runner))
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", worker, str(store.path), runner.id, failure],
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    try:
+        if failure == "child_running":
+            for _ in range(400):
+                pending = runner.data().get("delivery_batches", {}).get("pending", {})
+                if pending.get("id") == "second" and pending.get("process"):
+                    process.kill()
+                    break
+                if process.poll() is not None:
+                    pytest.fail("worker exited before fault injection")
+                time.sleep(0.025)
+            else:
+                pytest.fail("second batch did not launch")
+        code = process.wait(timeout=20)
+        assert code == 81 if failure == "file_written" else code != 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+    checkpoint = runner.data()["delivery_batches"]
+    assert list(checkpoint["completed"]) == ["first"]
+    assert checkpoint["pending"]["id"] == "second"
+    if failure == "file_written":
+        assert list(runner.root.glob("artifacts/*/attempt-*/outputs/results/b.csv"))
+    restarted = Store(store.path)
+    with restarted.connect() as db:
+        db.execute("UPDATE jobs SET lease_until=0 WHERE run_id=?", (runner.id,))
+    restarted.recover()
+    recovered = restarted.get(runner.id)["data"]
+    assert recovered["status"] == "interrupted"
+    assert recovered["delivery_batches"]["crash_charged_seconds"] == 15
+    assert recovered["delivery_batches"]["evaluations"] == 5
+    resumed = Runner(restarted, runner.id, "resumed-worker")
+    assert asyncio.run(delivery.verify(resumed))
+    assert [
+        batch["status"] for batch in resumed.data()["delivery_check"]["batches"]
+    ] == ["reused", "passed"]
+    assert resumed.data()["delivery_batches"]["evaluations"] == 8
+
+
 def test_previous_batch_cannot_supply_an_unfinished_batch_output(store, tmp_path):
     runner = build_runner(store, tmp_path)
     runner.project["data"].update(
@@ -698,8 +800,13 @@ def test_node_tools_resume_and_run_the_saved_draft(store, tmp_path, monkeypatch)
             "tests/test_service.py": "import os, unittest\nfrom service import value\nclass Test(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(value, 2)\n  self.assertEqual(os.environ['MYSQL_DATABASE'], 'fixture_schema')\n",
         },
     )
+    runner.update(graph={**runner.data()["graph"], "uses_database": True})
+    monkeypatch.setattr("mas.database.prepare", lambda *_, draft: None)
     monkeypatch.setattr(
-        "mas.database.environment", lambda *_: {"MYSQL_DATABASE": "fixture_schema"}
+        "mas.database.environment",
+        lambda *_, draft: {
+            "MYSQL_DATABASE": "fixture_schema" if draft else "formal_schema"
+        },
     )
     answers = iter(
         [

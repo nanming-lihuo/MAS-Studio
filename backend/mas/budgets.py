@@ -57,6 +57,12 @@ def amend(store, id, values):
             )
             proposed = values[key]
             used = d.get("delivery_batches", {}).get(suffix.removeprefix("max_"), 0)
+            if suffix == "max_seconds":
+                used += (
+                    d.get("delivery_batches", {})
+                    .get("pending", {})
+                    .get("reserved_seconds", 0)
+                )
             if (
                 type(proposed) is not int
                 or not max(1, previous or 0, used) <= proposed <= ceiling
