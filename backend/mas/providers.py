@@ -93,9 +93,16 @@ class Providers:
                 "enabled",
                 "stream",
                 "reasoning_effort",
+                "context_input_tokens",
             )
             if k in data
         }
+        context_limit = data.get("context_input_tokens")
+        if context_limit not in (None, "") and (
+            type(context_limit) is not int or not 4096 <= context_limit <= 2_000_000
+        ):
+            raise DomainError("上下文输入预算须为 4096–2000000 Token")
+        allowed["context_input_tokens"] = context_limit or None
         allowed["base_url"] = allowed["base_url"].rstrip("/")
         allowed["reasoning_effort"] = validate_effort(
             data.get("reasoning_effort") or "auto"

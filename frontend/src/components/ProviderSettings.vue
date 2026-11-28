@@ -249,6 +249,7 @@ onMounted(() => load().catch((e: any) => emit("notice", e.message)));
         优先级：节点单独配置 → 项目配置 →
         供应商默认。已单独指定模型的项目不会随默认模型切换；正在执行的运行保留开始时的配置。
       </p>
+      <label>上下文输入预算（Token）<input v-model.number="form.context_input_tokens" type="number" min="4096" max="2000000" placeholder="默认 16000" :disabled="busy" /></label>
       <div class="check-row">
         <label><input v-model="form.enabled" type="checkbox" />启用此配置</label
         ><label

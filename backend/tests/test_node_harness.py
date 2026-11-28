@@ -123,6 +123,7 @@ def test_old_tool_context_is_replaced_but_recent_results_stay():
             "Task",
             lambda *_: None,
             rounds=5,
+            context_tokens=12000,
             on_tool_result=record_result,
             compact=compact,
         )
