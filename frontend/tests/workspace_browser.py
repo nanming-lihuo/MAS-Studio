@@ -57,7 +57,12 @@ def run_browser(url, storage):
         page.get_by_text("交付实跑与必交产物", exact=True).click()
         page.get_by_label("运行入口").fill("run.py")
         page.get_by_label("必交产物（每行一个相对路径）").fill("result.csv")
-        page.get_by_role("button", name="保存需求").click()
+        with page.expect_response(
+            lambda response: response.request.method == "PUT"
+            and response.url.endswith(ids[0])
+        ) as first_save:
+            page.get_by_role("button", name="保存需求").click()
+        assert first_save.value.ok
         expect(page.get_by_role("button", name="开始运行")).to_be_disabled()
         response = page.request.get(url + "/api/projects/" + ids[0])
         data = response.json()["project"]["data"]

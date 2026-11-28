@@ -252,6 +252,8 @@ def signature(project, graph):
             delivery_entry=project.get("delivery_entry"),
             delivery_outputs=project.get("delivery_outputs"),
         )
+    if project.get("execution_config"):
+        fields["execution_config"] = project["execution_config"]
     for key in ("builtin_skills", "skill_ids"):
         if key in project:
             fields[key] = project[key]

@@ -28,6 +28,10 @@ class LogLimitExceeded(DomainError):
         super().__init__("执行日志超过 2 MB 上限")
 
 
+class ExecutionUnavailable(DomainError):
+    """Execution prerequisites need attention outside the candidate code."""
+
+
 def execution_manifest(work, permitted=(), protected=None):
     """Track files outside tool caches and explicitly designated output paths."""
     entries = {}
@@ -116,11 +120,11 @@ async def read_output(process, callback, secrets):
 async def preflight(executor, mode):
     if mode == "trusted_local":
         if not capabilities().get(executor, {}).get("available"):
-            raise DomainError("缺少所选语言的构建/测试环境")
+            raise ExecutionUnavailable("缺少所选语言的构建/测试环境")
         return
     docker = shutil.which("docker")
     if not docker:
-        raise DomainError(
+        raise ExecutionUnavailable(
             "隔离执行缺少 Docker，请安装启动 Docker Desktop 或明确选择可信本地执行"
         )
     process = await asyncio.create_subprocess_exec(
@@ -136,9 +140,9 @@ async def preflight(executor, mode):
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()
-        raise DomainError("Docker 环境检查超时") from None
+        raise ExecutionUnavailable("Docker 环境检查超时") from None
     if code:
-        raise DomainError(
+        raise ExecutionUnavailable(
             "隔离执行环境待配置：启动 Docker，并提前准备镜像 " + IMAGES[executor]
         )
 
@@ -280,6 +284,7 @@ async def execute(
     program=None,
     protect_workspace=False,
     permitted_outputs=(),
+    working_directory="",
 ):
     await preflight(executor, mode)
     if mode != "trusted_local" and runtime_env:
@@ -287,6 +292,9 @@ async def execute(
             "隔离执行当前禁止联网，MySQL 任务请选择明确授权的可信本地模式"
         )
     work = Path(workspace)
+    cwd = (work / working_directory).resolve()
+    if not cwd.is_relative_to(work.resolve()) or not cwd.is_dir():
+        raise DomainError("执行工作目录不存在或超出工作区")
     env = {
         k: v
         for k, v in os.environ.items()
@@ -352,13 +360,18 @@ async def execute(
             command + ["-Dsurefire.reportNameSuffix=" + report_suffix]
             for command in cmds
         ]
+    if container_name and working_directory:
+        for command in cmds:
+            command[command.index("--workdir") + 1] = (
+                "/workspace/" + cwd.relative_to(work.resolve()).as_posix()
+            )
     before = execution_manifest(work, permitted_outputs) if protect_workspace else {}
     integrity_changes = []
     for command in cmds:
         # Windows .cmd execution is restricted to the resolved npm/mvn executable and fixed arguments.
         process = await asyncio.create_subprocess_exec(
             *command,
-            cwd=work,
+            cwd=cwd,
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,

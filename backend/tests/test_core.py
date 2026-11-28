@@ -12,6 +12,7 @@ from mas.files import write_batch, workspace_hash, retrieve
 from mas.executors import execute
 from mas.engine import Runner
 from mas import delivery, executors
+from mas.budgets import amend
 from mas.providers import ProviderFailure
 
 
@@ -512,6 +513,127 @@ def test_delivery_archives_partial_logs(store, tmp_path, monkeypatch, reason):
     assert "READY" in log and "partial output" in log
     assert not evidence["passed"]
     assert bool(evidence.get("log_truncated")) is (reason == "limit")
+
+
+def test_batch_budget_resume_and_verified_sources(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(
+        delivery_entry="experiments/run.py",
+        delivery_outputs=["results/data.csv", "results/figure.svg"],
+        execution_config={
+            "cwd": "experiments",
+            "dependencies": ["experiments/config.json"],
+            "max_evaluations": 3,
+            "batches": [
+                {
+                    "id": "data",
+                    "args": ["data"],
+                    "outputs": ["results/data.csv"],
+                    "evaluations": 3,
+                },
+                {
+                    "id": "plot",
+                    "args": ["plot"],
+                    "outputs": ["results/figure.svg"],
+                    "evaluations": 1,
+                },
+            ],
+            "output_checks": {
+                "results/data.csv": {
+                    "group_by": ["group"],
+                    "groups": 2,
+                    "min_rows": 2,
+                    "finite": ["value"],
+                    "mean": {"value": 2},
+                },
+                "results/figure.svg": {"source_files": ["results/data.csv"]},
+            },
+        },
+    )
+    runner.update(project_snapshot=runner.project["data"])
+    write_batch(
+        runner.work,
+        {
+            "experiments/config.json": "{}",
+            "experiments/run.py": """from pathlib import Path
+import sys
+assert Path('config.json').is_file()
+results = Path('../results')
+results.mkdir(exist_ok=True)
+if sys.argv[1] == 'data':
+    (results / 'data.csv').write_text('group,value\\na,1\\nb,3\\n')
+else:
+    assert (results / 'data.csv').is_file()
+    (results / 'figure.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+""",
+        },
+    )
+    runner.seal("candidate")
+    assert not asyncio.run(delivery.verify(runner))
+    first = runner.data()["delivery_check"]
+    assert first["blocking"] == "experiment_budget"
+    assert first["outputs"][0]["validation"] == {
+        "rows": 2,
+        "groups": 2,
+        "mean": {"value": 2.0},
+    }
+    amend(store, runner.id, {"delivery_max_evaluations": 4})
+    assert asyncio.run(delivery.verify(runner))
+    result = runner.data()["delivery_check"]
+    assert [batch["status"] for batch in result["batches"]] == ["reused", "passed"]
+    assert len(result["commands"]) == 1
+    assert result["outputs"][0]["artifact"] == first["outputs"][0]["artifact"]
+    assert result["outputs"][1]["sources"] == [
+        {"path": "results/data.csv", "sha256": result["outputs"][0]["sha256"]}
+    ]
+
+
+def test_node_tools_resume_and_run_the_saved_draft(store, tmp_path, monkeypatch):
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(
+            n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+        )
+    )
+    write_batch(
+        runner.work,
+        {
+            "service.py": "value = 1\n",
+            "tests/test_service.py": "import os, unittest\nfrom service import value\nclass Test(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(value, 2)\n  self.assertEqual(os.environ['MYSQL_DATABASE'], 'fixture_schema')\n",
+        },
+    )
+    monkeypatch.setattr(
+        "mas.database.environment", lambda *_: {"MYSQL_DATABASE": "fixture_schema"}
+    )
+    answers = iter(
+        [
+            {"read": [{"ref": "file:service.py"}]},
+            {
+                "draft": {
+                    "action": "edit",
+                    "replace": [{"path": "service.py", "old": "1", "new": "2"}],
+                }
+            },
+            asyncio.CancelledError(),
+            {"draft": {"action": "run", "check": "regression"}},
+            {"use_checkpoint": True, "files": {}, "summary": "ok"},
+        ]
+    )
+
+    async def generate(*args, **kwargs):
+        answer = next(answers)
+        if isinstance(answer, BaseException):
+            raise answer
+        return {"text": json.dumps(answer), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(Runner.model(runner, record, "fixture", "task"))
+    assert (runner.work / "service.py").read_text() == "value = 1\n"
+    assert store.get(record["id"])["data"]["draft_checkpoint"]["revision"] == 1
+    result = asyncio.run(Runner.model(runner, record, "fixture", "task"))
+    assert result["files"] == {"service.py": "value = 2\n"}
+    assert store.get(record["id"])["data"]["development_checks"][-1]["passed"]
 
 
 def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp_path):

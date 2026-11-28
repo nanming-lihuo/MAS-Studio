@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from .config import ROOT, DATA, DEMO, PORT, VERSION, DomainError
 from .delivery import validate_delivery
+from .run_config import ExecutionConfig, validate_config
 from .store import Store, uid, now
 from .security import safe_path, digest, redact
 from .providers import Providers, public, json_output
@@ -216,6 +217,8 @@ async def bootstrap():
 
 
 class Budget(BaseModel):
+    max_node_steps: int = Field(default=10, ge=2, le=30)
+    max_node_checks: int = Field(default=6, ge=1, le=20)
     max_resource_chars: int = Field(default=48000, ge=4000, le=160000)
     max_resource_rounds: int = Field(default=4, ge=1, le=12)
     concurrency: int = Field(default=2, ge=1, le=16)
@@ -236,6 +239,7 @@ class ProjectInput(BaseModel):
     profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
     delivery_entry: str = Field(default="", max_length=500)
     delivery_outputs: list[str] = Field(default_factory=list, max_length=30)
+    execution_config: ExecutionConfig | None = None
     provider_id: str = ""
     model: str = ""
     reasoning_effort: str = Field(
@@ -334,6 +338,7 @@ async def create_project(body: ProjectInput):
         else DATA / "projects" / id
     )
     validate_delivery(base, body.delivery_entry, body.delivery_outputs, body.executor)
+    validate_config(base, data)
     if base.exists() and any(base.iterdir()):
         raise DomainError("输出目录须为空；已有项目请通过源项目导入创建副本")
     if body.source_directory:
@@ -465,6 +470,7 @@ async def update_project(id: str, body: ProjectInput):
     validate_delivery(
         root_for(p), body.delivery_entry, body.delivery_outputs, body.executor
     )
+    validate_config(root_for(p), body.model_dump())
     store.create("project_revision", p["data"], project_id=id, parent_id=id)
     data = {
         **p["data"],
@@ -658,6 +664,7 @@ async def start_run(id: str, body: RunInput):
     validate_delivery(
         root, d.get("delivery_entry", ""), d.get("delivery_outputs", []), d["executor"]
     )
+    validate_config(root, d)
     if d["profile"] == "patch" and not text_files(root / "workspace"):
         raise DomainError("小修复流程需要先导入已有源码或继承已交付版本")
     provider = store.get(d["provider_id"], "provider")["data"]
@@ -1407,8 +1414,17 @@ async def files(id: str):
     root = root_for(p)
     items = []
     describe = navigation(store, p)
-    for path in text_files(root):
-        relative = path.relative_to(root).as_posix()
+    downloads = {
+        item["artifact"]: item
+        for item in project_delivery_outputs(id)
+        if item.get("download")
+    }
+    entries = {path.relative_to(root).as_posix(): path for path in text_files(root)}
+    for name in downloads:
+        path = safe_path(root, name)
+        if path.is_file():
+            entries[name] = path
+    for relative, path in sorted(entries.items()):
         if "/snapshots/" in relative or relative.startswith("versions/"):
             continue
         items.append(
@@ -1417,6 +1433,7 @@ async def files(id: str):
                 "name": path.name,
                 "size": path.stat().st_size,
                 "editable": relative.startswith("workspace/"),
+                "download": relative in downloads,
                 **describe(relative),
             }
         )
@@ -1497,14 +1514,46 @@ async def asset(id: str, path: str):
     )
 
 
+@app.get("/api/projects/{id}/delivery-file")
+async def download_delivery_file(id: str, path: str):
+    p = project(id)
+    parts = Path(path).parts
+    if (
+        len(parts) < 7
+        or parts[0] != "runs"
+        or parts[2] != "artifacts"
+        or parts[5] != "outputs"
+    ):
+        raise DomainError("交付产物不存在", 404)
+    run = store.get(parts[1], "run")
+    if run["project_id"] != id:
+        raise DomainError("交付产物不存在", 404)
+    target = safe_path(root_for(p), path)
+    if not target.is_file():
+        raise DomainError("交付产物不存在", 404)
+    return FileResponse(
+        target, filename=target.name, media_type="application/octet-stream"
+    )
+
+
 @app.get("/api/projects/{id}/export")
 async def export(id: str):
     p = project(id)
-    payload = export_project(root_for(p))
+    payload = export_project(
+        root_for(p), (item["artifact"] for item in project_delivery_outputs(id))
+    )
     return Response(
         payload,
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="mas-project.zip"'},
+    )
+
+
+def project_delivery_outputs(id):
+    return (
+        item
+        for run in store.list("run", project_id=id, limit=1000)
+        for item in run["data"].get("delivery_check", {}).get("outputs", [])
     )
 
 
