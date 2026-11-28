@@ -1163,6 +1163,54 @@ def test_waiting_run_requires_an_answer_before_requeue(client, monkeypatch):
     assert module.store.get(node["id"])["data"]["status"] == "pending"
 
 
+@pytest.mark.parametrize("numbered", [False, True])
+def test_reply_attachments_resume_waiting_node(client, monkeypatch, tmp_path, numbered):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    monkeypatch.setattr(module.attachments, "DATA", tmp_path)
+    project = module.store.create("project", {"name": "Fixture"})
+    other = module.store.create("project", {"name": "Other"})
+    run = module.store.create(
+        "run", {"status": "needs_input"}, project_id=project["id"]
+    )
+    request = {"question": "Which definition?"}
+    if numbered:
+        request["id"] = "fixture-question"
+    node = module.store.create(
+        "node",
+        {"status": "needs_input", "decision_request": request},
+        parent_id=run["id"],
+    )
+
+    def reply(project_id):
+        attachment = (
+            client.post(
+                "/api/assistant/attachments",
+                params={"project_id": project_id},
+                files={"file": ("evidence.md", b"evidence goes here")},
+            )
+            .raise_for_status()
+            .json()
+        )
+        ids = [attachment["id"]]
+        payload = (
+            {"answers": {request["id"]: {"attachment_ids": ids}}}
+            if numbered
+            else {"attachment_ids": ids}
+        )
+        result = client.post(
+            f"/api/runs/{run['id']}/control", json={"action": "resume", **payload}
+        )
+        return result, ids
+
+    assert reply(other["id"])[0].status_code == 403
+    assert module.store.get(node["id"])["data"]["status"] == "needs_input"
+    result, ids = reply(project["id"])
+    data = result.raise_for_status().json()["data"]
+    assert data["status"] == "queued" and data["input_revision"] == 1
+    assert data["confirmed_decisions"][0]["attachment_ids"] == ids
+    assert module.store.get(node["id"])["data"]["status"] == "pending"
+
+
 @pytest.mark.parametrize("mode", ["records", "files"])
 def test_purge_trash_respects_file_mode_and_exact_confirmation(client, tmp_path, mode):
     root = tmp_path / "project-output"

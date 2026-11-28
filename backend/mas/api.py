@@ -817,8 +817,18 @@ async def control(id: str, body: dict):
             for node in store.list("node", parent_id=id, limit=1000)
         ):
             raise DomainError("请在运行界面分别答复有编号的节点问题", 409)
-        if needs_resume_instruction(run["data"]) and not instruction:
-            raise DomainError("请先补充待确认事项，再继续运行", 409)
+        reply_files = []
+        if "attachment_ids" in body:
+            if not awaiting_input:
+                raise DomainError("只有等待答复的运行可以接收回复附件", 409)
+            reply_files = [
+                record["id"]
+                for record in attachments.resolve(
+                    store, body["attachment_ids"], scope_for(store, run["project_id"])
+                )
+            ]
+        if needs_resume_instruction(run["data"]) and not (instruction or reply_files):
+            raise DomainError("请先补充答复或附件，再继续运行", 409)
         updates = {
             "pause_requested": False,
             "cancel_requested": False,
@@ -826,18 +836,33 @@ async def control(id: str, body: dict):
         }
         if awaiting_input:
             updates["input_revision"] = run["data"].get("input_revision", 0) + 1
-            if instruction:
-                questions = [
-                    node["data"]["decision_request"]["question"]
+            if instruction or reply_files:
+                waiting_nodes = [
+                    node
                     for node in store.list("node", parent_id=id, limit=1000)
                     if node["data"].get("status") == "needs_input"
                     and not node["data"].get("member_of")
-                    and node["data"].get("decision_request")
                 ]
-                if questions:
+                questions = [
+                    node["data"]["decision_request"]["question"]
+                    for node in waiting_nodes
+                    if node["data"].get("decision_request")
+                ]
+                if questions or reply_files:
                     updates["confirmed_decisions"] = [
                         *run["data"].get("confirmed_decisions", []),
-                        {"questions": questions, "answer": instruction},
+                        {
+                            "questions": questions,
+                            "answer": instruction,
+                            **(
+                                {
+                                    "attachment_ids": reply_files,
+                                    "node_ids": [node["id"] for node in waiting_nodes],
+                                }
+                                if reply_files
+                                else {}
+                            ),
+                        },
                     ]
         requeue = run["data"]["status"] not in ACTIVE
         if run["data"]["status"] == "paused":

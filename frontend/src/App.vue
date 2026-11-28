@@ -81,12 +81,14 @@ import ProviderSettings from "./components/ProviderSettings.vue";
 import ModelActivity from "./components/ModelActivity.vue";
 import LiveCallPreview from "./components/LiveCallPreview.vue";
 import PublicSearchPermission from "./components/PublicSearchPermission.vue";
+import ReplyAttachments from "./components/ReplyAttachments.vue";
 import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
 import { latestRequest, projectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import type {
+  ReplyAttachment,
   DeliveryCheck,
   RuntimeBudgetDraft,
   ProjectDraft,
@@ -315,15 +317,31 @@ const pendingDecisions = computed(() =>
     }),
 );
 const decisionReplies = ref<Record<string, string>>({});
+const decisionFiles = ref<Record<string, ReplyAttachment[]>>({});
+const legacyReplyFiles = ref<ReplyAttachment[]>([]);
+const uploadingReply = ref(false);
+watch(() => run.value?.run.id, () => {
+  instruction.value = "";
+  decisionReplies.value = {};
+  decisionFiles.value = {};
+  legacyReplyFiles.value = [];
+});
 const numberedDecisions = computed(() => pendingDecisions.value.filter((item) => item.id));
 const awaitingInput = computed(() =>
   (currentStatus.value === "needs_input" && deliveryCheck.value?.blocking !== "experiment_budget") ||
   (currentStatus.value === "running" && numberedDecisions.value.length > 0),
 );
-const submittedReplies = computed(() => Object.fromEntries(numberedDecisions.value.flatMap(({ id }) => {
-  const answer = decisionReplies.value[id!]?.trim();
-  return answer ? [[id!, answer]] : [];
-})));
+const submittedReplies = computed(() => {
+  const replies: Record<string, string | { answer: string; attachment_ids: string[] }> = {};
+  for (const { id, permission } of numberedDecisions.value) {
+    if (!id) continue;
+    const answer = decisionReplies.value[id]?.trim() ?? "";
+    const attachment_ids = permission ? [] : (decisionFiles.value[id] ?? []).map((file) => file.id);
+    if (attachment_ids.length) replies[id] = { answer, attachment_ids };
+    else if (answer) replies[id] = answer;
+  }
+  return replies;
+});
 const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
 watch(runningStages, (stages) => {
   const stage = stages.find(
@@ -927,6 +945,7 @@ async function start() {
   });
 }
 async function control(action: string) {
+  if (action === "resume" && uploadingReply.value) return;
   await task("运行控制", async () => {
     const id = run.value!.run.id;
     const humanReply = action === "resume" && awaitingInput.value;
@@ -935,11 +954,16 @@ async function control(action: string) {
       instruction: instruction.value,
       node_id: stageRun.value?.id,
       ...(action === "resume" && numberedDecisions.value.length ? { answers: submittedReplies.value } : {}),
+      ...(humanReply && !numberedDecisions.value.length && legacyReplyFiles.value.length
+        ? { attachment_ids: legacyReplyFiles.value.map((file) => file.id) }
+        : {}),
     });
     if (run.value?.run.id !== id) return;
     modal.value = "";
     instruction.value = "";
     decisionReplies.value = {};
+    decisionFiles.value = {};
+    legacyReplyFiles.value = [];
     if (action === "resume") {
       if (result.version >= run.value.run.version)
         run.value = { ...run.value, run: result };
@@ -3230,15 +3254,20 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 <template v-else>{{ option }}</template>
               </li>
             </ul>
-            <label v-if="decision.id && !decision.permission">答复<textarea v-model="decisionReplies[decision.id]" rows="3" /></label>
+            <ReplyAttachments v-if="decision.id && !decision.permission && project"
+              :key="`${run?.run.id}:${decision.id}`" :project-id="project.id" :disabled="!!busy || uploadingReply"
+              :model-value="decisionFiles[decision.id] ?? []"
+              @update:model-value="decisionFiles[decision.id!] = $event" @uploading="uploadingReply = $event">
+              <label>答复<textarea v-model="decisionReplies[decision.id]" rows="3" /></label>
+            </ReplyAttachments>
           </section>
-          <label v-if="!numberedDecisions.length"
-            >{{
-              awaitingInput
-                ? "待确认事项的答复（必填）"
-                : "本次追加指令（可选）"
-            }}<textarea v-model="instruction" rows="5" /></label
-        ></template>
+          <ReplyAttachments v-if="!numberedDecisions.length && awaitingInput && project"
+            :key="run?.run.id" v-model="legacyReplyFiles" :project-id="project.id"
+            :disabled="!!busy || uploadingReply" @uploading="uploadingReply = $event">
+            <label>待确认事项的答复<textarea v-model="instruction" rows="5" /></label>
+          </ReplyAttachments>
+          <label v-else-if="!numberedDecisions.length">本次追加指令（可选）<textarea v-model="instruction" rows="5" /></label>
+        </template>
         <template v-if="modal === 'interrupt'"
           ><p>
             将停止当前节点的模型请求或测试进程，保留已接收的部分输出。已发送到供应商的请求可能仍计费。检查上下文后可追加指令并恢复。
@@ -3543,7 +3572,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         ><button
           v-if="modal === 'resume'"
           class="primary"
-          :disabled="!!busy || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim()))"
+          :disabled="!!busy || uploadingReply || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim() && !legacyReplyFiles.length))"
           @click="control('resume')"
         >
           {{ awaitingInput ? "提交答复" : "继续运行" }}</button

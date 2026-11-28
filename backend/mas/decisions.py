@@ -2,6 +2,7 @@
 
 import json
 
+from . import attachments, workspaces
 from .config import DomainError
 from .store import now
 
@@ -9,12 +10,23 @@ from .store import now
 def answer(store, run_id, replies):
     if not isinstance(replies, dict) or not replies or len(replies) > 32:
         raise DomainError("请至少回答一个待确认问题")
-    if any(
-        not isinstance(value, str) or not 0 < len(value.strip()) <= 10000
-        for value in replies.values()
-    ):
-        raise DomainError("每条答复须为 1–10000 个字符")
-    replies = {key: value.strip() for key, value in replies.items()}
+    normalized = {}
+    for key, value in replies.items():
+        if isinstance(value, str):
+            value = {"answer": value}
+        if not isinstance(value, dict) or not isinstance(value.get("answer", ""), str):
+            raise DomainError("答复格式无效")
+        text = value.get("answer", "").strip()
+        ids = value.get("attachment_ids", [])
+        if (
+            not isinstance(ids, list)
+            or len(ids) > 6
+            or any(not isinstance(id, str) for id in ids)
+        ):
+            raise DomainError("每条答复最多 6 份有效附件")
+        if len(text) > 10000 or (not text and not ids):
+            raise DomainError("请填写不超过 10000 字符的答复或添加附件")
+        normalized[key] = (text, list(dict.fromkeys(ids)))
     with store.connect(transaction=True) as db:
         row = db.execute(
             "SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)
@@ -24,8 +36,12 @@ def answer(store, run_id, replies):
         run = store.decode(row)
         data = run["data"]
         confirmed = data.setdefault("confirmed_decisions", [])
-        previous = {item["id"]: item["answer"] for item in confirmed if "id" in item}
-        if all(previous.get(key) == value for key, value in replies.items()):
+        previous = {
+            item["id"]: (item["answer"], item.get("attachment_ids", []))
+            for item in confirmed
+            if "id" in item
+        }
+        if all(previous.get(key) == value for key, value in normalized.items()):
             return run
         if (
             data.get("archived_at")
@@ -53,7 +69,7 @@ def answer(store, run_id, replies):
             if not node["data"].get("member_of")
             and (node["data"].get("decision_request") or {}).get("id")
         }
-        for key, value in replies.items():
+        for key, value in normalized.items():
             if previous.get(key) == value:
                 continue
             if key not in pending:
@@ -61,15 +77,20 @@ def answer(store, run_id, replies):
             node = pending[key]
             request = node["data"]["decision_request"]
             permission = request.get("permission")
-            if permission and value not in request["options"]:
+            text, ids = value
+            if permission and (text not in request["options"] or ids):
                 raise DomainError("权限请求需要明确选择允许或拒绝")
+            if ids:
+                scope = workspaces.family(store, run["project_id"])["id"]
+                attachments.resolve(store, ids, scope)
             receipt = {
                 "id": key,
                 "node_id": node["id"],
                 "attempt": node["data"].get("attempt"),
                 "question": request["question"],
-                "answer": value,
+                "answer": text,
                 "sources": request.get("sources", []),
+                **({"attachment_ids": ids} if ids else {}),
                 **({"permission": permission} if permission else {}),
             }
             confirmed.append(receipt)
