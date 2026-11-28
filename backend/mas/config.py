@@ -4,7 +4,6 @@ import os
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("MAS_DATA_DIR", ROOT / "data")).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
-DEMO = ROOT.parent / "mas-demo"
 PORT = int(os.environ.get("MAS_PORT", "8877"))
 VERSION = "1.0.0"
 
