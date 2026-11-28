@@ -27,7 +27,7 @@ from .providers import Providers, ProviderFailure, json_output
 from .prompts import BASE, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
-from .executors import execute
+from .executors import ExecutionLog, LogLimitExceeded, execute
 from . import acceptance, database, delivery
 from .catalog import run_evidence, write_report_index
 from .resources import Resources
@@ -632,7 +632,9 @@ class Runner:
             if owned and path not in owned:
                 raise DomainError("实现者越过 declared owned_files")
 
-    async def check_development_draft(self, record, request, *, checkpoint=False):
+    async def check_development_draft(
+        self, record, request, *, checkpoint=False, on_result=None
+    ):
         current = self.store.get(record["id"])["data"]
         attempt = current.get("attempt", 0)
         checks = current.get("development_checks", [])
@@ -656,6 +658,16 @@ class Runner:
         program = None
         config = config_for(self.project["data"])
         result = {"attempt": attempt, "action": action, "passed": False}
+        runtime_env = database.environment(self.store, self.id)
+        secrets = [*self.providers.secrets(), runtime_env.get("MYSQL_PASSWORD", "")]
+        output = ExecutionLog(self.root, secrets)
+        interrupted = False
+        command_started = False
+
+        def started(command):
+            nonlocal command_started
+            command_started = True
+
         try:
             self.validate_implementation_files(current["definition"], files)
             if action == "syntax":
@@ -692,7 +704,9 @@ class Runner:
                     data["execution_mode"],
                     min(60, data["budget"]["test_timeout"]),
                     program=program,
-                    runtime_env=database.environment(self.store, self.id),
+                    runtime_env=runtime_env,
+                    on_output=output.capture,
+                    on_command=started,
                     protect_workspace=action != "syntax",
                     permitted_outputs=(
                         self.project["data"].get("delivery_outputs", [])
@@ -703,14 +717,25 @@ class Runner:
                 )
                 log = executed.pop("log")
                 result.update(executed)
-                result["log"] = self.artifact(
-                    record,
-                    f"logs/development-check-{count + 1}.txt",
-                    log.encode("utf-8"),
-                )
-                result["excerpt"] = log[-6000:]
+                # The executor appends integrity failures after stdout capture.
+                if executed.get("integrity_changes"):
+                    output.capture("\n" + log.rsplit("\n", 1)[-1])
+        except asyncio.CancelledError:
+            interrupted = True
+            result["error"] = "草稿自检已中断"
+        except LogLimitExceeded as exc:
+            result.update(error=str(exc), log_truncated=True)
         except (DomainError, OSError, asyncio.TimeoutError) as exc:
             result["error"] = str(exc) or "草稿自检超时"
+        finally:
+            payload = output.finish()
+        if command_started or payload:
+            result["log"] = self.artifact(
+                record, f"logs/development-check-{count + 1}.txt", payload
+            )
+            result["excerpt"] = payload[-6000:].decode("utf-8", errors="replace")
+        if output.truncated:
+            result["log_truncated"] = True
         self.store.patch(
             record["id"],
             {
@@ -726,6 +751,10 @@ class Runner:
             record["id"],
             action=action,
         )
+        if on_result:
+            on_result(result)
+        if interrupted:
+            raise asyncio.CancelledError
         return result
 
     async def team(self, record, prompt):

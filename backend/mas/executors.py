@@ -11,6 +11,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryFile
 from .config import DomainError
 from .security import redact
 from .files import IGNORE
@@ -21,6 +22,29 @@ IMAGES = {
     "java": os.environ.get("MAS_DOCKER_JAVA_IMAGE", "maven:3.9-eclipse-temurin-21"),
 }
 LOG_LIMIT = 2_000_000
+
+
+class ExecutionLog:
+    def __init__(self, directory, secrets=()):
+        self.file = TemporaryFile(dir=directory)
+        self.secrets = secrets
+        self.truncated = False
+
+    def capture(self, text):
+        clean = redact(text, self.secrets)
+        data = clean.encode("utf-8")
+        remaining = LOG_LIMIT - self.file.tell()
+        if len(data) > remaining:
+            self.truncated = True
+            data = data[:remaining].decode("utf-8", errors="ignore").encode("utf-8")
+        self.file.write(data)
+        self.file.flush()
+        return clean
+
+    def finish(self):
+        with self.file:
+            self.file.seek(0)
+            return self.file.read()
 
 
 class LogLimitExceeded(DomainError):

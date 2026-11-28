@@ -9,10 +9,16 @@ import os
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory
 
 from . import database
-from .executors import LOG_LIMIT, ExecutionUnavailable, LogLimitExceeded, execute
+from .executors import (
+    LOG_LIMIT,
+    ExecutionLog,
+    ExecutionUnavailable,
+    LogLimitExceeded,
+    execute,
+)
 from .store import now
 from .config import DomainError
 from .files import IGNORE, TEXT_EXTS, copy_text, root_for
@@ -172,6 +178,7 @@ async def run_batches(
     identity = digest(
         json.dumps(
             [
+                "fresh-batch-outputs-v1",
                 data.get("candidate_bytes_hash", data["candidate_version"]),
                 config.model_dump(),
                 project["delivery_entry"],
@@ -210,6 +217,17 @@ async def run_batches(
             evidence["outputs"].extend(cached)
             evidence["batches"].append({"id": batch.id, "status": "reused"})
             continue
+        existing = [
+            path
+            for path in batch.outputs
+            if (scratch / path).exists() or (scratch / path).is_symlink()
+        ]
+        if existing:
+            evidence["batches"].append({"id": batch.id, "status": "failed"})
+            evidence["premature_outputs"] = existing
+            raise DomainError(
+                f"批次 {batch.id} 启动前已存在其专属成果：" + "、".join(existing)
+            )
         timeout = (
             config.batch_timeout
             if project.get("execution_config")
@@ -339,17 +357,10 @@ async def verify(runner):
     runtime_env = database.environment(runner.store, runner.id)
     secrets = [*runner.providers.secrets(), runtime_env.get("MYSQL_PASSWORD", "")]
     interrupted = False
-    output = TemporaryFile(dir=runner.root)
+    output = ExecutionLog(runner.root, secrets)
 
     def capture(text):
-        text = redact(text, secrets)
-        chunk = text.encode("utf-8")
-        remaining = LOG_LIMIT - output.tell()
-        if len(chunk) > remaining:
-            evidence["log_truncated"] = True
-            chunk = chunk[:remaining].decode("utf-8", errors="ignore").encode("utf-8")
-        output.write(chunk)
-        output.flush()
+        text = output.capture(text)
         runner.event("test.output", text[-2000:], record["id"])
 
     def started(command):
@@ -416,12 +427,13 @@ async def verify(runner):
     except (DomainError, OSError) as exc:
         evidence["error"] = str(exc) or "交付入口运行超时"
     finally:
-        with output:
-            if evidence.get("commands"):
-                output.seek(0)
-                evidence["log"] = runner.artifact(
-                    record, "logs/delivery-execution.txt", output.read()
-                )
+        payload = output.finish()
+        if output.truncated:
+            evidence["log_truncated"] = True
+        if evidence.get("commands"):
+            evidence["log"] = runner.artifact(
+                record, "logs/delivery-execution.txt", payload
+            )
         runner.update(delivery_check=evidence)
     message = (
         "交付入口运行成功，已归档本次生成的必交产物"

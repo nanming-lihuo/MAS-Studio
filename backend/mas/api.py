@@ -789,7 +789,7 @@ async def control(id: str, body: dict):
             raise DomainError("本项目已有其他活动运行", 409)
         instruction = str(body.get("instruction", "") or "").strip()[:10000]
         awaiting_input = run["data"]["status"] == "needs_input"
-        if awaiting_input and not instruction:
+        if needs_resume_instruction(run["data"]) and not instruction:
             raise DomainError("请先补充待确认事项，再继续运行", 409)
         updates = {
             "pause_requested": False,
@@ -2361,7 +2361,7 @@ async def increase_run_budget(id: str, body: dict):
         raise DomainError("请先将此运行恢复到运行列表", 409)
     if (
         body.get("resume")
-        and run["data"]["status"] == "needs_input"
+        and needs_resume_instruction(run["data"])
         and not str(body.get("instruction") or "").strip()
     ):
         raise DomainError("请先补充待确认事项，可先单独保存预算", 409)
@@ -2375,6 +2375,13 @@ async def increase_run_budget(id: str, body: dict):
             id, {"action": "resume", "instruction": body.get("instruction", "")}
         )
     return store.get(id)
+
+
+def needs_resume_instruction(data):
+    return (
+        data["status"] == "needs_input"
+        and (data.get("delivery_check") or {}).get("blocking") != "experiment_budget"
+    )
 
 
 @app.post("/api/proposals/{id}/revalidate")

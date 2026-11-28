@@ -1,5 +1,8 @@
 """Browser regression with a fresh storage directory and no model calls."""
 
+import base64
+import hashlib
+import json
 import os
 from pathlib import Path
 import socket
@@ -57,6 +60,22 @@ def run_browser(url, storage):
         page.get_by_text("交付实跑与必交产物", exact=True).click()
         page.get_by_label("运行入口").fill("run.py")
         page.get_by_label("必交产物（每行一个相对路径）").fill("result.csv")
+        page.get_by_text("运行环境、批次和成果校验", exact=True).click()
+        config_field = page.get_by_label("运行配置 JSON")
+        config_field.fill('{"max_seconds":')
+        config_field.press("Tab")
+        expect(page.get_by_text("请输入有效的配置对象。")).to_be_visible()
+        expect(page.get_by_role("button", name="保存需求")).to_be_disabled()
+        config_field.fill('{"batch_timeout":0}')
+        config_field.press("Tab")
+        with page.expect_response(
+            lambda r: r.request.method == "PUT" and r.url.endswith(ids[0])
+        ) as invalid:
+            page.get_by_role("button", name="保存需求").click()
+        assert invalid.value.status == 422
+        valid_config = {"max_seconds": 60, "max_evaluations": 100, "args": ["甲配置"]}
+        config_field.fill(json.dumps(valid_config, ensure_ascii=False))
+        config_field.press("Tab")
         with page.expect_response(
             lambda response: response.request.method == "PUT"
             and response.url.endswith(ids[0])
@@ -70,6 +89,10 @@ def run_browser(url, storage):
             "result.csv"
         ]
         assert not response.json()["graph"]["data"]["approved"]
+        assert all(
+            data["execution_config"][key] == value
+            for key, value in valid_config.items()
+        )
 
         expect(page.get_by_role("button", name="保存需求")).to_be_enabled()
         page.get_by_label("任务需求").fill("甲项目尚未保存的独立需求")
@@ -80,6 +103,7 @@ def run_browser(url, storage):
             "为工作区乙完成修改并保留回归测试"
         )
         expect(page.get_by_label("文档模式")).to_have_value("standard")
+        expect(config_field).to_have_value("")
         with page.expect_response(
             lambda response: response.request.method == "PUT"
             and response.url.endswith(ids[1])
@@ -95,9 +119,11 @@ def run_browser(url, storage):
             "standard",
         )
         assert not saved["delivery_entry"]
+        assert saved["execution_config"] is None
         expect(page.get_by_role("button", name="保存需求")).to_be_enabled()
         page.get_by_role("button", name="工作区甲", exact=False).click()
         expect(page.get_by_label("任务需求")).to_have_value("甲项目尚未保存的独立需求")
+        assert json.loads(config_field.input_value())["args"] == ["甲配置"]
 
         source = Path(data["root"]) / "workspace" / "sample.py"
         source.write_text("VALUE = 1\n", encoding="utf-8")
@@ -174,6 +200,78 @@ def run_browser(url, storage):
         ) as paused:
             page.get_by_role("button", name="暂停", exact=True).click()
         assert paused.value.ok and store.get(runs[0])["data"]["pause_requested"]
+
+        check = {
+            "entry": "run.py",
+            "passed": False,
+            "missing": [],
+            "blocking": "experiment_budget",
+            "outputs": [],
+        }
+        resources = {
+            "chart.png": base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO/aNOsAAAAASUVORK5CYII="
+            ),
+            "large.csv": b"value\n" + b"1\n" * 1_100_000,
+        }
+        for name, content in resources.items():
+            path = f"runs/{runs[0]}/artifacts/fixture/attempt-1/outputs/{name}"
+            target = Path(data["root"]) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            check["outputs"].append(
+                {
+                    "path": name,
+                    "artifact": path,
+                    "bytes": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "download": True,
+                }
+            )
+        store.patch(
+            runs[0],
+            {
+                "status": "needs_input",
+                "project_snapshot": {"execution_config": valid_config},
+                "delivery_batches": {
+                    "completed": {"first": []},
+                    "seconds": 60,
+                    "evaluations": 100,
+                },
+                "delivery_check": check,
+            },
+        )
+        page.reload()
+        expect(selector).to_have_value(runs[0])
+        page.get_by_role("button", name="查看运行诊断").click()
+        for name, content in resources.items():
+            with page.expect_download() as download:
+                page.get_by_role("link", name=f"{name} · 下载").click()
+            assert download.value.suggested_filename == name
+            assert download.value.path().read_bytes() == content
+        page.locator(".modal footer").get_by_role(
+            "button", name="关闭", exact=True
+        ).click()
+        page.get_by_role("button", name="追加运行预算").click()
+        page.get_by_label("实验总时长（秒）").fill("120")
+        page.get_by_label("声明求值总上限").fill("200")
+        expect(page.get_by_label("额度追加后继续执行")).to_be_checked()
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/budget")
+        ) as increased:
+            page.get_by_role("button", name="确认追加预算").click()
+        assert increased.value.ok, increased.value.text()
+        resumed = store.get(runs[0])["data"]
+        assert resumed["status"] == "queued"
+        assert (
+            resumed["delivery_max_seconds"],
+            resumed["delivery_max_evaluations"],
+        ) == (120, 200)
+        assert resumed["delivery_batches"] == {
+            "completed": {"first": []},
+            "seconds": 60,
+            "evaluations": 100,
+        }
         assert not errors, errors
         browser.close()
 

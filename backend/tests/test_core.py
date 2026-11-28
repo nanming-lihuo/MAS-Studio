@@ -13,6 +13,8 @@ from mas.executors import execute
 from mas.engine import Runner
 from mas import delivery, executors
 from mas.budgets import amend
+from mas.node_draft import NodeDraft
+from mas.resources import Resources
 from mas.providers import ProviderFailure
 
 
@@ -586,6 +588,100 @@ else:
     assert result["outputs"][1]["sources"] == [
         {"path": "results/data.csv", "sha256": result["outputs"][0]["sha256"]}
     ]
+
+
+def test_previous_batch_cannot_supply_an_unfinished_batch_output(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(
+        delivery_entry="run.py",
+        delivery_outputs=["results/first.csv", "results/second.csv"],
+        execution_config={
+            "batches": [
+                {"id": "first", "args": ["first"], "outputs": ["results/first.csv"]},
+                {"id": "second", "args": ["noop"], "outputs": ["results/second.csv"]},
+            ]
+        },
+    )
+    write_batch(
+        runner.work,
+        {"run.py": """import sys
+from pathlib import Path
+if sys.argv[1] == 'first':
+    Path('results').mkdir()
+    for name in ('first.csv', 'second.csv'):
+        (Path('results') / name).write_text('value\\n1\\n')
+"""},
+    )
+    runner.seal("candidate")
+    assert not asyncio.run(delivery.verify(runner))
+    evidence = runner.data()["delivery_check"]
+    assert evidence["premature_outputs"] == ["results/second.csv"]
+    assert evidence["exit_codes"] == [0]
+    assert [item["path"] for item in evidence["outputs"]] == ["results/first.csv"]
+    assert list(runner.data()["delivery_batches"]["completed"]) == ["first"]
+    assert not asyncio.run(delivery.verify(runner))
+    assert runner.data()["delivery_check"]["missing"] == ["results/second.csv"]
+
+
+@pytest.mark.parametrize("reason", ["timeout", "limit", "cancel"])
+def test_draft_checkpoint_preserves_failed_command_output(
+    store, tmp_path, monkeypatch, reason
+):
+    runner = build_runner(store, tmp_path)
+    definition = next(
+        node
+        for node in runner.data()["graph"]["nodes"]
+        if node["kind"] == "implementation"
+    )
+    record = runner.new_node(definition)
+    runner.project["data"].update(
+        delivery_entry="run.py", execution_config={"short_args": []}
+    )
+    runner.update(budget={**runner.data()["budget"], "test_timeout": 2})
+    if reason == "limit":
+        monkeypatch.setattr(executors, "LOG_LIMIT", 512)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit(
+        {
+            "files": {
+                "run.py": "import time\nprint('ready', flush=True)\nprint('tail fragment', end='', flush=True)\n"
+                + (
+                    "print('x' * 4096, flush=True)\n"
+                    if reason == "limit"
+                    else "time.sleep(60)\n"
+                )
+            }
+        }
+    )
+
+    async def attempt():
+        ready = asyncio.Event()
+        if reason == "cancel":
+            original = executors.ExecutionLog.capture
+
+            def capture(log, text):
+                if "ready" in text:
+                    ready.set()
+                return original(log, text)
+
+            monkeypatch.setattr(executors.ExecutionLog, "capture", capture)
+        task = asyncio.create_task(draft.tool({"action": "run", "check": "short"}))
+        if reason == "cancel":
+            await asyncio.wait_for(ready.wait(), 5)
+            await asyncio.sleep(0.15)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert not (await task)["passed"]
+
+    asyncio.run(attempt())
+    resources = Resources()
+    resumed = NodeDraft(runner, record, resources)
+    last = resumed.status()["last_check"]
+    assert last["log"]
+    assert bool(last.get("log_truncated")) is (reason == "limit")
+    assert "tail fragment" in resources.items["log:draft"][1]()
 
 
 def test_node_tools_resume_and_run_the_saved_draft(store, tmp_path, monkeypatch):
