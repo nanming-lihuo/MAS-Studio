@@ -24,7 +24,7 @@ MAS Studio 是一个本地多智能体软件开发工作台。输入需求、团
 
 已验证的开发环境为 **Windows、Python 3.10.20、Node.js 22.14.0 和 npm 10.9.2**。后端使用 FastAPI、SQLite 和持久 Worker，前端使用 Vue 3、TypeScript 和 Vite。Windows 上使用当前登录用户的 DPAPI 保存供应商及数据库凭据。
 
-以下命令在仓库根目录的 PowerShell 执行。已有 Conda 环境时可先激活，例如 `conda activate ml_learning`，然后使用该环境的 `python`。
+从 GitHub 下载 ZIP 后解压，或直接克隆仓库。在包含 `backend/` 和 `frontend/` 的仓库根目录打开 PowerShell，执行下列命令。Windows 本机的 `start.cmd` 不随仓库发布。已有 Conda 环境时可先激活，例如 `conda activate ml_learning`，然后使用该环境的 `python`。
 
 ```powershell
 python -m pip install -r backend/requirements.txt
@@ -36,7 +36,7 @@ Set-Location backend
 python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 ```
 
-打开 [MAS Studio 本地工作台](http://127.0.0.1:8877)。FastAPI 会服务已构建的前端，并按需启动后台 Worker。健康检查为 `GET /api/health`。关闭网页后后台可继续运行。重启整个服务前先查看是否有运行中任务。
+保持启动终端打开，然后访问 [MAS Studio 本地工作台](http://127.0.0.1:8877)。FastAPI 会服务已构建的前端，并按需启动后台 Worker。健康检查为 `GET /api/health`。关闭网页后后台可继续运行；要停止 API 服务，在启动终端按 `Ctrl+C`。停止或重启前先查看是否有正在运行的任务。
 
 修改前端时，可保持 API 在 8877，在另一个终端进入 `frontend` 运行 `npm run dev`；Vite 将 API 请求代理至本地后端。默认数据目录是仓库下的 `data/`，也可在启动前设置 `MAS_DATA_DIR` 指向独立目录。
 
@@ -50,7 +50,7 @@ python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 6. **确认并运行。** 在「协作拓扑」用「领航设计拓扑」或自行编辑。检查依赖、角色、模型、执行预算和需要实跑的成果，校验后确认拓扑，再点击「开始运行」。实质配置变更后需要重新确认。
 7. **看结果并继续修改。** 从当前运行打开「查看运行总报告」，在「文档与代码」的报告中心查看项目交付总览。交付后可在同一个项目创建下一开发版本，继承资料、配置和旧回归；零散修改可累积在同一未交付草稿里。
 
-首次演示可选 Python、轻量模式和不依赖数据库的任务。示例需求如下。
+首次演示可选 Python、轻量模式和不依赖数据库的任务，这种任务无需配置 MySQL。示例需求如下。
 
 > 用 Python 标准库实现一个文本统计器。提供 `analyze(text)`，返回字符数、词数和行数。为中文、多行、空串和非法输入提供测试，交付 README、阶段报告与实际回归日志。
 
