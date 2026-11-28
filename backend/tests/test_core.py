@@ -319,10 +319,12 @@ def test_node_decision_blocks_delivery_and_resumes_with_answer(
     assert runner.latest()["requirements"]["data"]["attempt"] == 1
 
 
+@pytest.mark.parametrize("ask_permission", [False, True])
 def test_public_reference_can_be_confirmed_and_reach_downstream(
-    store, tmp_path, monkeypatch
+    store, tmp_path, monkeypatch, ask_permission
 ):
     from mas.decisions import answer
+    from mas.public_search import ALLOW_ONCE
 
     class ResearchRunner(FixtureRunner):
         async def model(self, record, system, prompt):
@@ -365,8 +367,16 @@ def test_public_reference_can_be_confirmed_and_reach_downstream(
 
     runner = build_runner(store, tmp_path, ResearchRunner)
     runner.project["data"]["allow_public_search"] = True
+    if ask_permission:
+        runner.project["data"]["public_search_permission"] = "ask"
+        monkeypatch.setenv("MAS_TAVILY_API_KEY", "fixture-search-key")
     replies = iter(
         [
+            *(
+                [{"web_search": "Levy benchmark function SFU"}]
+                if ask_permission
+                else []
+            ),
             {"web_search": "Levy benchmark function SFU"},
             {
                 "status": "needs_input",
@@ -381,7 +391,10 @@ def test_public_reference_can_be_confirmed_and_reach_downstream(
     async def generate(*args, **kwargs):
         return {"text": json.dumps(next(replies)), "call_id": "fixture"}
 
+    sent = []
+
     async def search(query, secrets):
+        sent.append(query)
         return {
             "query": query,
             "sources": [
@@ -399,6 +412,19 @@ def test_public_reference_can_be_confirmed_and_reach_downstream(
     asyncio.run(runner.run_job())
     assert runner.data()["status"] == "needs_input"
     decision = runner.latest()["requirements"]["data"]["decision_request"]
+    if ask_permission:
+        assert (
+            sent == []
+            and decision["permission"]["query"] == "Levy benchmark function SFU"
+        )
+        with pytest.raises(DomainError):
+            answer(store, runner.id, {decision["id"]: "allow every action"})
+        answer(store, runner.id, {decision["id"]: ALLOW_ONCE})
+        asyncio.run(runner.run_job())
+        assert runner.data()["status"] == "needs_input"
+        decision = runner.latest()["requirements"]["data"]["decision_request"]
+        assert sent == ["Levy benchmark function SFU"]
+        assert "permission" not in decision
     assert [source["id"] for source in decision["sources"]] == ["source:valid"]
     answer(store, runner.id, {decision["id"]: "Use the SFU definition"})
     asyncio.run(runner.run_job())

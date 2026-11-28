@@ -51,13 +51,27 @@ def root_for(project):
     return Path(project["data"]["root"]).resolve()
 
 
-def text_files(root):
+def text_files(root, *, omit_root_dirs=()):
     root = Path(root)
     if not root.exists():
         return []
+    paths = (
+        (
+            p
+            for entry in root.iterdir()
+            if entry.name not in omit_root_dirs
+            for p in (
+                entry.rglob("*")
+                if entry.is_dir() and not entry.is_symlink()
+                else (entry,)
+            )
+        )
+        if omit_root_dirs
+        else root.rglob("*")
+    )
     return [
         p
-        for p in sorted(root.rglob("*"))
+        for p in sorted(paths)
         if p.is_file()
         and not any(x in IGNORE or x.startswith(".") for x in p.relative_to(root).parts)
         and p.suffix.lower() in TEXT_EXTS
@@ -151,12 +165,14 @@ def validate_files(files):
         raise DomainError("角色必须返回非空 files 映射，单次最多 100 个文件")
     for name, content in files.items():
         safe_path(DATA, name)
-        if (
-            Path(name).suffix.lower() not in TEXT_EXTS
-            or not isinstance(content, str)
-            or len(content) > 500000
-        ):
-            raise DomainError("文件类型、内容或长度不符合约束")
+        if Path(name).suffix.lower() not in TEXT_EXTS:
+            raise DomainError(
+                f"files 中的 `{name}` 不是受支持的文件路径。summary、required_unread 等字段须与 files 同级"
+            )
+        if not isinstance(content, str):
+            raise DomainError(f"`{name}` 的内容须为字符串")
+        if len(content) > 500000:
+            raise DomainError(f"`{name}` 超过单文件 500000 字符上限")
         if any(segment in IGNORE for segment in Path(name).parts):
             raise DomainError("不允许提交依赖缓存或构建目录")
 

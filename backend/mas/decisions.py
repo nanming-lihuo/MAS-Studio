@@ -27,8 +27,13 @@ def answer(store, run_id, replies):
         previous = {item["id"]: item["answer"] for item in confirmed if "id" in item}
         if all(previous.get(key) == value for key, value in replies.items()):
             return run
-        if data.get("archived_at") or data.get("status") != "needs_input":
+        if (
+            data.get("archived_at")
+            or data.get("cancel_requested")
+            or data.get("status") not in {"running", "needs_input"}
+        ):
             raise DomainError("当前运行没有可继续的待确认事项", 409)
+        requeue = data["status"] == "needs_input"
         if db.execute(
             "SELECT 1 FROM objects WHERE kind='run' AND project_id=? AND id<>? "
             "AND json_extract(data,'$.status') IN ('queued','running','paused')",
@@ -55,6 +60,9 @@ def answer(store, run_id, replies):
                 raise DomainError("问题已答复、已失效或不属于当前运行，请刷新", 409)
             node = pending[key]
             request = node["data"]["decision_request"]
+            permission = request.get("permission")
+            if permission and value not in request["options"]:
+                raise DomainError("权限请求需要明确选择允许或拒绝")
             receipt = {
                 "id": key,
                 "node_id": node["id"],
@@ -62,6 +70,7 @@ def answer(store, run_id, replies):
                 "question": request["question"],
                 "answer": value,
                 "sources": request.get("sources", []),
+                **({"permission": permission} if permission else {}),
             }
             confirmed.append(receipt)
             node["data"].update(status="pending", error="", decision_request=None)
@@ -79,19 +88,17 @@ def answer(store, run_id, replies):
                     json.dumps(receipt, ensure_ascii=False),
                 ),
             )
-        data.update(
-            status="queued",
-            pause_requested=False,
-            cancel_requested=False,
-            input_revision=data.get("input_revision", 0) + 1,
-        )
+        data["input_revision"] = data.get("input_revision", 0) + 1
+        if requeue:
+            data.update(status="queued", pause_requested=False, cancel_requested=False)
         db.execute(
             "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
             (json.dumps(data, ensure_ascii=False), now(), run_id),
         )
-        db.execute(
-            "INSERT INTO jobs(run_id,state) VALUES(?,'queued') ON CONFLICT(run_id) "
-            "DO UPDATE SET state='queued',owner=NULL,lease_until=0",
-            (run_id,),
-        )
+        if requeue:
+            db.execute(
+                "INSERT INTO jobs(run_id,state) VALUES(?,'queued') ON CONFLICT(run_id) "
+                "DO UPDATE SET state='queued',owner=NULL,lease_until=0",
+                (run_id,),
+            )
     return store.get(run_id)

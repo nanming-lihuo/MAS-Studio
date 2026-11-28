@@ -2067,6 +2067,9 @@ summary {
 .context-modal .modal-body {
   background: #fafbfd;
 }
+.node-decision { min-width: 0; overflow-wrap: anywhere; }
+.node-decision button { display: block; max-width: 100%; white-space: normal; text-align: left; margin-block: 6px; }
+.node-decision button[aria-pressed="true"] { border-color: #555ce7; background: #eef0ff; }
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;

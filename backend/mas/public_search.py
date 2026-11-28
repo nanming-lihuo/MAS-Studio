@@ -10,20 +10,27 @@ import aiohttp
 
 from .security import digest, redact
 
+ALLOW_ONCE = "仅允许本次检索"
+DENY_ONCE = "拒绝本次检索"
 
-async def search(query, secrets):
+
+def query_error(query, secrets):
     key = os.environ.get("MAS_TAVILY_API_KEY", "").strip()
     if not key:
-        return {"error": "本机未配置公开搜索凭据，请向用户请求来源。"}
+        return "本机未配置公开搜索凭据，请向用户请求来源。"
     if (
         not isinstance(query, str)
         or not 1 <= len(query.strip()) <= 160
         or not re.fullmatch(r"[\w .,'’()\-]+", query.strip())
         or redact(query, [*secrets, key]) != query
     ):
-        return {
-            "error": "查询只能包含简短的公开术语，不能包含路径、链接、凭据或私密材料。"
-        }
+        return "查询只能包含简短的公开术语，不能包含路径、链接、凭据或私密材料。"
+
+
+async def search(query, secrets):
+    if error := query_error(query, secrets):
+        return {"error": error}
+    key = os.environ.get("MAS_TAVILY_API_KEY", "").strip()
     query = query.strip()
     try:
         async with aiohttp.ClientSession(

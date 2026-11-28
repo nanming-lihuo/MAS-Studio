@@ -295,7 +295,7 @@ def run_browser(url, storage):
             "seconds": 60,
             "evaluations": 100,
         }
-        store.patch(runs[0], {"status": "needs_input", "delivery_check": {}})
+        store.patch(runs[0], {"status": "running", "delivery_check": {}})
         store.create(
             "node",
             {
@@ -319,11 +319,11 @@ def run_browser(url, storage):
             parent_id=runs[0],
         )
         page.reload()
-        page.get_by_role("button", name="补充说明并继续", exact=True).click()
+        page.get_by_role("button", name="回答待确认事项", exact=True).click()
         modal = page.locator(".modal")
         expect(modal.get_by_text("应使用哪个公开定义？", exact=False)).to_be_visible()
         expect(modal.get_by_text("采用公开定义", exact=True)).to_be_visible()
-        submit = modal.get_by_role("button", name="继续运行", exact=True)
+        submit = modal.get_by_role("button", name="提交答复", exact=True)
         expect(submit).to_be_disabled()
         modal.get_by_label("答复", exact=True).fill("确认采用公开定义")
         with page.expect_response(
@@ -339,6 +339,7 @@ def run_browser(url, storage):
             store.get(runs[0])["data"]["confirmed_decisions"][0]["id"]
             == "levy-definition"
         )
+        assert store.get(runs[0])["data"]["status"] == "running"
         assert not errors, errors
         browser.close()
 

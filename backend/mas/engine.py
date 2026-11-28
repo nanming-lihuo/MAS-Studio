@@ -163,7 +163,8 @@ class Runner:
                 await self.prepare_baseline()
             while True:
                 self.store.heartbeat(self.id, self.owner)
-                data = self.data()
+                run_record = self.store.get(self.id)
+                data = run_record["data"]
                 latest = {
                     k: r
                     for k, r in self.latest().items()
@@ -269,10 +270,21 @@ class Runner:
                     active_agents.add(definition["agent_id"])
                     capacity -= 1
                 if waiting and not self.running:
-                    self.update(
-                        status="needs_input",
-                        message=waiting[0]["data"].get("error", "节点需要用户确认"),
-                    )
+                    try:
+                        self.store.update(
+                            self.id,
+                            {
+                                **data,
+                                "status": "needs_input",
+                                "message": waiting[0]["data"].get("error")
+                                or "有节点在等待你的答复，可在运行中处理。",
+                            },
+                            run_record["version"],
+                        )
+                    except DomainError as error:
+                        if error.code == 409:
+                            continue
+                        raise
                     return
                 if not self.running and not completed and not capacity:
                     raise DomainError("没有可调度节点")
@@ -707,6 +719,42 @@ class Runner:
             count = current.get("public_searches", 0)
             if count >= 3:
                 return {"error": "此节点的公开检索已达 3 次上限"}
+            if web_permission == "ask":
+                if error := public_search.query_error(query, self.providers.secrets()):
+                    return {"error": error}
+                permission = {"action": "public_search", "query": query.strip()}
+                reviewed = next(
+                    (
+                        item
+                        for item in reversed(self.data().get("confirmed_decisions", []))
+                        if item.get("node_id") == record["id"]
+                        and item.get("permission") == permission
+                    ),
+                    None,
+                )
+                if reviewed and reviewed["answer"] == public_search.DENY_ONCE:
+                    return {"error": "用户拒绝了此查询，请使用本地资料或询问资料来源。"}
+                used = current.get("used_search_approvals", [])
+                if not reviewed or reviewed["id"] in used:
+                    decision = NodeDecision(
+                        {
+                            "decision_request": {
+                                "question": "允许此节点向 Tavily 发送这条查询吗？",
+                                "reason": "只发送下方查询词。此授权仅用于当前节点的一次检索。",
+                                "options": [
+                                    public_search.ALLOW_ONCE,
+                                    public_search.DENY_ONCE,
+                                ],
+                            }
+                        },
+                        definition["title"],
+                        self.providers.secrets(),
+                    )
+                    decision.request["permission"] = permission
+                    raise decision
+                self.store.patch(
+                    record["id"], {"used_search_approvals": [*used, reviewed["id"]]}
+                )
             self.store.patch(record["id"], {"public_searches": count + 1})
             result = await public_search.search(query, self.providers.secrets())
             if result.get("sources"):
@@ -752,6 +800,9 @@ class Runner:
             )
             return summary
 
+        web_permission = self.project["data"].get("public_search_permission") or (
+            "allow" if self.project["data"].get("allow_public_search") else "deny"
+        )
         value = await resources.complete(
             call,
             prompt,
@@ -775,11 +826,7 @@ class Runner:
             on_tool_start=tool_started,
             on_tool_result=tool_finished,
             compact=compact_history,
-            on_web_search=(
-                lookup_public
-                if self.project["data"].get("allow_public_search")
-                else None
-            ),
+            on_web_search=(lookup_public if web_permission != "deny" else None),
         )
         if isinstance(request := value.get("decision_request"), dict):
             refs = request.get("source_refs")
@@ -1419,7 +1466,8 @@ class Runner:
                 {
                     "status": "needs_input",
                     "decision_request": decision.request,
-                    "error": str(decision),
+                    "error": "",
+                    "pending_tool_step": None,
                     "ended_at": now(),
                 },
             )
@@ -1457,7 +1505,11 @@ class Runner:
             self.store.patch(
                 record["id"], {"status": status, "error": message, "ended_at": now()}
             )
-            self.event("node.failed", message, record["id"])
+            self.event(
+                "node.needs_input" if status == "needs_input" else "node.failed",
+                message,
+                record["id"],
+            )
         finally:
             self.stage_report(record)
 
@@ -1893,7 +1945,13 @@ class Runner:
         current = self.store.get(record["id"])["data"]
         if current["status"] != "completed":
             self.update(
-                status=current["status"], message=current.get("error", "返工未完成")
+                status=current["status"],
+                message=current.get("error")
+                or (
+                    "有节点在等待你的答复，可在运行中处理。"
+                    if current["status"] == "needs_input"
+                    else "返工未完成"
+                ),
             )
             return False
         return True

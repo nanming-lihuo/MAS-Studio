@@ -139,6 +139,14 @@ class Resources:
             result = await call(request)
             if result.get("status") == "needs_input":
                 return result
+            files = result.get("files")
+            if isinstance(files, dict):
+                if "summary" not in result and isinstance(files.get("summary"), str):
+                    result["summary"] = files.pop("summary")
+                if "required_unread" not in result and isinstance(
+                    files.get("required_unread"), list
+                ):
+                    result["required_unread"] = files.pop("required_unread")
             requests = {"read", "find", "search"} | ({"check"} if on_check else set())
             if on_draft:
                 requests.add("draft")
@@ -164,6 +172,8 @@ class Resources:
                 return result
             if step == rounds:
                 raise DomainError("节点已达到资料读取上限，未提交阶段结果", 409)
+            if on_web_search and "web_search" in result:
+                result = {"web_search": result["web_search"]}
             operations = sorted(requests.intersection(result))
             if on_tool_start:
                 on_tool_start(operations)

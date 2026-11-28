@@ -71,6 +71,27 @@ def test_numbered_replies_survive_reopen_and_are_idempotent(tmp_path):
     assert len(store.events(run["id"])) == 1
 
 
+def test_reply_while_other_nodes_run_keeps_worker_lease(tmp_path):
+    store = Store(tmp_path / "live.sqlite3")
+    run = store.create("run", {"status": "running"}, project_id="p")
+    node = store.create(
+        "node",
+        {
+            "status": "needs_input",
+            "decision_request": {"id": "question", "question": "Which source?"},
+        },
+        parent_id=run["id"],
+    )
+    store.enqueue(run["id"])
+    store.claim("original-worker")
+    assert (
+        answer(store, run["id"], {"question": "Source A"})["data"]["status"]
+        == "running"
+    )
+    assert store.get(node["id"])["data"]["status"] == "pending"
+    assert store.heartbeat(run["id"], "original-worker")
+
+
 def test_old_tool_context_is_replaced_but_recent_results_stay():
     resources = Resources()
     for index in range(12):
