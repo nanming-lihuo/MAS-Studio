@@ -58,6 +58,7 @@ export interface Project {
   profile: string;
   delivery_entry?: string;
   allow_public_search?: boolean;
+  public_search_permission?: "deny" | "ask" | "allow" | null;
   delivery_outputs?: string[];
   execution_config?: ExecutionConfig | null;
   provider_id: string;

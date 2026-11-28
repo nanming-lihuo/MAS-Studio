@@ -15,6 +15,7 @@ import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, Request, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
@@ -239,6 +240,7 @@ class ProjectInput(BaseModel):
     profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
     delivery_entry: str = Field(default="", max_length=500)
     allow_public_search: bool = False
+    public_search_permission: Literal["deny", "ask", "allow"] | None = None
     delivery_outputs: list[str] = Field(default_factory=list, max_length=30)
     execution_config: ExecutionConfig | None = None
     provider_id: str = ""
@@ -1446,7 +1448,10 @@ async def files(id: str):
         for item in project_delivery_outputs(id)
         if item.get("download")
     }
-    entries = {path.relative_to(root).as_posix(): path for path in text_files(root)}
+    entries = {
+        path.relative_to(root).as_posix(): path
+        for path in text_files(root, omit_root_dirs=("versions", "iterations"))
+    }
     for name in downloads:
         path = safe_path(root, name)
         if path.is_file():

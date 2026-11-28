@@ -114,6 +114,26 @@ def test_java_counts_only_tagged_reports(tmp_path, monkeypatch, report, passed):
     assert result["total"] == (3 if report else 0)
 
 
+def test_nested_response_metadata_is_not_mistaken_for_a_file():
+    resources = Resources()
+    missing = []
+
+    async def call(_):
+        return {
+            "files": {
+                "docs/feasibility.md": "draft",
+                "summary": "blocked",
+                "required_unread": ["source"],
+            }
+        }
+
+    with pytest.raises(DomainError, match="需要用户确认"):
+        asyncio.run(
+            resources.complete(call, "task", lambda *_: None, on_unread=missing.extend)
+        )
+    assert missing == ["source"]
+
+
 def test_scoped_search_and_line_reads_have_a_budget():
     resources = Resources()
     resources.add(

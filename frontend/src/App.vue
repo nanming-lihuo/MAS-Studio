@@ -80,6 +80,7 @@ import FileWorkspace from "./components/FileWorkspace.vue";
 import ProviderSettings from "./components/ProviderSettings.vue";
 import ModelActivity from "./components/ModelActivity.vue";
 import LiveCallPreview from "./components/LiveCallPreview.vue";
+import PublicSearchPermission from "./components/PublicSearchPermission.vue";
 import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
@@ -304,17 +305,21 @@ const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
 const evidence = computed(() => run.value?.evidence);
-const awaitingInput = computed(() => currentStatus.value === "needs_input" && deliveryCheck.value?.blocking !== "experiment_budget");
 const pendingDecisions = computed(() =>
   (run.value?.nodes ?? [])
     .filter((node) => node.data.status === "needs_input" && !node.data.member_of && node.data.decision_request)
     .map((node) => ({ nodeId: node.id, ...node.data.decision_request }) as {
       nodeId: string; id?: string; question: string; reason: string; requested_by: string; options: string[];
       sources?: { id: string; url: string; title: string; excerpt: string }[];
+      permission?: { action: "public_search"; query: string };
     }),
 );
 const decisionReplies = ref<Record<string, string>>({});
 const numberedDecisions = computed(() => pendingDecisions.value.filter((item) => item.id));
+const awaitingInput = computed(() =>
+  (currentStatus.value === "needs_input" && deliveryCheck.value?.blocking !== "experiment_budget") ||
+  (currentStatus.value === "running" && numberedDecisions.value.length > 0),
+);
 const submittedReplies = computed(() => Object.fromEntries(numberedDecisions.value.flatMap(({ id }) => {
   const answer = decisionReplies.value[id!]?.trim();
   return answer ? [[id!, answer]] : [];
@@ -924,6 +929,7 @@ async function start() {
 async function control(action: string) {
   await task("运行控制", async () => {
     const id = run.value!.run.id;
+    const humanReply = action === "resume" && awaitingInput.value;
     const result = await post<RecordData>("/runs/" + id + "/control", {
       action,
       instruction: instruction.value,
@@ -941,7 +947,7 @@ async function control(action: string) {
       runtimeMode.value = true;
       selectedRunRound.value = undefined;
       selected.value = "";
-      tell(`已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
+      tell(humanReply ? "答复已提交，相关节点会继续处理。" : `已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
     }
     await refreshRun(action === "resume");
     if (action !== "resume")
@@ -1484,13 +1490,13 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   <Square :size="14" />终止
                 </button></template
               ><button
-                v-if="run && !projectActive && currentStatus !== 'passed'"
+                v-if="run && ((!projectActive && currentStatus !== 'passed') || (currentStatus === 'running' && awaitingInput))"
                 class="primary"
                 @click="modal = 'resume'"
               >
                 <RefreshCw :size="15" />{{
                   awaitingInput
-                    ? "补充说明并继续"
+                    ? "回答待确认事项"
                     : "恢复运行 " + run.run.id.slice(0, 8)
                 }}
               </button>
@@ -1955,7 +1961,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   >
                 </div>
                 <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" :key="project.id" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" v-model:config="draft.execution_config" @valid="briefExecutionValid = $event" :disabled="editLocked" />
-                <label><input type="checkbox" v-model="draft.allow_public_search" :disabled="editLocked" /> 允许节点检索公开资料（查询词会发送至 Tavily）</label>
+                <PublicSearchPermission v-model="draft.public_search_permission" :legacy="draft.allow_public_search" :disabled="editLocked" />
                 <details>
                   <summary>按需阅读资料的预算</summary>
                   <div class="field-grid">
@@ -2747,7 +2753,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   trash: "项目回收站",
                   purge: "永久删除回收站项目",
                   "development-versions": "开发版本管理与回退",
-                  resume: "检查后继续运行",
+                  resume: awaitingInput ? "运行中的节点提问" : "检查后继续运行",
                   interrupt: "中断当前节点",
                   cancel: "终止本次运行",
                   "archive-run": "移除当前运行",
@@ -2999,7 +3005,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             >
           </div>
           <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" v-model:config="creationDraft.execution_config" @valid="creationExecutionValid = $event" />
-          <label><input type="checkbox" v-model="creationDraft.allow_public_search" /> 允许节点检索公开资料（查询词会发送至 Tavily）</label>
+          <PublicSearchPermission v-model="creationDraft.public_search_permission" :legacy="creationDraft.allow_public_search" />
           <label
             >模型供应商<select
               v-model="creationDraft.provider_id"
@@ -3190,24 +3196,25 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         <template v-if="modal === 'resume'"
           ><p v-if="run">
             <strong
-              >{{ awaitingInput ? "补充说明后继续 " : "恢复运行 "
+              >{{ awaitingInput ? "当前运行 " : "恢复运行 "
               }}{{ run.run.id.slice(0, 8) }}</strong
             ><br />开始
             {{ timeLabel(run.telemetry?.started_at || run.run.created_at) }} ·
             已完成 {{ completed }} 个阶段<br />{{ run.run.data.message }}
           </p>
           <p v-if="awaitingInput">
-            填写待确认事项后，领航会重新判断如何修复。已完成的阶段和原始验收记录会保留。
+            节点在等待你的答复。答复后，该节点会继续处理，已完成的工作会保留。
           </p>
           <p v-else>
             将沿用已确认的拓扑和已完成的阶段。失败或中断的节点会发起新的模型请求，之前的可见输出、耗时和预算记录会保留。
           </p>
-          <p class="risk-note">
+          <p v-if="!awaitingInput" class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
           </p>
-          <section v-for="decision in pendingDecisions" :key="decision.id ?? decision.nodeId">
+          <section v-for="decision in pendingDecisions" :key="decision.id ?? decision.nodeId" class="node-decision">
             <strong>{{ decision.requested_by }} · {{ decision.question }}</strong>
             <p v-if="decision.reason">{{ decision.reason }}</p>
+            <p v-if="decision.permission"><strong>公开检索查询</strong> <code>{{ decision.permission.query }}</code></p>
             <ul v-if="decision.sources?.length">
               <li v-for="source in decision.sources" :key="source.id">
                 <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a>
@@ -3216,11 +3223,11 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             </ul>
             <ul v-if="decision.options.length">
               <li v-for="option in decision.options" :key="option">
-                <button v-if="decision.id" type="button" @click="decisionReplies[decision.id] = option">{{ option }}</button>
+                <button v-if="decision.id" type="button" :aria-pressed="decisionReplies[decision.id] === option" @click="decisionReplies[decision.id] = option">{{ option }}</button>
                 <template v-else>{{ option }}</template>
               </li>
             </ul>
-            <label v-if="decision.id">答复<textarea v-model="decisionReplies[decision.id]" rows="3" /></label>
+            <label v-if="decision.id && !decision.permission">答复<textarea v-model="decisionReplies[decision.id]" rows="3" /></label>
           </section>
           <label v-if="!numberedDecisions.length"
             >{{
@@ -3532,7 +3539,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           :disabled="!!busy || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim()))"
           @click="control('resume')"
         >
-          继续运行</button
+          {{ awaitingInput ? "提交答复" : "继续运行" }}</button
         ><button
           v-if="modal === 'purge-run'"
           class="danger"
