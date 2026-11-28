@@ -21,6 +21,8 @@
 # Credentials and runtime output
 data/
 artifacts/
+.mas-git-objects/
+.mas-snapshot.json
 .env
 .env.*
 !.env.example

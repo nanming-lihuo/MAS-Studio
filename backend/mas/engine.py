@@ -15,6 +15,10 @@ from .files import (
     root_for,
     copy_text,
     text_files,
+    file_entries,
+    file_bytes,
+    materialize_workspace,
+    archive_workspace,
     write_batch,
     validate_files,
     snapshot,
@@ -28,7 +32,15 @@ from .prompts import BASE, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import ExecutionLog, LogLimitExceeded, execute
-from . import acceptance, compaction, database, delivery, public_search
+from . import (
+    acceptance,
+    compaction,
+    database,
+    delivery,
+    git_objects,
+    public_search,
+    workspaces,
+)
 from .catalog import run_evidence, write_report_index
 from .resources import Resources
 from .skills import for_node
@@ -337,15 +349,25 @@ class Runner:
 
     def seal(self, label):
         folder = self.root / "snapshots" / (label + "_" + uid())
-        _, entries = snapshot(self.work, folder)
+        byte_hash, entries = snapshot(self.work, folder, self.object_store())
         version = candidate_version(entries)
         self.update(
             candidate_version=version,
             candidate_snapshot=str(folder),
-            candidate_bytes_hash=workspace_hash(folder),
+            candidate_bytes_hash=byte_hash,
+            snapshot_format="git-blobs",
         )
         self.event("snapshot.created", "候选代码快照已冻结", version=version)
         return version
+
+    def object_store(self):
+        family = workspaces.family(
+            self.store, self.project["id"], include_deleted=True, include_archived=True
+        )
+        root = root_for(self.store.get(family["id"], "project"))
+        if not self.root.resolve().is_relative_to(root):
+            root = root_for(self.project)
+        return root / git_objects.OBJECT_STORE
 
     def copy_candidate_suite(self, frozen, destination):
         copy_text(frozen, destination)
@@ -356,11 +378,9 @@ class Runner:
 
     def suite_manifest(self, root):
         return {
-            p.relative_to(root).as_posix(): digest(
-                p.read_text(encoding="utf-8", errors="replace")
-            )
-            for p in text_files(root)
-            if p.relative_to(root).as_posix().startswith(("tests/", "src/test/"))
+            name: digest(file_bytes(root, name).decode("utf-8", errors="replace"))
+            for name in file_entries(root)
+            if name.startswith(("tests/", "src/test/"))
         }
 
     async def execute_frozen(self, frozen, *, include_new_tests=False, **options):
@@ -381,7 +401,7 @@ class Runner:
         data = self.data()
         if not data.get("source_baseline_hash"):
             folder = self.root / "snapshots" / ("source_" + uid())
-            value, _ = snapshot(self.work, folder)
+            value, _ = snapshot(self.work, folder, self.object_store())
             self.update(
                 source_baseline_hash=value, source_baseline_snapshot=str(folder)
             )
@@ -569,9 +589,7 @@ class Runner:
                 for change in latest[stage_id]["data"].get("file_changes", [])
                 if isinstance(change, dict) and "path" in change
             )
-        paths = {
-            p.relative_to(work).as_posix() for p in text_files(work)
-        } | verified_suite.keys()
+        paths = file_entries(work).keys() | verified_suite.keys()
         for path in sorted(paths, key=lambda name: (name not in priority, name)):
             resources.file(
                 "file:" + path, self.work if path in verified_suite else work, path
@@ -1959,8 +1977,10 @@ class Runner:
     def confirm_frozen_candidate(self):
         data = self.data()
         recorded = data.get("candidate_bytes_hash")
-        if recorded and workspace_hash(Path(data["candidate_snapshot"])) != recorded:
-            raise DomainError("冻结候选文件已变化，无法交付")
+        if recorded:
+            frozen = Path(data["candidate_snapshot"])
+            if not frozen.is_dir() or workspace_hash(frozen, verify=True) != recorded:
+                raise DomainError("冻结候选文件已变化，无法交付")
 
     async def deliver(self):
         self.confirm_frozen_candidate()
@@ -1977,11 +1997,12 @@ class Runner:
         with TemporaryDirectory(prefix=".publish-", dir=dest.parent) as temporary:
             staged = Path(temporary) / "snapshot"
             self.copy_candidate_suite(frozen, staged)
-            snapshot_hash = workspace_hash(staged)
             if not dest.exists():
-                staged.rename(dest)
-            elif workspace_hash(dest) != snapshot_hash:
-                raise DomainError("交付快照已存在且内容不同，无法覆盖")
+                snapshot_hash, _ = snapshot(staged, dest, self.object_store())
+            else:
+                snapshot_hash = workspace_hash(staged)
+                if workspace_hash(dest, verify=True) != snapshot_hash:
+                    raise DomainError("交付快照已存在且内容不同，无法覆盖")
         if not self.store.list("version", parent_id=self.id, limit=1):
             self.store.create(
                 "version",
@@ -1998,7 +2019,7 @@ class Runner:
             )
         # Only a passing candidate becomes the editable project baseline.
         root.joinpath("workspace").mkdir(exist_ok=True)
-        copy_text(dest, root / "workspace")
+        materialize_workspace(root / "workspace", dest)
         self.store.patch(
             self.project["id"],
             {
@@ -2017,6 +2038,13 @@ class Runner:
             finished_at=now(),
         )
         self.event("run.passed", "新版本已交付，旧版本与验收记录保留", version=version)
+        try:
+            if archive_workspace(self.work, dest, self.object_store()):
+                self.event(
+                    "workspace.archived", "已释放重复的运行文件，历史内容仍可查看"
+                )
+        except (OSError, DomainError) as error:
+            self.event("workspace.archive_skipped", str(error))
         return True
 
     def report(self):

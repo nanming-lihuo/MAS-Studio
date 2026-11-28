@@ -1,4 +1,6 @@
 from pathlib import Path
+from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -317,7 +319,7 @@ def test_draft_feedback_changes_current_configuration_and_revisions_share_one_pr
     (delivered / "docs" / "contract.md").write_text(
         "published contract", encoding="utf-8"
     )
-    (delivered / "service.py").write_text("value = 1\n", encoding="utf-8")
+    (delivered / "service.py").write_bytes(b"value = 1\r\n")
     (base / "workspace" / "service.py").write_text("value = 2\n", encoding="utf-8")
     history = base / "runs" / "old-run" / "report.md"
     history.parent.mkdir(parents=True)
@@ -344,9 +346,38 @@ def test_draft_feedback_changes_current_configuration_and_revisions_share_one_pr
         f"/api/projects/{child['id']}/file", params={"path": "workspace/service.py"}
     )
     assert child_code.raise_for_status().json()["content"] == "value = 1\n"
+    child_root = Path(detail["project"]["data"]["root"])
+    assert not (child_root / "workspace" / "service.py").exists()
+    with ZipFile(
+        BytesIO(
+            client.get(f"/api/projects/{child['id']}/export").raise_for_status().content
+        )
+    ) as archive:
+        assert archive.read("workspace/service.py") == b"value = 1\r\n"
+    version = module.store.create(
+        "version", {"path": str(delivered)}, project_id=p["id"]
+    )
+    with ZipFile(
+        BytesIO(
+            client.get(f"/api/projects/{p['id']}/versions/{version['id']}/download")
+            .raise_for_status()
+            .content
+        )
+    ) as archive:
+        assert archive.read("service.py") == b"value = 1\r\n"
     old_files = client.get(f"/api/projects/{p['id']}/files").raise_for_status().json()
     assert any(file["path"] == "runs/old-run/report.md" for file in old_files)
     assert not any(file["path"].startswith("iterations/") for file in old_files)
+    client.put(
+        f"/api/projects/{child['id']}/file",
+        json={
+            "path": "workspace/service.py",
+            "hash": child_code.json()["hash"],
+            "content": "value = 3\n",
+        },
+    ).raise_for_status()
+    assert (child_root / "workspace" / "service.py").read_text() == "value = 3\n"
+    assert (delivered / "service.py").read_text() == "value = 1\n"
     assert (
         detail["project"]["data"]["budget"] == root["data"]["budget"]
         and len(detail["documents"]) == 1

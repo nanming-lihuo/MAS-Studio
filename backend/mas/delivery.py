@@ -22,6 +22,7 @@ from .executors import (
 from .store import now
 from .config import DomainError
 from .files import IGNORE, TEXT_EXTS, copy_text, root_for
+from .git_objects import manifest
 from .security import digest, redact, safe_path
 from .run_config import ExperimentBatch, config_for, entry_program
 from .batch_recovery import process_identity, reconcile
@@ -503,8 +504,12 @@ def write_overview(runner, data, evidence, status):
         lines.extend(
             [
                 "## 代码位置",
-                f"该次交付的代码目录 `{version}`。",
                 f"可编辑的项目工作目录 `{root / 'workspace'}`。",
+                (
+                    f"交付快照 `{version.name}` 由 Git 对象保存，可在「项目概览 → 交付版本」下载。"
+                    if manifest(version)
+                    else f"该次交付的代码目录 `{version}`。"
+                ),
             ]
         )
         if data.get("delivery_snapshot_sha256"):
@@ -515,7 +520,7 @@ def write_overview(runner, data, evidence, status):
         lines.extend(
             [
                 "## 候选代码",
-                f"该次候选快照 `{data.get('candidate_snapshot', runner.work)}`。",
+                f"该次候选快照标识 `{Path(data.get('candidate_snapshot', runner.work)).name}`。",
             ]
         )
 

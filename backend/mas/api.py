@@ -41,7 +41,12 @@ from .files import (
     diff_files,
     export_project,
     workspace_hash,
+    file_bytes,
+    file_entries,
+    materialize_workspace,
+    snapshot,
 )
+from .git_objects import OBJECT_STORE, manifest
 from .executors import capabilities, preflight
 from . import database
 from . import workspaces
@@ -333,6 +338,10 @@ async def save_skill(body: dict):
 
 @app.post("/api/projects")
 async def create_project(body: ProjectInput):
+    return create_project_record(body)
+
+
+def create_project_record(body, *, repository=None):
     id = uid()
     data = body.model_dump(exclude={"version"})
     base = (
@@ -353,7 +362,10 @@ async def create_project(body: ProjectInput):
     base.mkdir(parents=True, exist_ok=True)
     (base / "workspace").mkdir()
     if body.source_directory:
-        copy_text(source, base / "workspace")
+        if repository is not None:
+            snapshot(source, base / "workspace", repository)
+        else:
+            copy_text(source, base / "workspace", allow_snapshot=False)
     data.update(
         root=str(base),
         provider_id=body.provider_id or providers.default(),
@@ -668,7 +680,7 @@ async def start_run(id: str, body: RunInput):
         root, d.get("delivery_entry", ""), d.get("delivery_outputs", []), d["executor"]
     )
     validate_config(root, d)
-    if d["profile"] == "patch" and not text_files(root / "workspace"):
+    if d["profile"] == "patch" and not file_entries(root / "workspace"):
         raise DomainError("小修复流程需要先导入已有源码或继承已交付版本")
     provider = store.get(d["provider_id"], "provider")["data"]
     if not provider.get("secret") or not provider.get("enabled", True):
@@ -1230,7 +1242,8 @@ async def revise(id: str, body: dict):
         ),
         output_directory=str(root_for(store.get(f["id"])) / "iterations" / uid()),
     )
-    child = await create_project(ProjectInput(**data))
+    repository = root_for(store.get(f["id"])) / OBJECT_STORE
+    child = create_project_record(ProjectInput(**data), repository=repository)
     store.patch(
         child["id"],
         {
@@ -1361,12 +1374,14 @@ async def version_branch(id: str, version_id: str):
     if version["project_id"] != id:
         raise DomainError("版本不属于该项目", 403)
     data = {k: v for k, v in p["data"].items() if k in ProjectInput.model_fields}
+    family = workspaces.family(store, id)
+    repository = root_for(store.get(family["id"])) / OBJECT_STORE
     data.update(
         name=p["data"]["name"] + " · 版本分支",
         source_directory=version["data"]["path"],
-        output_directory="",
+        output_directory=str(repository.parent / "iterations" / uid()),
     )
-    child = await create_project(ProjectInput(**data))
+    child = create_project_record(ProjectInput(**data), repository=repository)
     store.patch(
         child["id"], {"parent_project_id": id, "base_version": version["data"]["hash"]}
     )
@@ -1449,14 +1464,20 @@ async def files(id: str):
         if item.get("download")
     }
     entries = {
-        path.relative_to(root).as_posix(): path
+        path.relative_to(root).as_posix(): path.stat().st_size
         for path in text_files(root, omit_root_dirs=("versions", "iterations"))
     }
+    for workspace in (root / "workspace", *root.glob("runs/*/workspace")):
+        if manifest(workspace):
+            prefix = workspace.relative_to(root).as_posix() + "/"
+            entries.update(
+                {prefix + name: size for name, size in file_entries(workspace).items()}
+            )
     for name in downloads:
         path = safe_path(root, name)
         if path.is_file():
-            entries[name] = path
-    for relative, path in sorted(entries.items()):
+            entries[name] = path.stat().st_size
+    for relative, size in sorted(entries.items()):
         if "/snapshots/" in relative or relative.startswith(
             ("versions/", "iterations/")
         ):
@@ -1464,8 +1485,8 @@ async def files(id: str):
         items.append(
             {
                 "path": relative,
-                "name": path.name,
-                "size": path.stat().st_size,
+                "name": Path(relative).name,
+                "size": size,
                 "editable": relative.startswith("workspace/"),
                 "download": relative in downloads,
                 **describe(relative),
@@ -1478,10 +1499,18 @@ async def files(id: str):
 @app.get("/api/projects/{id}/file-location")
 async def file_content(id: str, path: str):
     p = project(id)
-    target = safe_path(root_for(p), path)
-    if not target.is_file() or target.stat().st_size > 2_000_000:
-        raise DomainError("文件不存在或过大", 404)
-    content = target.read_text(encoding="utf-8", errors="replace")
+    root = root_for(p)
+    target = safe_path(root, path)
+    try:
+        folder, name = file_storage(root, path)
+        content = file_bytes(folder, name, limit=2_000_000)
+    except OSError as error:
+        raise DomainError("文件不存在或过大", 404) from error
+    content = (
+        content.decode("utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
     return {
         "absolute_path": str(target),
         "path": path,
@@ -1491,13 +1520,31 @@ async def file_content(id: str, path: str):
     }
 
 
+def file_storage(root, relative):
+    safe_path(root, relative)
+    parts = relative.split("/")
+    if len(parts) > 1 and parts[0] == "workspace":
+        return root / "workspace", "/".join(parts[1:])
+    if len(parts) > 3 and parts[0] == "runs" and parts[2] == "workspace":
+        return root.joinpath(*parts[:3]), "/".join(parts[3:])
+    return root, relative
+
+
 @app.post("/api/projects/{id}/reveal")
 async def reveal_file(id: str, body: dict):
-    target = safe_path(root_for(project(id)), str(body.get("path", "")))
-    if not target.is_file():
-        raise DomainError("文件不存在", 404)
+    root = root_for(project(id))
+    name = str(body.get("path", ""))
+    target = safe_path(root, name)
     if os.name != "nt":
         raise DomainError("此安装当前不支持打开资源管理器")
+    folder, relative = file_storage(root, name)
+    if manifest(folder):
+        require_idle(id)
+        if relative not in file_entries(folder):
+            raise DomainError("文件不存在", 404)
+        materialize_workspace(folder)
+    if not target.is_file():
+        raise DomainError("文件不存在", 404)
     subprocess.Popen(["explorer.exe", "/select,", str(target)], shell=False)
     return {"opened": True}
 
@@ -1509,15 +1556,22 @@ async def edit_file(id: str, body: dict):
     name = str(body.get("path", ""))
     if not name.startswith("workspace/"):
         raise DomainError("历史产物只读；可复制到项目资料作为新版本", 403)
-    path = safe_path(root_for(p), name)
-    if not path.is_file():
-        raise DomainError("文件不存在", 404)
-    text = path.read_text(encoding="utf-8")
+    root = root_for(p)
+    try:
+        text = (
+            file_bytes(root / "workspace", name.removeprefix("workspace/"))
+            .decode("utf-8")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+    except OSError as error:
+        raise DomainError("文件不存在", 404) from error
     content = str(body.get("content", ""))
     if digest(text) != body.get("hash"):
         raise DomainError("文件已变化，请刷新后合并", 409)
     if len(content) > 500000:
         raise DomainError("文件过大")
+    materialize_workspace(root / "workspace")
     store.create(
         "manual_edit",
         {
@@ -1537,15 +1591,21 @@ async def edit_file(id: str, body: dict):
 
 @app.get("/api/projects/{id}/asset")
 async def asset(id: str, path: str):
-    target = safe_path(root_for(project(id)), path)
+    root = root_for(project(id))
+    target = safe_path(root, path)
+    headers = {
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    }
+    folder, relative = file_storage(root, path)
+    if target.suffix == ".svg" and manifest(folder):
+        return Response(
+            file_bytes(folder, relative),
+            media_type="image/svg+xml",
+            headers=headers,
+        )
     if not target.is_file() or target.suffix not in {".svg", ".pdf"}:
         raise DomainError("资源不存在", 404)
-    return FileResponse(
-        target,
-        headers={
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"
-        },
-    )
+    return FileResponse(target, headers=headers)
 
 
 @app.get("/api/projects/{id}/delivery-file")
@@ -1580,6 +1640,27 @@ async def export(id: str):
         payload,
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="mas-project.zip"'},
+    )
+
+
+@app.get("/api/projects/{id}/versions/{version_id}/download")
+async def download_version(id: str, version_id: str):
+    root = root_for(project(id))
+    version = store.get(version_id, "version")
+    if version["project_id"] != id:
+        raise DomainError("版本不属于该项目", 404)
+    path = Path(version["data"]["path"]).resolve()
+    if path.parent != root / "versions" or not path.is_dir():
+        raise DomainError("交付快照不存在", 404)
+    fingerprint = version["data"].get("delivery_snapshot_sha256")
+    if fingerprint and workspace_hash(path, verify=True) != fingerprint:
+        raise DomainError("交付快照完整性校验失败", 409)
+    return Response(
+        export_project(path),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="mas-version-{version_id}.zip"',
+        },
     )
 
 

@@ -11,6 +11,7 @@ from .config import DATA, DomainError
 from .files import candidate_version, copy_text, text_files
 from .security import digest, safe_path
 from .executors import execute
+from .git_objects import manifest
 
 
 def profile(run):
@@ -46,6 +47,19 @@ async def verify(run_root, data, settings, **callbacks):
     snapshots = (run_root / "snapshots").resolve()
     if snapshots != run_root.resolve() / "snapshots" or snapshot.parent != snapshots:
         raise DomainError("无法核验候选快照位置", 409)
+    if manifest(snapshot):
+        with TemporaryDirectory(
+            prefix=".acceptance-source-", dir=run_root
+        ) as directory:
+            materialized = Path(directory)
+            copy_text(snapshot, materialized)
+            return await verify_materialized(
+                run_root, data, settings, materialized, **callbacks
+            )
+    return await verify_materialized(run_root, data, settings, snapshot, **callbacks)
+
+
+async def verify_materialized(run_root, data, settings, snapshot, **callbacks):
     source = safe_path(snapshot, settings["source"])
     tests = safe_path(snapshot, "tests")
     if not source.is_dir() or not tests.is_dir() or tests.is_relative_to(source):
@@ -53,8 +67,10 @@ async def verify(run_root, data, settings, **callbacks):
     files = text_files(snapshot)
     candidate = candidate_version(
         {
-            p.relative_to(snapshot).as_posix(): digest(
-                p.read_text(encoding="utf-8", errors="replace")
+            p.relative_to(snapshot).as_posix(): (
+                digest(p.read_bytes())
+                if data.get("snapshot_format") == "git-blobs"
+                else digest(p.read_text(encoding="utf-8", errors="replace"))
             )
             for p in files
         }

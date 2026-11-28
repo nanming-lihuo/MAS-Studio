@@ -11,7 +11,7 @@ from mas.config import DomainError
 from mas.store import Store
 from mas.graph import template, validate, signature, inspect
 from mas.security import safe_path, protect, reveal, digest
-from mas.files import write_batch, workspace_hash, retrieve
+from mas.files import write_batch, workspace_hash, retrieve, file_bytes, file_entries
 from mas.executors import execute
 from mas.engine import Runner
 from mas import delivery, executors
@@ -437,7 +437,7 @@ def test_workflow_delivers_documents_and_real_test_evidence(store, tmp_path):
     asyncio.run(runner.run_job())
     data = runner.data()
     assert data["status"] == "passed", data
-    assert (runner.work / "service.py").exists()
+    assert "service.py" in file_entries(runner.work)
     assert (runner.root / "report.md").exists()
     records = runner.records()
     assert len(records) == 5
@@ -620,8 +620,8 @@ def test_delivery_snapshot_retains_tests_added_in_a_later_run(store, tmp_path):
         old["data"]["delivery_snapshot_sha256"]
         != new["data"]["delivery_snapshot_sha256"]
     )
-    assert not (Path(old["data"]["path"]) / "tests/test_extra.py").exists()
-    assert (Path(new["data"]["path"]) / "tests/test_extra.py").is_file()
+    assert "tests/test_extra.py" not in file_entries(Path(old["data"]["path"]))
+    assert "tests/test_extra.py" in file_entries(Path(new["data"]["path"]))
     assert new["data"]["delivery_snapshot_id"] in (
         second.root / "delivery.md"
     ).read_text(encoding="utf-8")
@@ -1056,7 +1056,7 @@ def test_acceptance_rejects_tests_that_make_an_incorrect_candidate_pass(
     data = runner.data()
     assert data["status"] == "limit_reached"
     root = tmp_path / "project"
-    original = (Path(data["candidate_snapshot"]) / "service.py").read_bytes()
+    original = file_bytes(Path(data["candidate_snapshot"]), "service.py")
     assert b"return a-b" in original
     assert not (root / "workspace" / "service.py").exists()
     assert not store.list("version", parent_id=runner.id)
@@ -1299,7 +1299,12 @@ def test_existing_regression_is_executed_before_modification(store, tmp_path):
         r for r in runner.records() if r["data"]["definition"]["kind"] == "tests"
     )
     assert final["data"]["test_result"]["total"] == 2
-    assert (runner.work / "tests/test_existing.py").read_text().endswith("3)\n")
+    assert (
+        file_bytes(runner.work, "tests/test_existing.py")
+        .decode()
+        .replace("\r\n", "\n")
+        .endswith("3)\n")
+    )
 
 
 @pytest.mark.skipif(
@@ -1341,7 +1346,7 @@ def test_product_assets_are_delivered_in_workspace(store, tmp_path):
     runner = build_runner(store, tmp_path, WithAsset)
     asyncio.run(runner.run_job())
     assert runner.data()["status"] == "passed"
-    assert (runner.work / "assets/diagram.svg").is_file()
+    assert "assets/diagram.svg" in file_entries(runner.work)
 
 
 def test_expired_worker_keeps_partial_call_and_marks_running_node_interrupted(store):

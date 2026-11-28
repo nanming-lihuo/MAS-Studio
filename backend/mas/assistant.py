@@ -21,7 +21,7 @@ from .telemetry import preferred_run
 from .resources import Resources
 from .prompts import BASE, PLAN
 from .graph import template, inspect, signature
-from .files import retrieve, root_for, text_files, extract_document
+from .files import retrieve, root_for, text_files, extract_document, file_bytes
 from .workspaces import family
 from . import compaction
 
@@ -129,11 +129,9 @@ def run_brief(project, run, nodes, secrets):
                 if len(source_files) >= 8:
                     break
                 try:
-                    path = safe_path(snapshot, name)
-                    if path.is_file() and path.stat().st_size <= 500_000:
-                        source_files.append(
-                            {"path": name, "sha256": digest(path.read_bytes())}
-                        )
+                    source_files.append(
+                        {"path": name, "sha256": digest(file_bytes(snapshot, name))}
+                    )
                 except (OSError, DomainError):
                     continue
     result["verified_snapshot_files"] = source_files
