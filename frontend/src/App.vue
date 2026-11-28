@@ -84,9 +84,10 @@ import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
-import { latestRequest, projectDraft, sameOrNewer } from "./workspaceState";
+import { latestRequest, projectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import type {
   DeliveryCheck,
+  RuntimeBudgetDraft,
   ProjectDraft,
   ProjectDetail,
   RecordData,
@@ -179,7 +180,8 @@ const runtimeMode = ref(false),
 const filesDirty = ref(false);
 const planningJobId = ref(""),
   trash = ref<any[]>([]),
-  budgetDraft = ref<any>({});
+  budgetDraft = ref<RuntimeBudgetDraft>({ max_calls: null, max_tokens: null, max_rounds: 2, resume: false });
+const briefExecutionValid = ref(true), creationExecutionValid = ref(true);
 const runningStages = computed(() =>
   (run.value?.nodes || []).filter(
     (n) => !n.data.member_of && n.data.status === "running",
@@ -533,6 +535,7 @@ async function refreshRun(syncProject = false) {
   }
 }
 function newProject() {
+  creationExecutionValid.value = true;
   modal.value = "project";
   const cached = readDraft("new-project");
   creationDraft.value = cached || projectDraft(boot.value.default_provider);
@@ -549,6 +552,7 @@ async function create() {
   });
 }
 function loadBrief(target: ProjectDetail["project"], restore = true) {
+  briefExecutionValid.value = true;
   briefOwner.value = target.id;
   const cached = restore ? readDraft("brief." + target.id) : undefined;
   const scoped = cached?.projectId === target.id ? cached.value : undefined;
@@ -817,13 +821,8 @@ async function restoreProject(id: string) {
   tell("项目已恢复");
 }
 function openBudget() {
-  const b = run.value!.run.data.budget;
-  budgetDraft.value = {
-    max_calls: b.max_calls == null ? null : b.max_calls + 20,
-    max_tokens: b.max_tokens == null ? null : b.max_tokens + 200000,
-    max_rounds: b.max_rounds,
-    resume: !active.value && !awaitingInput.value,
-  };
+  const data = run.value!.run.data;
+  budgetDraft.value = runtimeBudgetDraft(data.budget, !active.value && !awaitingInput.value, data.project_snapshot?.execution_config, data);
   modal.value = "budget";
 }
 async function extendBudget() {
@@ -1886,7 +1885,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 </div>
                 <button
                   class="primary"
-                  :disabled="!!busy || navigating || editLocked || briefOwner !== project.id"
+                  :disabled="!!busy || navigating || editLocked || briefOwner !== project.id || !briefExecutionValid"
                   @click="saveBrief"
                 >
                   <Check :size="16" />保存需求
@@ -1940,12 +1939,14 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     </select></label
                   >
                 </div>
-                <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" :disabled="editLocked" />
+                <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" :key="project.id" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" v-model:config="draft.execution_config" @valid="briefExecutionValid = $event" :disabled="editLocked" />
                 <details>
                   <summary>按需阅读资料的预算</summary>
                   <div class="field-grid">
                     <label>单个智能体正文字符数<input type="number" min="4000" max="160000" step="1000" v-model.number="draft.budget.max_resource_chars" :placeholder="'48000'" :disabled="editLocked" /></label>
                     <label>单个智能体检索轮数<input type="number" min="1" max="12" v-model.number="draft.budget.max_resource_rounds" :placeholder="'4'" :disabled="editLocked" /></label>
+                    <label>节点工具轮数<input type="number" min="2" max="30" v-model.number="draft.budget.max_node_steps" placeholder="10" :disabled="editLocked" /></label>
+                    <label>节点草稿试跑次数<input type="number" min="1" max="20" v-model.number="draft.budget.max_node_checks" placeholder="6" :disabled="editLocked" /></label>
                   </div>
                 </details>
                 <div class="field-grid">
@@ -2620,6 +2621,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       <button v-if="check.log" class="small" @click="openFile(check.log)">查看自检日志</button>
                     </div>
                   </details>
+                  <details v-if="stageRun.data.draft_checkpoint">
+                    <summary>草稿检查点 {{ stageRun.data.draft_checkpoint.revision }}</summary>
+                    <p v-for="path in stageRun.data.draft_checkpoint.paths" :key="path">{{ path }}</p>
+                  </details>
                   <p v-for="member in nodeMembers" class="member-status">
                     {{ member.data.definition.role }} ·
                     {{ statusNames[member.data.status] }}
@@ -2898,6 +2903,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 min="1"
                 max="20"
             /></label>
+            <label v-if="budgetDraft.delivery_max_seconds !== undefined">实验总时长（秒）
+              <input v-model.number="budgetDraft.delivery_max_seconds" type="number" min="1" max="604800" />
+            </label>
+            <label v-if="budgetDraft.delivery_max_evaluations !== undefined">声明求值总上限
+              <input v-model.number="budgetDraft.delivery_max_evaluations" type="number" min="1" />
+            </label>
           </div>
           <label v-if="!awaitingInput"
             ><input
@@ -2969,7 +2980,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </select></label
             >
           </div>
-          <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" />
+          <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" v-model:config="creationDraft.execution_config" @valid="creationExecutionValid = $event" />
           <label
             >模型供应商<select
               v-model="creationDraft.provider_id"
@@ -3201,8 +3212,14 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             <p><code>{{ deliveryCheck.entry }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
             <p v-if="deliveryCheck.error">{{ deliveryCheck.error }}</p>
             <p v-if="deliveryCheck.missing.length">缺失产物 {{ deliveryCheck.missing.join('、') }}</p>
+            <ul v-if="deliveryCheck.batches?.length">
+              <li v-for="batch in deliveryCheck.batches" :key="batch.id">{{ batch.id }} · {{ { passed: '通过', reused: '已恢复', failed: '未通过' }[batch.status] }}</li>
+            </ul>
             <div class="button-row">
-              <button v-for="item in deliveryCheck.outputs" :key="item.path" @click="modal = ''; openFile(item.artifact)">{{ item.path }}</button>
+              <template v-for="item in deliveryCheck.outputs" :key="item.path">
+                <a v-if="item.download && project" :href="'/api/projects/' + project.id + '/delivery-file?path=' + encodeURIComponent(item.artifact)">{{ item.path }} · 下载</a>
+                <button v-else @click="modal = ''; openFile(item.artifact)">{{ item.path }}</button>
+              </template>
               <button v-if="deliveryCheck.log" @click="modal = ''; openFile(deliveryCheck.log!)">{{ deliveryCheck.log_truncated ? '实跑原始日志（已截断）' : '实跑原始日志' }}</button>
             </div>
           </section>
@@ -3426,7 +3443,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         ><button
           v-if="modal === 'project'"
           class="primary"
-          :disabled="!!busy || !creationDraft.name || creationDraft.task.length < 5"
+          :disabled="!!busy || !creationDraft.name || creationDraft.task.length < 5 || !creationExecutionValid"
           @click="create"
         >
           创建项目 <ArrowUpRight :size="15" /></button

@@ -43,6 +43,28 @@ def amend(store, id, values):
         ):
             raise DomainError("新的上限不能低于已用额度")
         d["budget"] = new
+        limits_before = {}
+        limits_after = {}
+        for suffix, ceiling in (("max_seconds", 604800), ("max_evaluations", 10**15)):
+            key = "delivery_" + suffix
+            if key not in values:
+                continue
+            previous = d.get(
+                key,
+                ((d.get("project_snapshot") or {}).get("execution_config") or {}).get(
+                    suffix
+                ),
+            )
+            proposed = values[key]
+            used = d.get("delivery_batches", {}).get(suffix.removeprefix("max_"), 0)
+            if (
+                type(proposed) is not int
+                or not max(1, previous or 0, used) <= proposed <= ceiling
+            ):
+                raise DomainError(f"{key} 必须为不小于当前上限和已用量的整数")
+            limits_before[key] = previous
+            limits_after[key] = proposed
+            d[key] = proposed
         from .store import now
 
         db.execute(
@@ -56,6 +78,8 @@ def amend(store, id, values):
             "after": new,
             "calls_used": d.get("calls_reserved", 0),
             "tokens_used": d.get("tokens_charged", 0),
+            "experiment_before": limits_before,
+            "experiment_after": limits_after,
         },
         project_id=r["project_id"],
         parent_id=id,

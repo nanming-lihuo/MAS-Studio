@@ -305,10 +305,26 @@ def retrieve(documents, query, limit=25000):
     return "\n\n".join(selected)
 
 
-def export_project(root):
+def export_project(root, delivery_paths=()):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        included = set()
         for p in text_files(root):
             if p.stat().st_size < 1_000_000:
-                archive.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+                name = p.relative_to(root).as_posix()
+                archive.write(p, name)
+                included.add(name)
+        total = 0
+        for name in delivery_paths:
+            if name in included:
+                continue
+            path = safe_path(root, name)
+            if path.is_file():
+                total += path.stat().st_size
+                if total > 128_000_000:
+                    raise DomainError(
+                        "归档产物超过 ZIP 导出上限，可在运行诊断中单独下载"
+                    )
+                archive.write(path, name)
+                included.add(name)
     return buffer.getvalue()

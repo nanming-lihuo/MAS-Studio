@@ -1,16 +1,26 @@
 """Confirmed runtime deliverables and independent verification of their files."""
 
 import asyncio
+import csv
+import io
+import json
+import math
 import os
+import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from . import database
-from .executors import LOG_LIMIT, LogLimitExceeded, execute
+from .executors import LOG_LIMIT, ExecutionUnavailable, LogLimitExceeded, execute
 from .store import now
 from .config import DomainError
 from .files import IGNORE, TEXT_EXTS, copy_text, root_for
 from .security import digest, redact, safe_path
+from .run_config import ExperimentBatch, config_for, entry_program
+
+OUTPUT_LIMIT = 32_000_000
+BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".npy", ".npz", ".parquet", ".bin"}
 
 
 def validate_delivery(root, entry, outputs, executor):
@@ -35,29 +45,254 @@ def validate_delivery(root, entry, outputs, executor):
     safe_path(root, entry)
     for path in outputs:
         if (
-            Path(path).suffix.lower() not in TEXT_EXTS
+            Path(path).suffix.lower() not in TEXT_EXTS | BINARY_OUTPUTS
             or path.casefold() == entry.casefold()
         ):
             raise DomainError("必交产物需要独立的文本文件路径")
         safe_path(root, path)
 
 
-def file_evidence(root, path):
+def file_evidence(root, path, rule=None):
     target = safe_path(root, path)
     if (
         target != root.resolve() / path
         or not target.is_file()
-        or not 0 < target.stat().st_size <= 500_000
+        or not 0 < target.stat().st_size <= OUTPUT_LIMIT
     ):
         return None
     content = target.read_bytes()
+    suffix = target.suffix.lower()
+    info = {
+        "path": path,
+        "bytes": len(content),
+        "sha256": digest(content),
+        "download": suffix in BINARY_OUTPUTS or len(content) > LOG_LIMIT,
+    }
+    if suffix in BINARY_OUTPUTS:
+        signatures = {
+            ".png": b"\x89PNG\r\n\x1a\n",
+            ".jpg": b"\xff\xd8\xff",
+            ".jpeg": b"\xff\xd8\xff",
+            ".pdf": b"%PDF-",
+            ".npy": b"\x93NUMPY",
+            ".npz": b"PK\x03\x04",
+            ".parquet": b"PAR1",
+        }
+        if not content.startswith(signatures.get(suffix, b"")):
+            raise DomainError("二进制成果格式与扩展名不符：" + path)
+    else:
+        try:
+            decoded = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return None
+        if not decoded.strip():
+            return None
+        if suffix == ".svg":
+            try:
+                if (
+                    "<!DOCTYPE" in decoded.upper()
+                    or ET.fromstring(decoded).tag.split("}")[-1] != "svg"
+                ):
+                    raise ValueError
+            except (ET.ParseError, ValueError) as error:
+                raise DomainError("SVG 成果结构无效：" + path) from error
+    if rule and (
+        rule.min_rows is not None
+        or rule.columns
+        or rule.groups is not None
+        or rule.finite
+        or rule.mean
+    ):
+        if suffix != ".csv":
+            raise DomainError("行数、实验组与数值规则目前适用于 CSV：" + path)
+        info["validation"] = check_csv(path, decoded, rule)
+    return info, content
+
+
+def check_csv(path, text, rule):
+    reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
+    numbers = set(rule.finite) | rule.mean.keys()
+    columns = set(rule.columns) | set(rule.group_by) | numbers
+    totals = dict.fromkeys(rule.mean, 0.0)
+    groups = set()
+    count = 0
     try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    if not text.strip():
-        return None
-    return {"path": path, "bytes": len(content), "sha256": digest(content)}, content
+        if not reader.fieldnames or not columns <= set(reader.fieldnames):
+            raise ValueError("缺少声明的列")
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("列名重复")
+        for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("列数与表头不一致")
+            count += 1
+            if rule.group_by:
+                group = tuple(row[key] for key in rule.group_by)
+                if not all(group):
+                    raise ValueError("存在空分组")
+                groups.add(group)
+            for key in numbers:
+                value = float(row[key])
+                if not math.isfinite(value):
+                    raise ValueError("含非有限数值")
+                if key in totals:
+                    totals[key] += value
+        if rule.min_rows is not None and count < rule.min_rows:
+            raise ValueError("数据行少于指定下限")
+        if rule.groups is not None and len(groups) != rule.groups:
+            raise ValueError(f"实验组数为 {len(groups)}，期望 {rule.groups}")
+        means = {key: total / count for key, total in totals.items()} if count else {}
+        if any(
+            key not in means
+            or not math.isclose(means[key], target, rel_tol=0, abs_tol=rule.tolerance)
+            for key, target in rule.mean.items()
+        ):
+            raise ValueError("均值与验收标准不符")
+    except (ValueError, csv.Error) as error:
+        raise DomainError(f"{path} 数据验收失败：{error}") from error
+    return {"rows": count, "groups": len(groups), "mean": means}
+
+
+async def run_batches(
+    runner,
+    record,
+    scratch,
+    project,
+    config,
+    data,
+    evidence,
+    runtime_env,
+    secrets,
+    capture,
+    started,
+):
+    explicit = bool(config.batches)
+    batches = config.batches or [
+        ExperimentBatch(id="main", outputs=project["delivery_outputs"])
+    ]
+    identity = digest(
+        json.dumps(
+            [
+                data.get("candidate_bytes_hash", data["candidate_version"]),
+                config.model_dump(),
+                project["delivery_entry"],
+                project["delivery_outputs"],
+            ],
+            sort_keys=True,
+        )
+    )
+    previous = data.get("delivery_batches", {})
+    checkpoint = (
+        previous
+        if previous.get("identity") == identity
+        else {
+            "identity": identity,
+            "completed": {},
+            "seconds": previous.get("seconds", 0),
+            "evaluations": previous.get("evaluations", 0),
+        }
+    )
+    evidence.update(batches=[], exit_codes=[])
+    for batch in batches:
+        cached = checkpoint["completed"].get(batch.id) if explicit else None
+        if cached:
+            for item in cached:
+                source = safe_path(root_for(runner.project), item["artifact"])
+                if (
+                    not source.is_file()
+                    or source.stat().st_size != item["bytes"]
+                    or digest(source.read_bytes()) != item["sha256"]
+                ):
+                    evidence["blocking"] = "checkpoint"
+                    raise DomainError("已完成的批次产物缺失或发生变化：" + batch.id)
+                target = safe_path(scratch, item["path"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
+            evidence["outputs"].extend(cached)
+            evidence["batches"].append({"id": batch.id, "status": "reused"})
+            continue
+        timeout = (
+            config.batch_timeout
+            if project.get("execution_config")
+            else data["budget"]["test_timeout"]
+        )
+        seconds_limit = data.get("delivery_max_seconds", config.max_seconds)
+        evaluations_limit = data.get("delivery_max_evaluations", config.max_evaluations)
+        if seconds_limit is not None:
+            timeout = min(timeout, seconds_limit - checkpoint["seconds"])
+        if timeout <= 0 or (
+            evaluations_limit is not None
+            and checkpoint["evaluations"] + batch.evaluations > evaluations_limit
+        ):
+            evidence["blocking"] = "experiment_budget"
+            raise DomainError("实验执行预算已用完，请追加时长或声明求值预算后继续")
+        argv = entry_program(scratch, project, [*config.args, *batch.args])
+        before = time.monotonic()
+        checkpoint["evaluations"] += batch.evaluations
+        runner.update(delivery_batches=checkpoint)
+        attempt = {"id": batch.id, "status": "failed"}
+        evidence["batches"].append(attempt)
+        try:
+            result = await runner.guarded(
+                record,
+                execute(
+                    project["executor"],
+                    scratch,
+                    data["execution_mode"],
+                    timeout,
+                    runtime_env=runtime_env,
+                    on_output=capture,
+                    on_command=started,
+                    program=argv,
+                    protect_workspace=True,
+                    permitted_outputs=batch.outputs,
+                    working_directory=config.cwd,
+                ),
+            )
+            evidence["exit_codes"].extend(result["exit_codes"])
+            if result.get("integrity_changes"):
+                evidence["error"] = "实跑修改了候选文件：" + "、".join(
+                    result["integrity_changes"]
+                )
+            if not result["passed"]:
+                return
+            outputs = []
+            total_size = 0
+            for path in batch.outputs:
+                item = file_evidence(scratch, path, config.output_checks.get(path))
+                if not item:
+                    evidence["missing"].append(path)
+                    continue
+                info, content = item
+                total_size += len(content)
+                if total_size > 96_000_000:
+                    raise DomainError("单批成果总量超过 96 MB")
+                if any(
+                    secret and secret.encode("utf-8") in content for secret in secrets
+                ):
+                    raise DomainError("必交产物含凭据，请修复导出程序后重新验收")
+                outputs.append((info, content))
+            if evidence["missing"]:
+                return
+            saved = []
+            for item, content in outputs:
+                item["artifact"] = runner.artifact(
+                    record, "outputs/" + item["path"], content
+                )
+                saved.append(item)
+            checkpoint["completed"][batch.id] = saved
+            evidence["outputs"].extend(saved)
+            attempt["status"] = "passed"
+        finally:
+            checkpoint["seconds"] += round(time.monotonic() - before, 3)
+            runner.update(delivery_batches=checkpoint)
+    by_path = {item["path"]: item for item in evidence["outputs"]}
+    for path, rule in config.output_checks.items():
+        if rule.source_files:
+            by_path[path]["sources"] = [
+                {"path": source, "sha256": by_path[source]["sha256"]}
+                for source in rule.source_files
+            ]
+    evidence["passed"] = True
 
 
 async def verify(runner):
@@ -154,52 +389,31 @@ async def verify(runner):
                 raise DomainError(
                     "必交产物路径已被源码或工作目录占用：" + "、".join(collisions)
                 )
-            if not safe_path(scratch, entry).is_file():
-                raise DomainError("冻结候选缺少验收运行入口")
-            result = await runner.guarded(
+            await run_batches(
+                runner,
                 record,
-                execute(
-                    project["executor"],
-                    scratch,
-                    data["execution_mode"],
-                    data["budget"]["test_timeout"],
-                    runtime_env=runtime_env,
-                    on_output=capture,
-                    on_command=started,
-                    program=[project["executor"], "./" + entry],
-                    protect_workspace=True,
-                    permitted_outputs=expected,
-                ),
+                scratch,
+                project,
+                config_for(project),
+                data,
+                evidence,
+                runtime_env,
+                secrets,
+                capture,
+                started,
             )
-            evidence["commands"] = result["commands"]
-            evidence["exit_codes"] = result["exit_codes"]
-            if result.get("integrity_changes"):
-                evidence["error"] = "实跑修改了候选文件：" + "、".join(
-                    result["integrity_changes"]
-                )
-            outputs = {}
-            for path in expected:
-                item = file_evidence(scratch, path)
-                if item:
-                    decoded = item[1].decode("utf-8")
-                    if decoded != redact(decoded, secrets):
-                        raise DomainError("必交产物含凭据，请修复导出程序后重新验收")
-                    outputs[path] = item
-                else:
-                    evidence["missing"].append(path)
-            if result["passed"] and not evidence["missing"]:
-                for path, (item, content) in outputs.items():
-                    item["artifact"] = runner.artifact(
-                        record, "outputs/" + path, content
-                    )
-                    evidence["outputs"].append(item)
-                evidence["passed"] = True
     except asyncio.CancelledError:
         interrupted = True
         evidence["error"] = "交付入口运行已中断"
     except LogLimitExceeded as exc:
         evidence.update(error=str(exc), log_truncated=True)
-    except (DomainError, OSError, asyncio.TimeoutError) as exc:
+    except asyncio.TimeoutError:
+        evidence.update(
+            error="交付入口运行超时，已保留通过的批次", blocking="execution_timeout"
+        )
+    except ExecutionUnavailable as exc:
+        evidence.update(error=str(exc), blocking="environment")
+    except (DomainError, OSError) as exc:
         evidence["error"] = str(exc) or "交付入口运行超时"
     finally:
         with output:
@@ -280,17 +494,37 @@ def write_overview(runner, data, evidence, status):
         link("本次测试原始日志", evidence["test_log"])
     lines.append("## 本次实跑成果归档")
     if check := data.get("delivery_check"):
-        lines.append("在候选代码根目录运行以下命令。")
-        interpreter = (
-            "python" if runner.project["data"]["executor"] == "python" else "node"
+        project = runner.project["data"]
+        config = config_for(project)
+        lines.append(
+            f"执行器 `{project['executor']}`，执行模式 `{data['execution_mode']}`，入口 `{check['entry']}`。"
         )
-        lines.append(f'```text\n{interpreter} "./{check["entry"]}"\n```')
+        lines.append("以下是确认的执行配置，参数数组按顺序传递给入口。")
+        lines.append(
+            "```json\n" + config.model_dump_json(indent=2, exclude_none=True) + "\n```"
+        )
+        if usage := data.get("delivery_batches"):
+            lines.append(
+                f"累计执行耗时 {usage['seconds']:.3f} 秒，已预留 {usage['evaluations']} 次声明求值。"
+            )
         lines.append(f"运行退出码 `{check.get('exit_codes', [])}`。")
         if check.get("error"):
             lines.append(check["error"])
+        for batch in check.get("batches", []):
+            lines.append(f"- 批次 `{batch['id']}` · {batch['status']}")
         for item in check["outputs"]:
             link(item["path"], item["artifact"])
             lines.append(f"  {item['bytes']} 字节，SHA-256 `{item['sha256']}`。")
+            if item.get("validation"):
+                lines.append(
+                    "  数据核验 `"
+                    + json.dumps(item["validation"], ensure_ascii=False)
+                    + "`。"
+                )
+            for source in item.get("sources", []):
+                lines.append(
+                    f"  声明的同次运行数据来源 `{source['path']}`，SHA-256 `{source['sha256']}`。"
+                )
         for path in check["missing"]:
             lines.append(f"- 待生成 `{path}`")
         if check.get("log"):

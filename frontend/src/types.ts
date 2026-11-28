@@ -46,6 +46,7 @@ export interface FileEntry {
   name: string;
   size: number;
   editable: boolean;
+  download?: boolean;
 }
 export interface Project {
   family_id?: string;
@@ -57,6 +58,7 @@ export interface Project {
   profile: string;
   delivery_entry?: string;
   delivery_outputs?: string[];
+  execution_config?: ExecutionConfig | null;
   provider_id: string;
   model: string;
   reasoning_effort?: string;
@@ -71,12 +73,33 @@ export interface Project {
     test_timeout: number;
     max_resource_chars?: number;
     max_resource_rounds?: number;
+    max_node_steps?: number;
+    max_node_checks?: number;
   };
   graph_id: string;
   status: string;
   current_version?: string;
   dirty?: boolean;
   parent_project_id?: string;
+}
+export interface ExecutionConfig {
+  cwd?: string;
+  args?: string[];
+  dependencies?: string[];
+  short_args?: string[] | null;
+  batch_timeout?: number;
+  max_seconds?: number | null;
+  max_evaluations?: number | null;
+  batches?: { id: string; args: string[]; outputs: string[]; evaluations?: number }[];
+  output_checks?: Record<string, { min_rows?: number; columns?: string[]; group_by?: string[]; groups?: number; finite?: string[]; mean?: Record<string, number>; tolerance?: number; source_files?: string[] }>;
+}
+export interface RuntimeBudgetDraft {
+  max_calls: number | null;
+  max_tokens: number | null;
+  max_rounds: number;
+  resume: boolean;
+  delivery_max_seconds?: number;
+  delivery_max_evaluations?: number;
 }
 export type ProjectDraft = Omit<Project, "root" | "status" | "graph_id"> & {
   source_directory?: string;
@@ -89,7 +112,8 @@ export interface DeliveryCheck {
   entry: string;
   passed: boolean;
   missing: string[];
-  outputs: { path: string; artifact: string; bytes: number; sha256: string }[];
+  outputs: { path: string; artifact: string; bytes: number; sha256: string; download?: boolean }[];
+  batches?: { id: string; status: "passed" | "failed" | "reused" }[];
   exit_codes?: number[];
   error?: string;
   log?: string;

@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 from pathlib import Path
+from .node_draft import NodeDraft
+from .run_config import config_for, entry_program
 from tempfile import TemporaryDirectory
 
 from .config import DomainError
@@ -427,6 +429,10 @@ class Runner:
                 )
                 + "\n入口须无需交互，运行后生成上述新文件。请勿把必交产物直接放进 files 源码映射。"
             )
+            parts.append(
+                "确认的运行环境配置：\n"
+                + config_for(project).model_dump_json(exclude_none=True)
+            )
         if definition.get("removable_outputs") and record["data"]["round"] > 1:
             parts.append(
                 "可在最终 JSON 的 delete_files 中显式删除以下同名成果。若无需写文件，files 返回空对象；保留其他现有文件。允许删除的路径："
@@ -520,6 +526,14 @@ class Runner:
         definition = record["data"]["definition"]
         data = self.data()
         resources = self.resources(record, data)
+        can_edit = definition["kind"] == "implementation" and not record["data"].get(
+            "member_of"
+        )
+        draft = NodeDraft(self, record, resources) if can_edit else None
+        if draft and draft.files:
+            prompt += "\n本节点保留的草稿检查点：\n" + json.dumps(
+                draft.status(), ensure_ascii=False
+            )
 
         async def call(message):
             async with self.model_slots:
@@ -581,7 +595,11 @@ class Runner:
             record_read,
             self.providers.secrets(),
             char_budget=data["budget"].get("max_resource_chars", 48000),
-            rounds=data["budget"].get("max_resource_rounds", 4),
+            rounds=(
+                data["budget"].get("max_node_steps", 10)
+                if draft
+                else data["budget"].get("max_resource_rounds", 4)
+            ),
             on_unread=record_unread,
             on_check=(
                 check_candidate
@@ -589,7 +607,15 @@ class Runner:
                 and not record["data"].get("member_of")
                 else None
             ),
+            on_draft=draft.tool if draft else None,
+            read_rounds=data["budget"].get("max_resource_rounds", 4),
         )
+        if (
+            draft
+            and value.get("use_checkpoint") is True
+            and isinstance(value.get("files"), dict)
+        ):
+            value["files"] = {**draft.files, **value["files"]}
         if record["data"].get("required_unread"):
             record_unread([])
         return value
@@ -606,23 +632,29 @@ class Runner:
             if owned and path not in owned:
                 raise DomainError("实现者越过 declared owned_files")
 
-    async def check_development_draft(self, record, request):
+    async def check_development_draft(self, record, request, *, checkpoint=False):
         current = self.store.get(record["id"])["data"]
         attempt = current.get("attempt", 0)
         checks = current.get("development_checks", [])
         count = sum(item["attempt"] == attempt for item in checks)
-        if count >= 2:
+        if checkpoint and len(checks) >= self.data()["budget"].get(
+            "max_node_checks", 6
+        ):
+            return {"error": "节点草稿试跑预算已用完"}
+        if not checkpoint and count >= 2:
             return {"error": "本次节点尝试的两次自检已用完"}
         if not isinstance(request, dict) or request.get("action") not in (
             "syntax",
             "regression",
+            "short",
         ):
-            return {"error": "自检只接受 syntax 或 regression"}
+            return {"error": "自检只接受 syntax、regression 或已配置的 short"}
         action = request["action"]
         files = request.get("files")
         executor = self.project["data"]["executor"]
         data = self.data()
         program = None
+        config = config_for(self.project["data"])
         result = {"attempt": attempt, "action": action, "passed": False}
         try:
             self.validate_implementation_files(current["definition"], files)
@@ -642,6 +674,12 @@ class Runner:
                 async with self.write_lock:
                     copy_text(self.work, scratch)
                 write_batch(scratch, files)
+                if action == "short":
+                    if config.short_args is None:
+                        raise DomainError("尚未确认短测参数")
+                    program = entry_program(
+                        scratch, self.project["data"], config.short_args
+                    )
                 self.event(
                     "test.command_started",
                     "实跑实现草稿自检",
@@ -654,6 +692,14 @@ class Runner:
                     data["execution_mode"],
                     min(60, data["budget"]["test_timeout"]),
                     program=program,
+                    runtime_env=database.environment(self.store, self.id),
+                    protect_workspace=action != "syntax",
+                    permitted_outputs=(
+                        self.project["data"].get("delivery_outputs", [])
+                        if action == "short"
+                        else ()
+                    ),
+                    working_directory=config.cwd if action == "short" else "",
                 )
                 log = executed.pop("log")
                 result.update(executed)
@@ -1459,9 +1505,7 @@ class Runner:
                         and tests[-1]["data"].get("code_version")
                         == self.data()["candidate_version"]
                     ):
-                        if await self.deliver() or self.data().get(
-                            "delivery_check", {}
-                        ).get("workspace_conflicts"):
+                        if await self.deliver() or self.delivery_waiting_for_input():
                             return
                     continue
                 test_node = next(
@@ -1492,14 +1536,16 @@ class Runner:
                 and tests[-1]["data"].get("code_version")
                 == self.data()["candidate_version"]
             ):
-                if await self.deliver() or self.data().get("delivery_check", {}).get(
-                    "workspace_conflicts"
-                ):
+                if await self.deliver() or self.delivery_waiting_for_input():
                     return
         self.update(
             status="limit_reached",
             message="达到自动开发轮次上限；未通过的验收证据已保留",
         )
+
+    def delivery_waiting_for_input(self):
+        result = self.data().get("delivery_check", {})
+        return bool(result.get("workspace_conflicts") or result.get("blocking"))
 
     async def verify_candidate(self):
         data = self.data()

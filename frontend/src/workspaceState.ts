@@ -1,4 +1,4 @@
-import type { ProjectDraft, RecordData } from "./types";
+import type { ExecutionConfig, Project, ProjectDraft, RecordData, RuntimeBudgetDraft } from "./types";
 
 export function projectDraft(providerId = ""): ProjectDraft {
   return {
@@ -35,6 +35,22 @@ export function latestRequest() {
       const current = ++sequence;
       return () => current === sequence;
     },
+  };
+}
+
+export function runtimeBudgetDraft(
+  budget: Project["budget"], resume: boolean, config?: ExecutionConfig,
+  limits?: { delivery_max_seconds?: number; delivery_max_evaluations?: number },
+): RuntimeBudgetDraft {
+  const seconds = limits?.delivery_max_seconds ?? config?.max_seconds;
+  const evaluations = limits?.delivery_max_evaluations ?? config?.max_evaluations;
+  return {
+    max_calls: budget.max_calls == null ? null : Math.min(10000, budget.max_calls + 20),
+    max_tokens: budget.max_tokens == null ? null : Math.min(50000000, budget.max_tokens + 200000),
+    max_rounds: budget.max_rounds,
+    resume,
+    delivery_max_seconds: seconds == null ? undefined : Math.min(604800, seconds + 300),
+    delivery_max_evaluations: evaluations == null ? undefined : Math.min(10 ** 15, evaluations + 1000),
   };
 }
 

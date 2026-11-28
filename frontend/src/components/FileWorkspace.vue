@@ -202,6 +202,10 @@ async function copyPath(path: string, absolute = false) {
   menu.value = null;
 }
 async function open(path: string) {
+  if (props.files.some((file) => file.path === path && file.download)) {
+    window.location.assign(`/api/projects/${props.projectId}/delivery-file?path=${encodeURIComponent(path)}`);
+    return;
+  }
   try {
     const old = tabs.value.find((t) => t.path === path);
     if (old) {

@@ -14,6 +14,33 @@
 
 ## 复现本地检查
 
+### 节点草稿与批次实跑
+
+独立实现节点可读取文件、精确替换一段文本、试跑并查看日志，再决定提交草稿。每次修改持久化到该节点的检查点。恢复会提供文件清单及最近的试跑结果。项目设置里的节点工具轮数、试跑次数和阅读预算分别控制。可信本地自检与正式验收使用当前运行的专用数据库环境。
+
+在「交付实跑与必交产物」填写入口和产物列表，在展开的运行配置中可使用如下对象。参数按数组传递给确认的脚本，依赖路径用于检查候选中应存在的文件。运行时第三方依赖需由所选环境提供。
+
+```json
+{
+  "cwd": "experiments",
+  "dependencies": ["experiments/config.json"],
+  "short_args": ["--smoke"],
+  "batch_timeout": 180,
+  "max_seconds": 600,
+  "max_evaluations": 1000,
+  "batches": [
+    {"id": "data", "args": ["--data"], "outputs": ["results/data.csv"], "evaluations": 1000},
+    {"id": "plot", "args": ["--plot"], "outputs": ["results/curve.png"], "evaluations": 0}
+  ],
+  "output_checks": {
+    "results/data.csv": {"min_rows": 1000, "group_by": ["algorithm"], "groups": 2, "finite": ["loss"]},
+    "results/curve.png": {"source_files": ["results/data.csv"]}
+  }
+}
+```
+
+批次按配置顺序执行，每个批次有各自的输出路径。续跑先核对同一候选、配置和已完成批次产物的哈希，然后恢复其文件。求值预算按配置预留，执行器无法直接观察任意脚本内的每次函数调用。源码变化会重新核验新候选的批次。CSV 支持列、行数、分组计数、有限数值和均值规则。图表来源字段记录声明的同次运行数据及哈希。支持二进制成果和较大文件，单个文件上限 32 MB，单批总量上限 96 MB。
+
 在 `backend` 目录使用 `ml_learning` 环境运行 `python -m pytest tests -q`。覆盖真实 Python 和 Node.js 进程、超长单行日志、密集短日志、超时、取消、旧 Java 测试报告过滤、产物型验收和续跑。
 
 在 `frontend` 目录运行 `npm run build` 和 `npm test`。设置 `MAS_TEST_PYTHON` 为 `ml_learning` 的解释器，再运行 `npm run test:browser`。浏览器用 Edge 和独立的服务数据目录，验证项目切换、配置修改后拓扑失效、未保存保护、运行切换、归档恢复、暂停继续和预算追加。可用 `MAS_TEST_BROWSER` 指定其他 Playwright Chromium 通道。

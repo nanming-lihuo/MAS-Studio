@@ -1,0 +1,149 @@
+"""Persistent, per-node edits. Only final stage publication writes shared files."""
+
+import json
+from .config import DomainError
+from .files import root_for
+from .security import digest, safe_path
+
+
+class NodeDraft:
+    def __init__(self, runner, record, resources):
+        self.runner = runner
+        self.record = record
+        self.resources = resources
+        self.path = runner.root / ".node-drafts" / (record["id"] + ".json")
+        self.state = (
+            json.loads(self.path.read_text(encoding="utf-8"))
+            if self.path.is_file()
+            else {"revision": 0, "files": {}, "last_check": None}
+        )
+        for name in self.files:
+            self.index(name)
+        self.index_log()
+
+    @property
+    def files(self):
+        return self.state["files"]
+
+    def index(self, name):
+        self.resources.add(
+            "file:" + name,
+            name,
+            lambda: self.files[name],
+            checkpoint=self.state["revision"],
+        )
+
+    def index_log(self):
+        last = self.state.get("last_check") or {}
+        if last.get("log"):
+
+            def tail():
+                path = safe_path(root_for(self.runner.project), last["log"])
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 48000))
+                    return stream.read(48000).decode("utf-8", errors="replace")
+
+            self.resources.add("log:draft", "最近草稿试跑日志（末尾）", tail)
+        else:
+            self.resources.items.pop("log:draft", None)
+
+    def save(self, state):
+        self.path.parent.mkdir(exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(self.path)
+        self.state = state
+        for name in self.files:
+            self.index(name)
+        self.index_log()
+        self.runner.store.patch(self.record["id"], {"draft_checkpoint": self.status()})
+
+    def status(self):
+        return {
+            "revision": self.state["revision"],
+            "paths": sorted(self.files),
+            "last_check": self.state["last_check"],
+        }
+
+    def edit(self, request):
+        if not isinstance(request, dict):
+            raise DomainError("草稿修改须提供文件或精确替换")
+        files = request.get("files", {})
+        replacements = request.get("replace", [])
+        if (
+            not isinstance(files, dict)
+            or not isinstance(replacements, list)
+            or len(files) + len(replacements) > 20
+            or not (files or replacements)
+        ):
+            raise DomainError("每次草稿操作须包含 1 至 20 项文件修改")
+        updated = {**self.files, **files}
+        for patch in replacements:
+            if not isinstance(patch, dict):
+                raise DomainError("替换操作须为对象")
+            path, old, new = (patch.get(key) for key in ("path", "old", "new"))
+            if not all(isinstance(item, str) for item in (path, old, new)) or not old:
+                raise DomainError("替换须提供路径、非空旧文本和新文本")
+            if path not in updated:
+                target = safe_path(self.runner.work, path)
+                if not target.is_file() or target.stat().st_size > 500000:
+                    raise DomainError("待替换文件不存在或过大")
+                updated[path] = target.read_text(encoding="utf-8")
+            source = updated[path]
+            if not isinstance(source, str) or source.count(old) != 1:
+                raise DomainError("旧文本须在当前版本中唯一匹配，请重新读取文件")
+            if patch.get("sha256") and patch["sha256"] != digest(source):
+                raise DomainError("文件版本已变化，请重新读取文件")
+            updated[path] = source.replace(old, new, 1)
+        self.runner.validate_implementation_files(
+            self.record["data"]["definition"], updated
+        )
+        if sum(len(text.encode("utf-8")) for text in updated.values()) > 8_000_000:
+            raise DomainError("节点草稿总量超出 8 MB")
+        self.save(
+            {
+                "revision": self.state["revision"] + 1,
+                "files": updated,
+                "last_check": None,
+            }
+        )
+        return self.status()
+
+    async def tool(self, request):
+        try:
+            if isinstance(request, dict) and request.get("action") == "edit":
+                return self.edit(request)
+            if isinstance(request, dict) and request.get("action") == "run":
+                result = await self.runner.check_development_draft(
+                    self.record,
+                    {
+                        "action": request.get("check", "regression"),
+                        "target": request.get("target"),
+                        "files": self.files,
+                    },
+                    checkpoint=True,
+                )
+                self.save(
+                    {
+                        **self.state,
+                        "last_check": {
+                            k: v
+                            for k, v in result.items()
+                            if k
+                            in {
+                                "passed",
+                                "error",
+                                "log",
+                                "excerpt",
+                                "action",
+                                "exit_codes",
+                            }
+                        },
+                    }
+                )
+                return result
+            if request == {"action": "status"}:
+                return self.status()
+            raise DomainError("草稿工具支持 edit、run、status")
+        except (DomainError, OSError, UnicodeError) as error:
+            return {"error": str(error)}
