@@ -92,8 +92,8 @@ def test(store):
         ) from None
 
 
-def prepare(store, project_id, run_id):
-    id = "db_" + run_id
+def prepare(store, project_id, run_id, *, draft=False):
+    id = ("db_draft_" if draft else "db_") + run_id
     try:
         existing = store.get(id, "database_binding")
         if existing["data"].get("status") == "ready":
@@ -103,8 +103,9 @@ def prepare(store, project_id, run_id):
     config = store.get("database_settings")["data"]
     if not config.get("enabled"):
         raise DomainError("缺少已启用的 MySQL 连接配置")
-    schema = "mas_" + project_id + "_" + run_id[:8]
-    user = "mas_" + run_id
+    prefix = "mas_draft_" if draft else "mas_"
+    schema = prefix + project_id + "_" + run_id[:8]
+    user = prefix + run_id
     if not existing:
         existing = store.create(
             "database_binding",
@@ -143,9 +144,11 @@ def prepare(store, project_id, run_id):
         ) from None
 
 
-def environment(store, run_id):
+def environment(store, run_id, *, draft=False):
     try:
-        d = store.get("db_" + run_id, "database_binding")["data"]
+        d = store.get(("db_draft_" if draft else "db_") + run_id, "database_binding")[
+            "data"
+        ]
     except DomainError:
         return {}
     return {

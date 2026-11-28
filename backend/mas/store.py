@@ -302,6 +302,14 @@ class Store:
                     (row[0],),
                 )
         for row in rows:
+            run = self.get(row[0])
+            checkpoint = run["data"].get("delivery_batches", {})
+            if checkpoint.get("pending"):
+                from .batch_recovery import reconcile
+
+                recovered = reconcile(checkpoint)
+                if recovered != checkpoint:
+                    self.patch(row[0], {"delivery_batches": recovered})
             for node in self.list("node", parent_id=row[0], limit=1000):
                 if node["data"].get("status") == "running":
                     self.patch(

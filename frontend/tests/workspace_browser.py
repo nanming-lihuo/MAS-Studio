@@ -61,6 +61,7 @@ def run_browser(url, storage):
         page.get_by_label("运行入口").fill("run.py")
         page.get_by_label("必交产物（每行一个相对路径）").fill("result.csv")
         page.get_by_text("运行环境、批次和成果校验", exact=True).click()
+        page.get_by_text("高级 JSON（批次与成果校验）", exact=True).click()
         config_field = page.get_by_label("运行配置 JSON")
         config_field.fill('{"max_seconds":')
         config_field.press("Tab")
@@ -76,6 +77,13 @@ def run_browser(url, storage):
         valid_config = {"max_seconds": 60, "max_evaluations": 100, "args": ["甲配置"]}
         config_field.fill(json.dumps(valid_config, ensure_ascii=False))
         config_field.press("Tab")
+        expect(page.get_by_label("实验总时长（秒）")).to_have_value("60")
+        expect(page.get_by_label("正式运行参数（每行一个）")).to_have_value("甲配置")
+        cwd = page.get_by_label("工作目录", exact=True)
+        cwd.fill("experiments")
+        cwd.press("Tab")
+        valid_config["cwd"] = "experiments"
+        assert json.loads(config_field.input_value()) == valid_config
         with page.expect_response(
             lambda response: response.request.method == "PUT"
             and response.url.endswith(ids[0])

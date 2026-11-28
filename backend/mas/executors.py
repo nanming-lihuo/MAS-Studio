@@ -309,6 +309,7 @@ async def execute(
     protect_workspace=False,
     permitted_outputs=(),
     working_directory="",
+    on_spawn=None,
 ):
     await preflight(executor, mode)
     if mode != "trusted_local" and runtime_env:
@@ -402,6 +403,8 @@ async def execute(
             **({"start_new_session": True} if os.name != "nt" else {}),
         )
         try:
+            if on_spawn:
+                on_spawn(process.pid, container_name)
             if on_command:
                 on_command(command)
 

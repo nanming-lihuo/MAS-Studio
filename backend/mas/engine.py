@@ -658,9 +658,7 @@ class Runner:
         program = None
         config = config_for(self.project["data"])
         result = {"attempt": attempt, "action": action, "passed": False}
-        runtime_env = database.environment(self.store, self.id)
-        secrets = [*self.providers.secrets(), runtime_env.get("MYSQL_PASSWORD", "")]
-        output = ExecutionLog(self.root, secrets)
+        output = None
         interrupted = False
         command_started = False
 
@@ -670,6 +668,27 @@ class Runner:
 
         try:
             self.validate_implementation_files(current["definition"], files)
+            db_draft = action != "syntax" and data["graph"].get("uses_database", False)
+            if db_draft:
+                if data["execution_mode"] != "trusted_local":
+                    raise DomainError("MySQL 草稿试跑需要可信本地执行")
+                async with self.write_lock:
+                    await asyncio.to_thread(
+                        database.prepare,
+                        self.store,
+                        self.project["id"],
+                        self.id,
+                        draft=True,
+                    )
+            runtime_env = (
+                database.environment(self.store, self.id, draft=True)
+                if db_draft
+                else {}
+            )
+            output = ExecutionLog(
+                self.root,
+                [*self.providers.secrets(), runtime_env.get("MYSQL_PASSWORD", "")],
+            )
             if action == "syntax":
                 target = request.get("target")
                 if not isinstance(target, str) or target not in files:
@@ -728,13 +747,13 @@ class Runner:
         except (DomainError, OSError, asyncio.TimeoutError) as exc:
             result["error"] = str(exc) or "草稿自检超时"
         finally:
-            payload = output.finish()
+            payload = output.finish() if output else b""
         if command_started or payload:
             result["log"] = self.artifact(
                 record, f"logs/development-check-{count + 1}.txt", payload
             )
             result["excerpt"] = payload[-6000:].decode("utf-8", errors="replace")
-        if output.truncated:
+        if output and output.truncated:
             result["log_truncated"] = True
         self.store.patch(
             record["id"],
