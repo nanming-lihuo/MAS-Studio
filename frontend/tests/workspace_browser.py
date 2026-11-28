@@ -28,6 +28,21 @@ def run_browser(url, storage):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(url)
+        colors = page.evaluate("""() => {
+          const fixture = document.createElement('section');
+          fixture.className = 'context-modal';
+          fixture.innerHTML = '<div class="model-activity"><div class="live-call-preview"><pre>模型候选文档正文</pre></div></div>';
+          document.body.append(fixture);
+          const style = getComputedStyle(fixture.querySelector('pre'));
+          const result = { color: style.color, background: style.backgroundColor, wrap: style.whiteSpace };
+          fixture.remove();
+          return result;
+        }""")
+        assert colors == {
+            "color": "rgb(38, 55, 82)",
+            "background": "rgb(255, 255, 255)",
+            "wrap": "pre-wrap",
+        }
         config = page.request.get(url + "/api/bootstrap").json()
         headers = {"Origin": url, "X-CSRF-Token": config["csrf"]}
         ids = []
@@ -320,7 +335,10 @@ def run_browser(url, storage):
             store.get(runs[0])["data"]["confirmed_decisions"][0]["answer"]
             == "确认采用公开定义"
         )
-        assert store.get(runs[0])["data"]["confirmed_decisions"][0]["id"] == "levy-definition"
+        assert (
+            store.get(runs[0])["data"]["confirmed_decisions"][0]["id"]
+            == "levy-definition"
+        )
         assert not errors, errors
         browser.close()
 

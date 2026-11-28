@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 from mas import api as module
@@ -309,6 +311,17 @@ def test_draft_feedback_changes_current_configuration_and_revisions_share_one_pr
     ).raise_for_status()
     module.store.patch(p["id"], {"current_version": "test-baseline", "status": "ready"})
     root = module.store.get(p["id"])
+    base = Path(root["data"]["root"])
+    delivered = base / "versions" / "test-baseline"
+    (delivered / "docs").mkdir(parents=True)
+    (delivered / "docs" / "contract.md").write_text(
+        "published contract", encoding="utf-8"
+    )
+    (delivered / "service.py").write_text("value = 1\n", encoding="utf-8")
+    (base / "workspace" / "service.py").write_text("value = 2\n", encoding="utf-8")
+    history = base / "runs" / "old-run" / "report.md"
+    history.parent.mkdir(parents=True)
+    history.write_text("old run", encoding="utf-8")
     g = module.store.get(root["data"]["graph_id"])
     child = client.post(
         "/api/projects/" + p["id"] + "/revise", json={"feedback": "增加新的独立函数"}
@@ -317,6 +330,23 @@ def test_draft_feedback_changes_current_configuration_and_revisions_share_one_pr
     assert len(grouped) == 1 and len(grouped[0]["revisions"]) == 2
     detail = client.get("/api/projects/" + child["id"]).json()
     assert detail["family"]["id"] == p["id"]
+    child_files = (
+        client.get(f"/api/projects/{child['id']}/files").raise_for_status().json()
+    )
+    assert {
+        file["path"] for file in child_files if file["path"].startswith("workspace/")
+    } == {
+        "workspace/docs/contract.md",
+        "workspace/service.py",
+    }
+    assert not any(file["path"].startswith("runs/") for file in child_files)
+    child_code = client.get(
+        f"/api/projects/{child['id']}/file", params={"path": "workspace/service.py"}
+    )
+    assert child_code.raise_for_status().json()["content"] == "value = 1\n"
+    old_files = client.get(f"/api/projects/{p['id']}/files").raise_for_status().json()
+    assert any(file["path"] == "runs/old-run/report.md" for file in old_files)
+    assert not any(file["path"].startswith("iterations/") for file in old_files)
     assert (
         detail["project"]["data"]["budget"] == root["data"]["budget"]
         and len(detail["documents"]) == 1

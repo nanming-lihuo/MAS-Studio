@@ -1452,7 +1452,9 @@ async def files(id: str):
         if path.is_file():
             entries[name] = path
     for relative, path in sorted(entries.items()):
-        if "/snapshots/" in relative or relative.startswith("versions/"):
+        if "/snapshots/" in relative or relative.startswith(
+            ("versions/", "iterations/")
+        ):
             continue
         items.append(
             {

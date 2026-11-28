@@ -1463,8 +1463,8 @@ summary {
   outline: 0;
 }
 .files-count {
-  font-size: 10px;
-  color: #aab4c5;
+  font-size: 12px;
+  color: #526380;
   padding: 15px 5px 9px;
 }
 .file-item {
@@ -2060,9 +2060,9 @@ summary {
   color: #98a5bb;
 }
 .context-modal pre {
-  font-size: 12px;
-  color: #7b8ca8;
-  line-height: 1.9;
+  font-size: 14px;
+  color: #263752;
+  line-height: 1.65;
 }
 .context-modal .modal-body {
   background: #fafbfd;
@@ -2594,16 +2594,23 @@ summary {
   color: #566582;
   margin-left: 5px;
 }
-.live-call-preview pre {
-  white-space: pre;
+.live-call-preview pre,
+.model-activity .live-call-preview pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow: auto;
+  max-height: 340px;
+  font-size: 14px;
+  line-height: 1.65;
+  padding: 12px;
+  color: #263752;
+  background: #fff;
+  border: 1px solid #d8e0ee;
+  border-radius: 6px;
+}
+.live-call-preview[aria-label="节点实时输出"] pre {
   max-height: 240px;
-  font-size: 12px;
-  line-height: 1.6;
-  padding: 10px;
-  color: #e4e9f5;
-  background: #242c3e;
-  border-radius: 5px;
+  font-size: 13px;
 }
 .live-call-summary {
   max-height: 200px;

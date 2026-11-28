@@ -380,6 +380,9 @@ async function navigateProject(id: string) {
     if (current()) navigating.value = false;
   }
 }
+const parentFileVersion = computed(() =>
+  detail.value?.family?.revisions.find((revision) => revision.id === project.value?.data.parent_project_id),
+);
 async function choose(id: string) {
   if (
     (graphDirty.value || filesDirty.value) &&
@@ -1638,7 +1641,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             @click="tab.id === 'brief' ? editBrief() : (view = tab.id)"
           >
             {{ tab.label
-            }}<span v-if="tab.id === 'files'">{{ files.length }}</span></button
+            }}<span v-if="tab.id === 'files'" title="当前开发版本的文件数">{{ files.length }}</span></button
           ><a
             :href="'/api/projects/' + project.id + '/export'"
             class="export-link"
@@ -2324,6 +2327,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               :files="files"
               :open-path="openPath"
               :running="active"
+              :parent-version="parentFileVersion?.number"
+              @open-parent="parentFileVersion && navigateProject(parentFileVersion.id)"
               @notice="tell"
               @changed="refreshFiles"
               @dirty="filesDirty = $event"
