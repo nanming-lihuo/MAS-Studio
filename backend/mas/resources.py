@@ -2,7 +2,8 @@
 
 import json
 from .config import DomainError
-from .security import redact, safe_path
+from .security import redact
+from .files import file_bytes
 
 
 class Resources:
@@ -14,12 +15,7 @@ class Resources:
 
     def file(self, ref, root, relative):
         def load():
-            path = safe_path(root, relative)
-            with path.open("rb") as stream:
-                data = stream.read(500001)
-            if len(data) > 500000:
-                raise DomainError("正文超出单份资料读取上限")
-            return data.decode("utf-8", errors="replace")
+            return file_bytes(root, relative).decode("utf-8", errors="replace")
 
         self.add(ref, relative, load)
 

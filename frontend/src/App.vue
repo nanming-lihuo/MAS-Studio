@@ -1080,6 +1080,9 @@ async function openFile(path: string) {
   openPath.value = path;
   refreshFiles();
 }
+function openVersionDownload(projectId: string, versionId: string) {
+  window.location.assign(`/api/projects/${projectId}/versions/${versionId}/download`);
+}
 async function showContext(id: string, part = contextPart.value) {
   rawContext.value = false;
   contextPart.value = part;
@@ -3504,6 +3507,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               ? "已应用"
               : "应用到当前开发版本"
           }}</button
+        ><button
+          v-if="modal === 'version' && project"
+          @click="openVersionDownload(project.id, versionView.id)"
+        >下载交付快照</button
         ><button
           v-if="modal === 'version'"
           class="primary"

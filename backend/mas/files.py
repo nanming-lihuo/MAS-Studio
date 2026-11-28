@@ -3,12 +3,17 @@
 import difflib
 import io
 import json
+import os
 import shutil
+import stat
+import uuid
 import zipfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import DATA, DomainError
 from .security import safe_path, digest
+from . import git_objects
 
 TEXT_EXTS = {
     ".py",
@@ -53,34 +58,55 @@ def root_for(project):
 
 def text_files(root, *, omit_root_dirs=()):
     root = Path(root)
-    if not root.exists():
-        return []
-    paths = (
-        (
-            p
-            for entry in root.iterdir()
-            if entry.name not in omit_root_dirs
-            for p in (
-                entry.rglob("*")
-                if entry.is_dir() and not entry.is_symlink()
-                else (entry,)
-            )
-        )
-        if omit_root_dirs
-        else root.rglob("*")
-    )
-    return [
-        p
-        for p in sorted(paths)
-        if p.is_file()
-        and not any(x in IGNORE or x.startswith(".") for x in p.relative_to(root).parts)
-        and p.suffix.lower() in TEXT_EXTS
-    ]
+    result = []
+    for base, directories, names in os.walk(root):
+        folder = Path(base)
+        excluded = IGNORE.union(omit_root_dirs) if folder == root else IGNORE
+        directories[:] = [
+            name
+            for name in directories
+            if name not in excluded and not name.startswith(".")
+        ]
+        for name in names:
+            file = folder / name
+            if (
+                not name.startswith(".")
+                and file.suffix.lower() in TEXT_EXTS
+                and file.is_file()
+            ):
+                result.append(file)
+    return sorted(result)
 
 
-def copy_text(source, target):
+def file_entries(root):
+    root = Path(root)
+    if frozen := git_objects.manifest(root):
+        return {name: entry["size"] for name, entry in frozen[1].items()}
+    return {p.relative_to(root).as_posix(): p.stat().st_size for p in text_files(root)}
+
+
+def file_bytes(root, name, limit=500_000):
+    if frozen := git_objects.manifest(root):
+        content = git_objects.read_path(root, name, frozen)
+    else:
+        with safe_path(root, name).open("rb") as stream:
+            content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise DomainError("文件超过读取上限")
+    return content
+
+
+def copy_text(source, target, *, allow_snapshot=True):
+    source = Path(source)
     target = Path(target)
     target.mkdir(parents=True, exist_ok=True)
+    if allow_snapshot and (frozen := git_objects.manifest(source)):
+        repository, entries = frozen
+        for name, entry in entries.items():
+            dest = safe_path(target, name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(git_objects.read_blob(repository, entry))
+        return
     files = text_files(source)
     if len(files) > 2500 or sum(p.stat().st_size for p in files) > 30_000_000:
         raise DomainError("源项目超过本机导入上限：2500 个文本文件或 30 MB")
@@ -96,17 +122,110 @@ def copy_text(source, target):
         dest.write_bytes(p.read_bytes())
 
 
-def snapshot(source, target):
-    if Path(target).exists():
-        raise DomainError("快照已存在，不允许覆盖", 409)
-    copy_text(source, target)
-    entries = {
-        p.relative_to(target).as_posix(): digest(
-            p.read_text(encoding="utf-8", errors="replace")
-        )
-        for p in text_files(target)
-    }
+def snapshot(source, target, repository):
+    source = Path(source).resolve()
+    if stored := git_objects.manifest(source):
+        original_repository, objects = stored
+        if original_repository != repository.resolve():
+            git_objects.initialize(repository)
+            objects = {
+                name: git_objects.write_blob(
+                    repository, git_objects.read_blob(original_repository, entry)
+                )
+                for name, entry in objects.items()
+            }
+    else:
+        files = file_entries(source)
+        if len(files) > 2500 or sum(files.values()) > 30_000_000:
+            raise DomainError("源项目超过本机快照上限：2500 个文本文件或 30 MB")
+        git_objects.initialize(repository)
+        objects = {
+            name: git_objects.write_blob(repository, file_bytes(source, name))
+            for name, size in files.items()
+            if size <= 500_000
+        }
+    git_objects.save_manifest(target, repository, objects)
+    entries = {name: data["sha256"] for name, data in objects.items()}
     return digest(json.dumps(entries, sort_keys=True)), entries
+
+
+def materialize_workspace(folder, source=None):
+    folder = Path(folder)
+    if not git_objects.manifest(folder):
+        if source is not None:
+            copy_text(source, folder)
+        return
+    with TemporaryDirectory(prefix=".checkout-", dir=folder.parent) as temporary:
+        staging = Path(temporary) / "workspace"
+        copy_text(source if source is not None else folder, staging)
+        if {path.name for path in folder.iterdir()} != {git_objects.MARKER}:
+            raise DomainError("虚拟工作区含有额外本地文件，请先将其移出再检出", 409)
+        # Keep the original marker recoverable if restoring it after a failed swap also fails.
+        placeholder = folder.with_name(".checkout-backup-" + uuid.uuid4().hex)
+        folder.rename(placeholder)
+        try:
+            staging.rename(folder)
+        except BaseException:
+            placeholder.rename(folder)
+            raise
+        (placeholder / git_objects.MARKER).unlink()
+        placeholder.rmdir()
+
+
+def archive_workspace(folder, frozen, repository):
+    """Release a completed run checkout only if every file is in the verified delivery."""
+    folder = Path(folder).resolve()
+    if git_objects.manifest(folder):
+        return True
+    expected = set(file_entries(frozen))
+
+    def same_paths(directory):
+        paths = list(directory.rglob("*"))
+        return (
+            not any(
+                path.is_symlink()
+                or (
+                    getattr(path.lstat(), "st_file_attributes", 0)
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                )
+                for path in paths
+            )
+            and {
+                path.relative_to(directory).as_posix()
+                for path in paths
+                if path.is_file()
+            }
+            == expected
+        )
+
+    if not same_paths(folder):
+        return False
+    fingerprint = workspace_hash(frozen, verify=True)
+    if workspace_hash(folder) != fingerprint:
+        return False
+    staging = folder.with_name(".archive-" + uuid.uuid4().hex)
+    snapshot(frozen, staging, repository)
+    backup = folder.with_name(".archive-backup-" + uuid.uuid4().hex)
+    try:
+        if backup.resolve().parent != folder.parent or backup.exists():
+            raise DomainError("无法核验工作区归档位置", 409)
+        folder.rename(backup)
+        try:
+            if not same_paths(backup) or workspace_hash(backup) != fingerprint:
+                backup.rename(folder)
+                return False
+            staging.rename(folder)
+        except BaseException:
+            if backup.exists() and not folder.exists():
+                backup.rename(folder)
+            raise
+        if backup.resolve().parent == folder.parent and not backup.is_symlink():
+            shutil.rmtree(backup)
+    finally:
+        if staging.is_dir() and (staging / git_objects.MARKER).is_file():
+            (staging / git_objects.MARKER).unlink()
+            staging.rmdir()
+    return True
 
 
 def candidate_version(entries):
@@ -122,23 +241,37 @@ def candidate_version(entries):
     )
 
 
-def workspace_hash(root):
-    entries = {
-        p.relative_to(root).as_posix(): digest(p.read_bytes()) for p in text_files(root)
-    }
+def workspace_hash(root, *, verify=False):
+    if frozen := git_objects.manifest(root):
+        repository, objects = frozen
+        entries = {
+            name: (
+                digest(git_objects.read_blob(repository, entry))
+                if verify
+                else entry["sha256"]
+            )
+            for name, entry in objects.items()
+        }
+    else:
+        entries = {
+            p.relative_to(root).as_posix(): digest(p.read_bytes())
+            for p in text_files(root)
+        }
     return digest(json.dumps(entries, sort_keys=True))
 
 
 def diff_files(before, after):
     a = {
-        p.relative_to(before).as_posix(): p.read_text(
-            encoding="utf-8", errors="replace"
+        name: file_bytes(before, name, limit=2_000_000).decode(
+            "utf-8", errors="replace"
         )
-        for p in text_files(before)
+        for name, size in file_entries(before).items()
+        if size <= 2_000_000
     }
     b = {
-        p.relative_to(after).as_posix(): p.read_text(encoding="utf-8", errors="replace")
-        for p in text_files(after)
+        name: file_bytes(after, name, limit=2_000_000).decode("utf-8", errors="replace")
+        for name, size in file_entries(after).items()
+        if size <= 2_000_000
     }
     return [
         {
@@ -322,14 +455,31 @@ def retrieve(documents, query, limit=25000):
 
 
 def export_project(root, delivery_paths=()):
+    root = Path(root)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         included = set()
-        for p in text_files(root):
+        for folder in (
+            root,
+            root / "workspace",
+            *root.glob("runs/*/workspace"),
+            *root.glob("versions/*"),
+        ):
+            if frozen := git_objects.manifest(folder):
+                prefix = (
+                    "" if folder == root else folder.relative_to(root).as_posix() + "/"
+                )
+                for name in frozen[1]:
+                    archive.writestr(
+                        prefix + name, git_objects.read_path(folder, name, frozen)
+                    )
+                    included.add(prefix + name)
+        for p in text_files(root, omit_root_dirs=("iterations",)):
             if p.stat().st_size < 1_000_000:
                 name = p.relative_to(root).as_posix()
-                archive.write(p, name)
-                included.add(name)
+                if name not in included:
+                    archive.write(p, name)
+                    included.add(name)
         total = 0
         for name in delivery_paths:
             if name in included:
