@@ -4,6 +4,48 @@ from aiohttp import web
 import pytest
 from mas.store import Store
 from mas.providers import Providers, ProviderFailure
+from mas import database
+
+
+def test_fresh_install_has_no_credentials(tmp_path):
+    store = Store(tmp_path / "fresh.sqlite3")
+    Providers(store).initialize()
+    database.initialize(store)
+
+    assert [(p["id"], p["data"]["secret"]) for p in store.list("provider")] == [
+        ("gemini", "")
+    ]
+    settings = database.public_settings(store.get("database_settings"))["data"]
+    assert not settings["enabled"] and not settings["has_password"]
+
+
+def test_saved_credentials_are_encrypted_and_survive_startup(tmp_path):
+    store = Store(tmp_path / "configured.sqlite3")
+    registry = Providers(store)
+    registry.initialize()
+    database.initialize(store)
+    key = "fixture-provider-token"
+    password = "fixture-database-password"
+    provider = registry.save(
+        "custom",
+        {
+            "name": "Custom",
+            "base_url": "https://example.com",
+            "protocol": "chat",
+            "api_key": key,
+        },
+    )["data"]
+    db_settings = database.save(store, {"data": {"password": password}})["data"]
+    assert provider["has_key"] and "secret" not in provider
+    assert db_settings["has_password"] and "secret" not in db_settings
+
+    reloaded = Store(store.path)
+    Providers(reloaded).initialize()
+    database.initialize(reloaded)
+    assert key in Providers(reloaded).secrets()
+    assert password in Providers(reloaded).secrets()
+    assert key not in reloaded.get("custom")["data"]["secret"]
+    assert password not in reloaded.get("database_settings")["data"]["secret"]
 
 
 @pytest.mark.parametrize("protocol", ["chat", "responses", "gemini"])

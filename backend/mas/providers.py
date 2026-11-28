@@ -5,12 +5,10 @@ import json
 import re
 import time
 from contextvars import ContextVar
-from pathlib import Path
 from urllib.parse import urlparse
 
 import aiohttp
-from dotenv import dotenv_values
-from .config import DEMO, DomainError
+from .config import DomainError
 from .security import protect, reveal, redact
 from .store import now
 from .model_options import validate_effort, request_parameters
@@ -35,50 +33,23 @@ class Providers:
     def __init__(self, store):
         self.store = store
 
-    def import_legacy(self):
+    def initialize(self):
         if self.store.list("provider"):
             return
-        env = dotenv_values(DEMO / ".env")
-        profiles = []
-        if env.get("API_KEY"):
-            profiles.append(
-                {
-                    "id": "sensenova",
-                    "name": "SenseNova",
-                    "base_url": env.get("BASE_URL", ""),
-                    "protocol": "chat",
-                    "model": env.get("MODEL", "sensenova-6.8-flash-lite"),
-                    "api_key": env["API_KEY"],
-                    "fallback_model": env.get("FALLBACK_MODEL", ""),
-                    "enabled": True,
-                    "stream": True,
-                }
-            )
-        path = DEMO / ".providers.json"
-        if path.exists():
-            profiles += json.loads(path.read_text(encoding="utf-8")).get("profiles", [])
-        profiles.append(
+        self.store.create(
+            "provider",
             {
-                "id": "gemini",
                 "name": "Gemini",
                 "base_url": "https://generativelanguage.googleapis.com/v1beta",
                 "protocol": "gemini",
                 "model": "",
-                "api_key": "",
+                "secret": "",
                 "enabled": False,
                 "stream": True,
-            }
+            },
+            id="gemini",
         )
-        ids = set()
-        for p in profiles:
-            if p["id"] in ids:
-                continue
-            ids.add(p["id"])
-            key = p.pop("api_key", "")
-            p["secret"] = protect(key) if key else ""
-            self.store.create("provider", p, id=p["id"])
-        default = "sharesai" if "sharesai" in ids else next(iter(ids), "")
-        self.store.create("settings", {"default_provider": default}, id="settings")
+        self.store.create("settings", {"default_provider": "gemini"}, id="settings")
 
     def save(self, id, data, version=None):
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", id):

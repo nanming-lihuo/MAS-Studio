@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
-from .config import ROOT, DATA, DEMO, PORT, VERSION, DomainError
+from .config import ROOT, DATA, PORT, VERSION, DomainError
 from .delivery import validate_delivery
 from .run_config import ExecutionConfig, validate_config
 from .store import Store, uid, now
@@ -134,7 +134,7 @@ def startup_worker():
 
 @asynccontextmanager
 async def lifespan(app):
-    providers.import_legacy()
+    providers.initialize()
     database.initialize(store)
     store.recover()
     startup_worker()
@@ -1691,73 +1691,6 @@ async def save_database(body: dict):
 @app.post("/api/database/test")
 async def test_database():
     return await asyncio.to_thread(database.test, store)
-
-
-@app.post("/api/import-demo")
-async def import_demo():
-    imported = []
-    for state in (DEMO / "runs").glob("*/state.json"):
-        try:
-            legacy = json.loads(state.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        legacy_id = "legacy_" + legacy["id"]
-        try:
-            store.get(legacy_id)
-            continue
-        except DomainError:
-            pass
-        root = DATA / "projects" / legacy_id
-        root.mkdir(parents=True, exist_ok=True)
-        source = Path(legacy.get("workspace", ""))
-        if source.is_dir():
-            copy_text(source, root / "workspace")
-        copy_text(state.parent, root / "legacy")
-        # Import snapshots are copies; the old workspace remains untouched.
-        p = store.create(
-            "project",
-            {
-                "name": "历史 · " + legacy.get("task", "项目")[:24],
-                "task": legacy.get("task", "历史任务"),
-                "standards": legacy.get("standards", ""),
-                "executor": "python",
-                "profile": "standard",
-                "provider_id": "sensenova",
-                "model": legacy.get("model", ""),
-                "execution_mode": "sandbox",
-                "budget": Budget().model_dump(),
-                "root": str(root),
-                "documents_version": 0,
-                "status": "historical",
-                "legacy_id": legacy["id"],
-            },
-            id=legacy_id,
-        )
-        g = store.create(
-            "graph",
-            {"graph": template(), "approved": False, "signature": ""},
-            project_id=legacy_id,
-        )
-        store.patch(legacy_id, {"graph_id": g["id"]})
-        store.create(
-            "run",
-            {
-                "status": legacy.get("status", "historical"),
-                "message": "从 Demo 导入的历史证据；不代表新平台重新执行",
-                "graph": template(),
-                "graph_signature": "legacy",
-                "execution_mode": "legacy",
-                "budget": Budget().model_dump(),
-                "round": 1,
-                "candidate_version": legacy.get("code_version", ""),
-                "report": "legacy/report.md",
-                "legacy_id": legacy["id"],
-                "calls_reserved": len(legacy.get("usage", [])),
-            },
-            project_id=legacy_id,
-        )
-        imported.append(legacy_id)
-    return {"imported": imported}
 
 
 @app.post("/api/assistant/attachments")

@@ -1095,13 +1095,6 @@ function selectFolder() {
 async function backup() {
   await task("备份", async () => tell((await post("/backup")).path));
 }
-async function importDemo() {
-  await task("导入历史项目", async () => {
-    const r = await post("/import-demo");
-    projects.value = await api("/projects");
-    tell(`已导入 ${r.imported.length} 个历史项目`);
-  });
-}
 function selectNode(id: string) {
   selected.value = id;
   rightTab.value = "node";
@@ -1338,8 +1331,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </p>
             </div>
             <div class="button-row">
-              <button @click="backup">备份元数据</button
-              ><button @click="importDemo">导入 Demo 历史</button>
+              <button @click="backup">备份元数据</button>
             </div>
           </section>
         </div></template

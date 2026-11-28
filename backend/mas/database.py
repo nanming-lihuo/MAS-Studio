@@ -2,9 +2,8 @@
 
 import re
 import secrets
-from dotenv import dotenv_values
 import pymysql
-from .config import DEMO, DomainError
+from .config import DomainError
 from .security import protect, reveal
 
 
@@ -14,16 +13,14 @@ def initialize(store):
         return
     except DomainError:
         pass
-    env = dotenv_values(DEMO / ".env")
-    password = env.get("MYSQL_PASSWORD", "")
     store.create(
         "database_settings",
         {
-            "host": env.get("MYSQL_HOST", "127.0.0.1"),
-            "port": int(env.get("MYSQL_PORT") or 3306),
-            "user": env.get("MYSQL_USER", "root"),
-            "secret": protect(password) if password else "",
-            "enabled": bool(password),
+            "host": "127.0.0.1",
+            "port": 3306,
+            "user": "root",
+            "secret": "",
+            "enabled": False,
         },
         id="database_settings",
     )
