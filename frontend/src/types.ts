@@ -118,6 +118,7 @@ export interface DeliveryCheck {
   error?: string;
   log?: string;
   log_truncated?: boolean;
+  blocking?: string;
 }
 export interface ProjectDetail {
   recommended_run_id?: string;

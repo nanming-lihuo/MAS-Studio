@@ -304,7 +304,7 @@ const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
 const evidence = computed(() => run.value?.evidence);
-const awaitingInput = computed(() => currentStatus.value === "needs_input");
+const awaitingInput = computed(() => currentStatus.value === "needs_input" && deliveryCheck.value?.blocking !== "experiment_budget");
 const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
 watch(runningStages, (stages) => {
   const stage = stages.find(

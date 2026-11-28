@@ -109,12 +109,31 @@ class NodeDraft:
         )
         return self.status()
 
+    def record_check(self, result):
+        fields = {
+            "passed",
+            "error",
+            "log",
+            "excerpt",
+            "action",
+            "exit_codes",
+            "log_truncated",
+        }
+        self.save(
+            {
+                **self.state,
+                "last_check": {
+                    key: value for key, value in result.items() if key in fields
+                },
+            }
+        )
+
     async def tool(self, request):
         try:
             if isinstance(request, dict) and request.get("action") == "edit":
                 return self.edit(request)
             if isinstance(request, dict) and request.get("action") == "run":
-                result = await self.runner.check_development_draft(
+                return await self.runner.check_development_draft(
                     self.record,
                     {
                         "action": request.get("check", "regression"),
@@ -122,26 +141,8 @@ class NodeDraft:
                         "files": self.files,
                     },
                     checkpoint=True,
+                    on_result=self.record_check,
                 )
-                self.save(
-                    {
-                        **self.state,
-                        "last_check": {
-                            k: v
-                            for k, v in result.items()
-                            if k
-                            in {
-                                "passed",
-                                "error",
-                                "log",
-                                "excerpt",
-                                "action",
-                                "exit_codes",
-                            }
-                        },
-                    }
-                )
-                return result
             if request == {"action": "status"}:
                 return self.status()
             raise DomainError("草稿工具支持 edit、run、status")
