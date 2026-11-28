@@ -1,5 +1,26 @@
-.venv/
+# Local installation and machine-specific QA
+/AGENTS.md
+/start.cmd
+/stop.cmd
+/check.cmd
+/docs/acceptance.md
+/docs/controller.md
+/scripts/manage.py
+/scripts/control_check.py
+/scripts/live_acceptance.py
+/scripts/live_attachment_check.py
+/scripts/live_controller_check.py
+/scripts/ui_attachment_check.py
+/scripts/ui_check.py
+/scripts/ui_controller_check.py
+/scripts/ui_interactions.py
+/scripts/ui_layout_check.py
+/scripts/ui_model_settings.py
+/scripts/watch_run.py
+
+# Credentials and runtime output
 data/
+artifacts/
 .env
 .env.*
 !.env.example
@@ -12,12 +33,31 @@ data/
 *.db
 *.db-*
 *.log
+*.pid
 *.pem
 *.key
 *.pfx
+# Dependencies, builds and test caches
+.venv/
 node_modules/
-frontend/dist/
+/frontend/dist/
+/frontend/.vite/
+*.tsbuildinfo
 __pycache__/
 .pytest_cache/
-*.pyc
-artifacts/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+.coverage
+.coverage.*
+htmlcov/
+coverage/
+test-results/
+playwright-report/
+
+# Operating system and local editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
