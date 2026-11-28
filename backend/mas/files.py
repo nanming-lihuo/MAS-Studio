@@ -388,9 +388,7 @@ def extract_document(name, content):
                     )
             text = "\n\n".join(c for c in chunks if c.strip())
             if not text.strip():
-                raise DomainError(
-                    "DOCX 没有可提取正文，可能只有图片；请先 OCR 或提供文字版"
-                )
+                text = "[此 Word 文档没有可提取的文字，请查看原页]"
         except (
             zipfile.BadZipFile,
             KeyError,
@@ -401,6 +399,45 @@ def extract_document(name, content):
             raise DomainError(
                 "DOCX 格式无效、已加密或正文损坏；请用 Word/WPS 另存为 .docx 后重试"
             ) from None
+    elif suffix == ".pptx":
+        from pptx import Presentation
+        from lxml.etree import XMLSyntaxError
+        from .office_preview import check_package
+
+        def slide_text(shapes):
+            for shape in shapes:
+                if hasattr(shape, "shapes"):
+                    yield from slide_text(shape.shapes)
+                elif shape.has_table:
+                    for row in shape.table.rows:
+                        yield " | ".join(cell.text for cell in row.cells)
+                elif shape.has_text_frame:
+                    yield shape.text
+
+        try:
+            check_package(content)
+            deck = Presentation(io.BytesIO(content))
+            if len(deck.slides) > 300:
+                raise DomainError("PowerPoint 最多 300 张幻灯片")
+            text = "\n\n".join(
+                f"## 第 {i} 张幻灯片\n"
+                + (
+                    "\n".join(slide_text(slide.shapes)).strip()
+                    or "[此幻灯片没有文字层，请查看原页]"
+                )
+                for i, slide in enumerate(deck.slides, 1)
+            )
+        except (
+            zipfile.BadZipFile,
+            KeyError,
+            ValueError,
+            RuntimeError,
+            OSError,
+            XMLSyntaxError,
+        ) as error:
+            raise DomainError(
+                "PPTX 正文无法读取，请另存为 PPTX 或 PDF 后重试"
+            ) from error
     elif suffix == ".pdf":
         from pypdf import PdfReader
         from pypdf.errors import PdfReadError
@@ -424,7 +461,9 @@ def extract_document(name, content):
     elif suffix in TEXT_EXTS:
         text = content.decode("utf-8-sig")
     else:
-        raise DomainError("支持文本、Markdown、代码、DOCX 和有正文的 PDF")
+        raise DomainError(
+            "支持文本、Markdown、代码、DOCX、PPTX 和 PDF；旧版 DOC/PPT 请先另存为新版格式"
+        )
     if len(text) > 300000:
         raise DomainError("提取正文超过 30 万字符，请拆分资料")
     return text

@@ -81,6 +81,7 @@ import FileWorkspace from "./components/FileWorkspace.vue";
 import ProviderSettings from "./components/ProviderSettings.vue";
 import ModelActivity from "./components/ModelActivity.vue";
 import LiveCallPreview from "./components/LiveCallPreview.vue";
+import NodeConversation from "./components/NodeConversation.vue";
 import PublicSearchPermission from "./components/PublicSearchPermission.vue";
 import ReplyAttachments from "./components/ReplyAttachments.vue";
 import SkillManager from "./components/SkillManager.vue";
@@ -1104,30 +1105,54 @@ function openDocument(d?: RecordData) {
   documentForm.value = d
     ? { name: d.data.name, text: d.data.text, expected_hash: d.data.hash }
     : { name: "团队规范.md", text: "" };
-  documentPdf.value = "";
+  documentVisual.value = "";
   documentPage.value = 1;
   documentPageCount.value = 0;
   documentTextMode.value = true;
-  if (d?.data.source_path?.toLowerCase().endsWith(".pdf") && project.value) {
-    const path = `/projects/${project.value.id}/documents/${d.id}/pdf`;
-    documentPdf.value = path;
+  const sourceKind = d?.data.source_path?.toLowerCase().match(/\.(pdf|docx|pptx)$/)?.[1];
+  documentVisualKind.value = sourceKind ?? "";
+  if (sourceKind && project.value) {
+    const path = `/projects/${project.value.id}/documents/${d.id}/visual`;
+    documentVisual.value = path;
     documentTextMode.value = false;
     api<{ pages: number }>(path).then((result) => {
-      if (documentPdf.value === path) documentPageCount.value = result.pages;
-    }).catch((error) => { if (documentPdf.value === path) tell(error.message); });
+      if (documentVisual.value === path) documentPageCount.value = result.pages;
+    }).catch((error) => { if (documentVisual.value === path) tell(error.message); });
   }
   modal.value = "document";
 }
-const documentPdf = ref("");
+const documentVisual = ref("");
+const documentVisualKind = ref("");
+const documentPageLabel = computed(() => documentVisualKind.value === "pptx" ? "幻灯片" : "页");
 const documentPage = ref(1);
 const documentPageCount = ref(0);
 const documentTextMode = ref(true);
 const pdfTranscription = ref<{ key: string; markdown: string }>();
-const pdfKey = computed(() => `${documentPdf.value}:${documentPage.value}`);
+const pdfKey = computed(() => `${documentVisual.value}:${documentPage.value}`);
+watch(pdfKey, async (key) => {
+  if (!documentVisual.value) return;
+  try {
+    const result = await api<{ evidence: { markdown: string } | null }>(`${documentVisual.value}/evidence?page=${documentPage.value}`);
+    if (key === pdfKey.value && result.evidence) pdfTranscription.value = { key, markdown: result.evidence.markdown };
+  } catch { /* Original page remains available if the shared transcript cannot be loaded. */ }
+});
+const localDocumentQuestions = computed(() => Object.entries(run.value?.local_document_questions ?? {}));
+async function readLocalDocument(nodeId: string) {
+  const id = run.value?.run.id;
+  if (!id) return;
+  await task("让节点读取原页", async () => {
+    await post(`/runs/${id}/nodes/${nodeId}/read-local-document`);
+    if (run.value?.run.id === id) {
+      modal.value = "";
+      await refreshRun(true);
+    }
+    tell("节点将自行读取已导入的原页，已完成的阶段继续保留。");
+  });
+}
 async function transcribeDocumentPage() {
   const key = pdfKey.value;
-  await task("转写 PDF 原页", async () => {
-    const result = await post<{ markdown: string }>(`${documentPdf.value}/transcribe?page=${documentPage.value}`);
+  await task("转写文档原页", async () => {
+    const result = await post<{ markdown: string }>(`${documentVisual.value}/transcribe?page=${documentPage.value}`);
     if (key === pdfKey.value) pdfTranscription.value = { key, markdown: result.markdown };
   });
 }
@@ -2209,7 +2234,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       ><Plus :size="15" />导入文件<input
                         type="file"
                         multiple
-                        accept=".md,.txt,.html,.json,.yaml,.yml,.docx,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf"
+                        accept=".md,.txt,.html,.json,.yaml,.yml,.docx,.pptx,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf"
                         :disabled="editLocked"
                         @change="upload"
                     /></label>
@@ -2689,6 +2714,13 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     </details>
                   </section>
                   <h4>实际执行</h4>
+                  <NodeConversation
+                    v-if="stageRun.data.session_id && run"
+                    :project-id="project.id"
+                    :run-id="run.run.id"
+                    :node-id="stageRun.id"
+                    :session-id="stageRun.data.session_id"
+                  />
                   <details v-if="stageRun.data.skill_refs?.length">
                     <summary>已加载 Skill</summary>
                     <p v-for="s in stageRun.data.skill_refs">
@@ -2724,16 +2756,23 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     <summary>草稿检查点 {{ stageRun.data.draft_checkpoint.revision }}</summary>
                     <p v-for="path in stageRun.data.draft_checkpoint.paths" :key="path">{{ path }}</p>
                   </details>
-                  <p v-for="member in nodeMembers" class="member-status">
-                    {{ member.data.definition.role }} ·
-                    {{ statusNames[member.data.status] }}
-                    <span v-if="member.data.telemetry">
-                      · {{ tokenLabel(member.data.telemetry) }} ·
-                      {{
-                        duration(member.data.telemetry.elapsed_seconds)
-                      }}</span
-                    >
-                  </p>
+                  <div v-for="member in nodeMembers" :key="member.id">
+                    <p class="member-status">
+                      {{ member.data.definition.role }} ·
+                      {{ statusNames[member.data.status] }}
+                      <span v-if="member.data.telemetry">
+                        · {{ tokenLabel(member.data.telemetry) }} ·
+                        {{ duration(member.data.telemetry.elapsed_seconds) }}
+                      </span>
+                    </p>
+                    <NodeConversation
+                      v-if="member.data.session_id && project && run"
+                      :project-id="project.id"
+                      :run-id="run.run.id"
+                      :node-id="member.id"
+                      :session-id="member.data.session_id"
+                    />
+                  </div>
                   <p>
                     {{
                       stageRun.data.summary ||
@@ -3286,6 +3325,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <p v-if="!awaitingInput" class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
           </p>
+          <div v-if="localDocumentQuestions.length" class="button-row">
+            <button v-for="[nodeId, pages] in localDocumentQuestions" :key="nodeId" type="button" :disabled="!!busy" @click="readLocalDocument(nodeId)">让节点读取已有原页（{{ pages.length }} 页）</button>
+          </div>
           <section v-for="decision in pendingDecisions" :key="decision.id ?? decision.nodeId" class="node-decision">
             <strong>{{ decision.requested_by }} · {{ decision.question }}</strong>
             <p v-if="decision.reason">{{ decision.reason }}</p>
@@ -3474,28 +3516,28 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           ><label
             >资料名称<input
               v-model="documentForm.name"
-              :disabled="active || !!documentPdf" /></label>
-          <div v-if="documentPdf" class="button-row">
-            <button type="button" :aria-pressed="!documentTextMode" @click="documentTextMode = false">PDF 原页</button>
+              :disabled="active || !!documentVisual" /></label>
+          <div v-if="documentVisual" class="button-row">
+            <button type="button" :aria-pressed="!documentTextMode" @click="documentTextMode = false">原页预览</button>
             <button type="button" :aria-pressed="documentTextMode" @click="documentTextMode = true">可检索文本</button>
-            <a :href="'/api' + documentPdf + '?download=true'">下载原 PDF</a>
+            <a :href="'/api' + documentVisual + '?download=true'">下载原件</a>
           </div>
-          <template v-if="documentPdf && !documentTextMode">
+          <template v-if="documentVisual && !documentTextMode">
             <div class="button-row" v-if="documentPageCount">
               <button type="button" :disabled="documentPage <= 1" @click="documentPage--">上一页</button>
               <label>页码 <input type="number" :value="documentPage" min="1" :max="documentPageCount" @change="documentPage = Math.min(documentPageCount, Math.max(1, Number(($event.target as HTMLInputElement).value) || 1))" /></label>
-              <span>共 {{ documentPageCount }} 页</span>
+              <span>共 {{ documentPageCount }} {{ documentPageLabel }}</span>
               <button type="button" :disabled="documentPage >= documentPageCount" @click="documentPage++">下一页</button>
               <button type="button" :disabled="!!busy" title="使用项目的视觉模型，消耗模型额度" @click="transcribeDocumentPage">智能体转写本页</button>
             </div>
-            <img v-if="documentPageCount" :src="'/api' + documentPdf + '?page=' + documentPage" :alt="`PDF 第 ${documentPage} 页原图`" style="display: block; max-width: 100%; margin: 10px auto; border: 1px solid #dfe5f0" />
+            <img v-if="documentPageCount" :src="'/api' + documentVisual + '?page=' + documentPage" :alt="`第 ${documentPage} ${documentPageLabel}原图`" style="display: block; max-width: 100%; margin: 10px auto; border: 1px solid #dfe5f0" />
             <section v-if="pdfTranscription?.key === pdfKey">
-              <h3>智能体转写 · 请对照原页</h3>
+              <h3>共享视觉转写 · 可对照原页核验</h3>
               <div class="assistant-markdown" v-html="renderMarkdown(pdfTranscription.markdown)" />
             </section>
           </template>
           <label v-if="documentTextMode"
-            >{{ documentPdf ? '可检索文本（公式和图表以原页为准）' : '资料正文' }}<textarea
+            >{{ documentVisual ? '可检索文本（公式和图表以原页为准）' : '资料正文' }}<textarea
               v-model="documentForm.text"
               rows="17"
               :disabled="active || published"

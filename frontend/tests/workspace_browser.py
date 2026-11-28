@@ -17,6 +17,125 @@ from playwright.sync_api import expect, sync_playwright
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def check_node_conversation(page, store, project_ids, graph, budget):
+    """Replay persisted conversation events without invoking a provider or worker."""
+    project_id = project_ids[0]
+    run = store.create(
+        "run", {"status": "paused", "budget": budget, "graph": graph},
+        project_id=project_id,
+    )
+    nodes = []
+    sessions = []
+    for stage in graph["nodes"][:2]:
+        node = store.create(
+            "node",
+            {"stage_id": stage["id"], "definition": stage, "status": "completed"},
+            project_id=project_id, parent_id=run["id"],
+        )
+        session = store.create(
+            "node_session", {"node_id": node["id"]},
+            project_id=project_id, parent_id=run["id"],
+        )
+        store.patch(node["id"], {"session_id": session["id"]})
+        nodes.append(node)
+        sessions.append(session["id"])
+
+    def message(index, role, content, kind, **extra):
+        return store.event(
+            run["id"], "node.session_message",
+            {"session_id": sessions[index], "role": role, "content": content,
+             "kind": kind, **extra}, node_id=nodes[index]["id"],
+        )
+
+    message(0, "assistant", "原问题：应使用哪个公开定义？", "question",
+            decision_id="session-definition")
+    message(0, "user", "工具提供资料，不代表用户授权", "tool_result")
+    for index in range(48):
+        message(0, "assistant", f"分页模型记录 {index}", "response")
+    message(0, "user", "用户回答：确认采用公开定义 <img src=x onerror=alert(1)>",
+            "human_reply", decision_id="session-definition")
+    message(1, "assistant", "另一个节点的独立会话", "response")
+    requests = []
+    page.on("request", lambda request: requests.append(request.url)
+            if "/session?" in request.url else None)
+    page.reload()
+    expect(page.get_by_label("选择运行记录")).to_have_value(run["id"])
+    page.get_by_title("通信拓扑", exact=True).click()
+
+    def select_node(index):
+        page.locator(f'.vue-flow__node[data-id="{graph["nodes"][index]["id"]}"]').click()
+
+    select_node(0)
+    conversation = page.get_by_role("region", name="节点会话", exact=True)
+    expect(conversation.get_by_role("button", name="展开节点会话")).to_be_visible()
+    assert requests == [], requests
+    conversation.get_by_role("button", name="展开节点会话").click()
+    expect(conversation.get_by_text("原问题：应使用哪个公开定义？", exact=True)).to_be_visible()
+    expect(conversation.get_by_text("平台工具结果", exact=True)).to_be_visible()
+    expect(conversation.locator("li")).to_have_count(50)
+    expect(conversation.get_by_text("用户回答：", exact=False)).to_have_count(0)
+    assert len(requests) == 1 and "after=0&limit=50" in requests[0]
+    conversation.get_by_role("button", name="加载更多", exact=True).click()
+    expect(conversation.get_by_text("用户答复", exact=True)).to_be_visible()
+    expect(conversation.get_by_text("用户回答：确认采用公开定义", exact=False)).to_be_visible()
+    expect(conversation.get_by_text(sessions[0], exact=True)).to_be_visible()
+    expect(conversation.locator("img, script")).to_have_count(0)
+    expect(conversation.locator("li")).to_have_count(51)
+    assert len(requests) == 2 and "after=0&" not in requests[1]
+    conversation.get_by_role("button", name="收起节点会话").click()
+    conversation.get_by_role("button", name="展开节点会话").click()
+    expect(conversation.locator("li")).to_have_count(51)
+    assert len(requests) == 2
+
+    # Hold an actual session response until after switching nodes.
+    pending = []
+    pattern = "**/nodes/" + nodes[0]["id"] + "/session?*"
+    message(0, "assistant", "旧节点延迟消息不得串入", "response")
+    page.route(pattern, lambda route: pending.append((route, route.fetch())))
+    conversation.get_by_role("button", name="检查新消息").click()
+    for _ in range(100):
+        if pending:
+            break
+        page.wait_for_timeout(20)
+    assert len(pending) == 1
+    select_node(1)
+    expect(conversation.get_by_role("button", name="展开节点会话")).to_be_visible()
+    route, response = pending.pop()
+    route.fulfill(response=response)
+    page.unroute(pattern)
+    conversation.get_by_role("button", name="展开节点会话").click()
+    expect(conversation.get_by_text("另一个节点的独立会话", exact=True)).to_be_visible()
+    expect(conversation.get_by_text(sessions[1], exact=True)).to_be_visible()
+    expect(conversation.get_by_text("原问题：", exact=False)).to_have_count(0)
+    expect(conversation.get_by_text("旧节点延迟消息不得串入", exact=True)).to_have_count(0)
+    expect(conversation.locator("li")).to_have_count(1)
+
+    message(1, "assistant", "旧项目延迟消息不得串入", "response")
+    project_pattern = "**/nodes/" + nodes[1]["id"] + "/session?*"
+    page.route(project_pattern, lambda route: pending.append((route, route.fetch())))
+    conversation.get_by_role("button", name="检查新消息").click()
+    for _ in range(100):
+        if pending:
+            break
+        page.wait_for_timeout(20)
+    assert len(pending) == 1
+    page.get_by_role("button", name="工作区乙", exact=False).click()
+    expect(page.get_by_role("heading", name="工作区乙")).to_be_visible()
+    route, response = pending.pop()
+    route.fulfill(response=response)
+    page.unroute(project_pattern)
+    expect(page.get_by_text("旧项目延迟消息不得串入", exact=True)).to_have_count(0)
+    expect(page.get_by_text(sessions[1], exact=True)).to_have_count(0)
+    page.get_by_role("button", name="工作区甲", exact=False).click()
+    expect(page.get_by_role("heading", name="工作区甲")).to_be_visible()
+    select_node(0)
+    expect(conversation.get_by_role("button", name="展开节点会话")).to_be_visible()
+    expect(conversation.locator("li")).to_have_count(0)
+    conversation.get_by_role("button", name="展开节点会话").click()
+    expect(conversation.get_by_text("原问题：应使用哪个公开定义？", exact=True)).to_be_visible()
+    expect(conversation.locator("li")).to_have_count(50)
+
+
 def run_browser(url, storage):
     from mas.store import Store
 
@@ -147,6 +266,72 @@ def run_browser(url, storage):
         page.get_by_role("button", name="工作区甲", exact=False).click()
         expect(page.get_by_label("任务需求")).to_have_value("甲项目尚未保存的独立需求")
         assert json.loads(config_field.input_value())["args"] == ["甲配置"]
+
+        import io
+        from PIL import Image, ImageDraw
+
+        pdf_buffer = io.BytesIO()
+        original_page = Image.new("RGB", (700, 500), "white")
+        ImageDraw.Draw(original_page).text(
+            (40, 40), "Original formula: x squared + y squared", fill="black"
+        )
+        original_page.save(
+            pdf_buffer, format="PDF", save_all=True, append_images=[original_page]
+        )
+        original_bytes = pdf_buffer.getvalue()
+        uploaded = page.request.post(
+            url + f"/api/projects/{ids[0]}/documents",
+            headers=headers,
+            multipart={
+                "file": {
+                    "name": "visual-reference.pdf",
+                    "mimeType": "application/pdf",
+                    "buffer": original_bytes,
+                }
+            },
+        )
+        assert uploaded.ok, uploaded.text()
+        doc_id = uploaded.json()["id"]
+        page.reload()
+        page.get_by_text("需求与资料", exact=True).click()
+        page.get_by_text("visual-reference.pdf", exact=True).first.click()
+        original_image = page.get_by_alt_text("第 1 页原图")
+        expect(original_image).to_be_visible()
+        page.wait_for_function(
+            "img => img.complete && img.naturalWidth > 500",
+            arg=original_image.element_handle(),
+        )
+        expect(page.get_by_text("共 2 页", exact=True)).to_be_visible()
+        page.get_by_role("button", name="下一页", exact=True).click()
+        expect(page.get_by_alt_text("第 2 页原图")).to_be_visible()
+        page.get_by_role("button", name="可检索文本", exact=True).click()
+        expect(
+            page.get_by_role("textbox", name="可检索文本", exact=False)
+        ).to_be_visible()
+        with page.expect_download() as original_download:
+            page.get_by_role("link", name="下载原件", exact=True).click()
+        assert original_download.value.path().read_bytes() == original_bytes
+        page.locator(".modal footer").get_by_role(
+            "button", name="关闭", exact=True
+        ).click()
+        from mas.document_evidence import publish, source_hash
+        from mas.store import Store
+
+        evidence_store = Store(Path(storage) / "studio.sqlite3")
+        document = evidence_store.get(doc_id)
+        publish(
+            evidence_store,
+            document,
+            source_hash(Path(document["data"]["source_path"])),
+            1,
+            "Shared checked formula",
+            "fixture",
+        )
+        page.get_by_text("visual-reference.pdf", exact=True).first.click()
+        expect(page.get_by_text("Shared checked formula", exact=True)).to_be_visible()
+        page.locator(".modal footer").get_by_role(
+            "button", name="关闭", exact=True
+        ).click()
 
         source = Path(data["root"]) / "workspace" / "sample.py"
         source.write_text("VALUE = 1\n", encoding="utf-8")
@@ -340,6 +525,40 @@ def run_browser(url, storage):
             == "levy-definition"
         )
         assert store.get(runs[0])["data"]["status"] == "running"
+        store.patch(runs[0], {"status": "needs_input", "document_ids": [doc_id]})
+        waiting = store.create(
+            "node",
+            {
+                "stage_id": "feasibility",
+                "round": 1,
+                "status": "needs_input",
+                "definition": {
+                    "id": "feasibility",
+                    "kind": "feasibility",
+                    "title": "可行性",
+                },
+                "error": "必要资料尚未读取",
+                "required_unread": ["课程 PDF 第1、2页：没有可目视核对的原页内容。"],
+            },
+            project_id=ids[0],
+            parent_id=runs[0],
+        )
+        page.reload()
+        page.get_by_role("button", name="回答待确认事项", exact=True).click()
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/read-local-document")
+        ) as local_read:
+            page.get_by_role(
+                "button", name="让节点读取已有原页（2 页）", exact=True
+            ).click()
+        assert local_read.value.ok, local_read.value.text()
+        assert store.get(waiting["id"])["data"]["document_evidence_request"][
+            "pages"
+        ] == [1, 2]
+        assert len(store.get(runs[0])["data"]["confirmed_decisions"]) == 1
+        assert store.get(runs[0])["data"]["status"] == "queued"
+        check_node_conversation(page, store, ids, graph, data["budget"])
         assert not errors, errors
         browser.close()
 

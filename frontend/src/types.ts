@@ -144,6 +144,7 @@ export interface ProjectDetail {
   versions: RecordData[];
 }
 export interface RunDetail {
+  local_document_questions?: Record<string, number[]>;
   has_acceptance_entry?: boolean;
   telemetry?: any;
   timeline?: any[];
@@ -215,6 +216,19 @@ export const statusNames: Record<string, string> = {
   needs_input: "待确认",
   limit_reached: "达到轮次上限",
 };
+export interface NodeSessionMessage {
+  seq: number;
+  at: string;
+  role: "user" | "assistant";
+  content: string;
+  kind?: string;
+  decision_id?: string;
+}
+export interface NodeSessionPage {
+  session_id: string | null;
+  messages: NodeSessionMessage[];
+  next_after: number | null;
+}
 export type ReplyAttachment = {
   id: string;
   name: string;

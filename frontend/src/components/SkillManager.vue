@@ -43,11 +43,11 @@ async function save() {
     </p>
     <details v-for="s in items">
       <summary>
-        {{ s.name }} · {{ s.builtin ? "预设" : "自定义" }} · {{ s.version }}
+        {{ s.name }} · {{ s.on_demand ? "按需调用" : s.builtin ? "预设" : "自定义" }} · {{ s.version }}
       </summary>
       <small
         >适用于
-        {{ s.roles.map((r: string) => rolesByName[r] || r).join("、") }}</small
+        {{ s.roles.map((r: string) => r === "*" ? "所有节点" : rolesByName[r] || r).join("、") }}</small
       >
       <pre>{{ s.content }}</pre>
     </details>

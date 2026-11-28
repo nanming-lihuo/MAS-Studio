@@ -91,7 +91,7 @@ function selectFiles(event: Event) {
           type="file"
           aria-label="添加答复附件"
           multiple
-          accept=".png,.jpg,.jpeg,.webp,.docx,.pdf,.md,.txt,.html,.json,.yaml,.yml"
+          accept=".png,.jpg,.jpeg,.webp,.docx,.pptx,.pdf,.md,.txt,.html,.json,.yaml,.yml"
           :disabled="props.disabled || uploading"
           @change="selectFiles"
         />

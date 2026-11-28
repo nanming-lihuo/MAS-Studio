@@ -5,6 +5,7 @@ import json
 from . import attachments, workspaces
 from .config import DomainError
 from .store import now
+from .node_session import append_message
 
 
 def answer(store, run_id, replies):
@@ -92,8 +93,40 @@ def answer(store, run_id, replies):
                 "sources": request.get("sources", []),
                 **({"attachment_ids": ids} if ids else {}),
                 **({"permission": permission} if permission else {}),
+                **(
+                    {"session_id": request["session_id"]}
+                    if request.get("session_id")
+                    else {}
+                ),
             }
             confirmed.append(receipt)
+            related = db.execute(
+                "SELECT id,data FROM objects WHERE kind='node_session' AND parent_id=?",
+                (run_id,),
+            ).fetchall()
+            for saved in related:
+                session_data = json.loads(saved["data"])
+                identity = session_data["identity"]
+                member = permission.get("member") if permission else None
+                target_session = request.get("session_id")
+                if (
+                    identity[1] == node["id"]
+                    and (not member or identity[2] == member)
+                    and (not target_session or saved["id"] == target_session)
+                ):
+                    append_message(
+                        db,
+                        saved["id"],
+                        run_id,
+                        node["id"],
+                        "user",
+                        "用户对节点问题的答复：\n"
+                        + json.dumps(receipt, ensure_ascii=False),
+                        key="decision:" + key,
+                        kind="human_reply",
+                        decision_id=key,
+                        attachment_ids=ids,
+                    )
             node["data"].update(status="pending", error="", decision_request=None)
             db.execute(
                 "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",

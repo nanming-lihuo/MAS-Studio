@@ -7,6 +7,7 @@ import os
 import shutil
 from pathlib import Path
 from .node_draft import NodeDraft
+from .node_session import NodeSession
 from .run_config import config_for, entry_program
 from tempfile import TemporaryDirectory
 
@@ -38,6 +39,7 @@ from . import (
     compaction,
     database,
     delivery,
+    document_evidence,
     experiment_jobs,
     git_objects,
     pdf_pages,
@@ -45,9 +47,9 @@ from . import (
     workspaces,
 )
 from .catalog import run_evidence, write_report_index
-from .resources import Resources
+from .resources import Resources, VISUAL_SKILL_REF
 from .tool_runtime import ToolRuntime, recover as recover_tool
-from .skills import for_node
+from .skills import DOCUMENT_VISUAL_SKILL, catalog as skill_catalog, for_node
 
 TERMINAL = {
     "passed",
@@ -111,6 +113,7 @@ class Runner:
         self.running = {}
         self.write_lock = asyncio.Lock()
         self.tool_lock = asyncio.Lock()
+        self.document_evidence_lock = asyncio.Lock()
         self.model_slots = asyncio.Semaphore(self.run["data"]["budget"]["concurrency"])
 
     def data(self):
@@ -496,6 +499,12 @@ class Runner:
             "工程约定：\n" + data["graph"].get("engineering_standards", ""),
             f"执行环境：{project['executor']}；文件根目录是当前工作区。",
         ]
+        parts.append(
+            "平台证据入口：evidence:runtime（本次执行、预算和用户确认）、evidence:requirements（最新需求清单）、manifest:source/candidate（存在时的冻结文件清单）。"
+            "基线原始日志以 evidence: 开头注册，源码可按 source-file:/candidate-file: 范围读取。先读取这些证据，不要把提示词未带全文误判为文件不存在。"
+            "历史摘要可能过时，以本次原始执行记录及明确用户答复为准；模型生成的需求摘要不是用户授权。"
+            "平台供应商额度、管理凭据和内部授权账本不是实现前置资料；项目实验求值上限仍须遵守，运行时缺环境或额度由执行器返回。"
+        )
         if project.get("delivery_entry"):
             parts.append(
                 "交付验收由平台运行冻结候选中的脚本。入口和必交产物路径：\n"
@@ -550,6 +559,54 @@ class Runner:
     def resources(self, record, data):
         resources = Resources()
         definition = record["data"]["definition"]
+        facts = {
+            "run_id": self.id,
+            "executor": self.project["data"]["executor"],
+            "execution_mode": data.get("execution_mode"),
+            "source_baseline_hash": data.get("source_baseline_hash"),
+            "baseline_validation": data.get("baseline_validation"),
+            "baseline_report": data.get("baseline_report"),
+            "candidate_version": data.get("candidate_version"),
+            "candidate_snapshot": data.get("candidate_snapshot"),
+            "budget": data.get("budget"),
+            "calls_reserved": data.get("calls_reserved", 0),
+            "tokens_charged": data.get("tokens_charged", 0),
+            "confirmed_decisions": data.get("confirmed_decisions", []),
+            "scope": "平台记录的运行事实，不是模型生成声明。平台调用预算与项目算法求值预算不同；平台缺环境或额度会由执行器明确返回，不需要项目节点索取供应商内部账本或管理凭据。",
+        }
+        resources.add(
+            "evidence:requirements",
+            "本次运行最新需求与验收条目（来源见各条目）",
+            lambda: json.dumps(data.get("requirements", []), ensure_ascii=False),
+        )
+        resources.add(
+            "evidence:runtime",
+            "本次运行、冻结基线、预算及已确认事项",
+            lambda: json.dumps(facts, ensure_ascii=False),
+        )
+        for platform_node in self.records():
+            node_data = platform_node["data"]
+            if node_data.get("stage_id") == "source_baseline" or node_data.get(
+                "test_result"
+            ):
+                for path in node_data.get("artifacts", []):
+                    resources.file("evidence:" + path, root_for(self.project), path)
+        for label, folder in (
+            ("source", data.get("source_baseline_snapshot")),
+            ("candidate", data.get("candidate_snapshot")),
+        ):
+            if folder:
+                root = Path(folder)
+                entries = file_entries(root)
+                resources.add(
+                    "manifest:" + label,
+                    label + " 冻结文件清单",
+                    lambda root=root, entries=entries: json.dumps(
+                        {"root": str(root), "files": entries}, ensure_ascii=False
+                    ),
+                )
+                for name in entries:
+                    resources.file(label + "-file:" + name, root, name)
         resources.skills(for_node(data.get("skill_snapshot", []), definition))
         latest = self.latest()
         pending = list(reversed(definition.get("depends_on", [])))
@@ -564,7 +621,8 @@ class Runner:
                 resources.file("artifact:" + path, root_for(self.project), path)
             pending.extend(item.get("definition", {}).get("depends_on", []))
         resources.documents(
-            self.store.get(i, "document") for i in data.get("document_ids", [])
+            (self.store.get(i, "document") for i in data.get("document_ids", [])),
+            self.store,
         )
         if definition.get("fix_evidence"):
             resources.add(
@@ -624,14 +682,14 @@ class Runner:
                     if first_seen:
                         ref = "reply:" + id
                         if source := pdf_pages.source(reply_files[id]):
-                            resources.pdf_sources[ref] = source
+                            resources.visual_sources[ref] = source
                         reply_documents.append({"ref": ref, "name": attachment["name"]})
                         resources.add(
                             ref,
                             attachment["name"],
                             lambda attachment=attachment: attachment["text"],
                             origin="用户答复附件",
-                            visual_pages=ref in resources.pdf_sources,
+                            visual_pages=ref in resources.visual_sources,
                         )
                 elif (
                     is_target
@@ -647,26 +705,59 @@ class Runner:
                 + json.dumps(reply_documents, ensure_ascii=False)
             )
         images = attachments.images([reply_files[id] for id in pictures])
-        pdf_images = {}
+        page_images = {}
         if pictures:
             prompt += "\n随当前调用提供的用户答复图片（作为证据资料）：" + json.dumps(
                 [reply_files[id]["data"]["name"] for id in pictures], ensure_ascii=False
             )
-        can_edit = definition["kind"] == "implementation" and not record["data"].get(
-            "member_of"
-        )
+        can_edit = definition["kind"] in {"implementation", "tests"}
+        can_check = definition["kind"] in {"implementation", "tests", "review"}
         draft = NodeDraft(self, record, resources) if can_edit else None
         if draft and draft.files:
             prompt += "\n本节点保留的草稿检查点：\n" + json.dumps(
                 draft.status(), ensure_ascii=False
             )
+        session = NodeSession(
+            self.store, self.store.get(record["id"]), self.providers.secrets()
+        )
+        system = session.configure(system)
+        session.bind_context(
+            {
+                "source_baseline_hash": data.get("source_baseline_hash"),
+                "candidate_version": data.get("candidate_version"),
+                "requirements": data.get("requirements", []),
+                "upstream": [
+                    {
+                        "stage_id": dep,
+                        "summary": item["data"].get("summary", ""),
+                        "code_version": item["data"].get("code_version"),
+                    }
+                    for dep, item in self.latest().items()
+                    if dep in definition.get("depends_on", [])
+                ],
+            }
+        )
         state = self.store.get(record["id"])["data"]
+        if session.messages(limit=1):
+            if state.get("error"):
+                session.append(
+                    "user",
+                    "平台记录的上一尝试错误，请据证继续而不是重放旧交付：\n"
+                    + state["error"],
+                    key="retry-error:"
+                    + digest(state["error"])
+                    + ":"
+                    + str(state.get("attempt", 0)),
+                    kind="validation_error",
+                )
         if state.get("pending_context_compaction"):
             compaction.recover(self.store, self.store.get(record["id"]))
         if state.get("pending_tool_step"):
             recover_tool(self.store, self.store.get(record["id"]))
             state = self.store.get(record["id"])["data"]
         if unknown := state.get("interrupted_tool_step"):
+            if session.messages(limit=1):
+                session.interrupted(unknown)
             prompt += (
                 "\n上一尝试有工具开始但结果未知："
                 + json.dumps(unknown, ensure_ascii=False)
@@ -693,16 +784,139 @@ class Runner:
                         "tool:" + step["id"], root_for(self.project), step["artifact"]
                     )
 
-        async def call(message, *, compress=False):
-            async with self.model_slots:
-                token = image_context.set(
-                    [] if compress else [*images, *pdf_images.values()]
+        async def call(message, *, compress=False, page_batch=None):
+            history = None
+            if not compress and page_batch is None:
+                import base64
+
+                refs = []
+                for image in [*images, *page_images.values()]:
+                    source_ref = image["id"].split(":page:")[0]
+                    source_path = resources.visual_sources.get(source_ref)
+                    source_identity = (
+                        await asyncio.to_thread(
+                            document_evidence.source_hash, source_path
+                        )
+                        if source_path
+                        else None
+                    )
+                    refs.append(
+                        {
+                            "id": image["id"],
+                            "mime": image["mime"],
+                            "sha256": digest(base64.b64decode(image["data"])),
+                            **(
+                                {"source_sha256": source_identity}
+                                if source_identity
+                                else {}
+                            ),
+                        }
+                    )
+                session.attach_images(refs)
+                projection = await session.project(
+                    compact_history,
+                    (
+                        context_tokens - data["budget"]["output_tokens"]
+                        if context_tokens
+                        and context_tokens > data["budget"]["output_tokens"]
+                        else context_tokens
+                    ),
                 )
+                if not projection or projection[-1]["role"] != "user":
+                    session.append("user", message, kind="continuation")
+                    projection = await session.project()
+                for item in projection:
+                    restored = []
+                    for ref in item.pop("image_refs", []):
+                        if ref.get("source_sha256"):
+                            source_path = resources.visual_sources.get(
+                                ref["id"].split(":page:")[0]
+                            )
+                            if (
+                                not source_path
+                                or await asyncio.to_thread(
+                                    document_evidence.source_hash, source_path
+                                )
+                                != ref["source_sha256"]
+                            ):
+                                raise DomainError(
+                                    "会话原件版本已变化，无法沿用图像证据", 409
+                                )
+                        restored_count = len(restored)
+                        available = next(
+                            (
+                                image
+                                for image in [*images, *page_images.values()]
+                                if image["id"] == ref["id"]
+                            ),
+                            None,
+                        )
+                        if (
+                            available
+                            and digest(base64.b64decode(available["data"]))
+                            == ref["sha256"]
+                        ):
+                            restored.append(available)
+                        else:
+                            parts = ref["id"].split(":")
+                            if (
+                                len(parts) == 4
+                                and parts[0] in {"doc", "reply"}
+                                and parts[2] == "page"
+                            ):
+                                source = resources.visual_sources.get(
+                                    parts[0] + ":" + parts[1]
+                                )
+                                if source:
+                                    blob = await asyncio.to_thread(
+                                        pdf_pages.open_page, source, int(parts[3])
+                                    )
+                                    if digest(blob) != ref["sha256"]:
+                                        raise DomainError(
+                                            "会话原页证据已变化，无法沿用", 409
+                                        )
+                                    restored.append(
+                                        {
+                                            "id": ref["id"],
+                                            "mime": ref["mime"],
+                                            "data": base64.b64encode(blob).decode(
+                                                "ascii"
+                                            ),
+                                        }
+                                    )
+                            elif ref["id"] in reply_files:
+                                restored.extend(
+                                    attachments.images([reply_files[ref["id"]]])
+                                )
+                            if len(restored) == restored_count:
+                                raise DomainError("会话图像证据已缺失，无法沿用", 409)
+                        if (
+                            digest(base64.b64decode(restored[-1]["data"]))
+                            != ref["sha256"]
+                        ):
+                            raise DomainError("会话图像证据已变化，无法沿用", 409)
+                    if restored:
+                        item["images"] = restored
+                history, latest = projection[:-1], projection[-1]
+                message = latest["content"]
+                request_images = latest.get("images", [])
+            else:
+                request_images = list(page_batch[0]) if page_batch else []
+            async with self.model_slots:
+                token = image_context.set(request_images)
                 try:
                     response = await self.providers.generate(
                         definition.get("provider_id") or data["provider_id"],
                         definition.get("model") or data.get("model"),
-                        "你只负责忠实压缩历史资料，返回 JSON。" if compress else system,
+                        (
+                            page_batch[1]
+                            if page_batch
+                            else (
+                                "你只负责忠实压缩历史资料，返回 JSON。"
+                                if compress
+                                else system
+                            )
+                        ),
                         message,
                         self.project["id"],
                         self.id,
@@ -715,12 +929,30 @@ class Runner:
                         reasoning_effort=definition.get("reasoning_effort")
                         or data.get("reasoning_effort")
                         or "auto",
+                        **({"history": history} if history is not None else {}),
                     )
                 finally:
                     image_context.reset(token)
             calls = self.store.get(record["id"])["data"].get("calls", [])
             self.store.patch(record["id"], {"calls": [*calls, response["call_id"]]})
-            return json_output(response["text"])
+            if not compress and page_batch is None:
+                session.last_call_id = response["call_id"]
+            try:
+                return json_output(response["text"])
+            except DomainError as error:
+                if not compress and page_batch is None:
+                    session.append(
+                        "assistant",
+                        response["text"],
+                        kind="invalid_response",
+                        call_id=response["call_id"],
+                    )
+                    session.append(
+                        "user",
+                        "平台无法解析这次JSON答复，请纠正输出结构：" + str(error),
+                        kind="validation_error",
+                    )
+                raise
 
         def record_read(info, offset, count, truncated):
             current = self.store.get(record["id"])["data"]
@@ -753,6 +985,131 @@ class Runner:
 
         def record_unread(missing):
             self.store.patch(record["id"], {"required_unread": missing})
+
+        async def prepare_document_pages(request):
+            if not isinstance(request, dict):
+                return {"error": "请选择冻结资料中的文档和页码"}
+            ref = request.get("ref")
+            if (
+                not isinstance(ref, str)
+                or not ref.startswith("doc:")
+                or ref not in resources.visual_sources
+            ):
+                return {"error": "多页转写只读取该运行已导入的原件"}
+            try:
+                wanted = document_evidence.pages(request.get("pages"))
+                path = resources.visual_sources[ref]
+                count = await asyncio.to_thread(pdf_pages.open_page, path)
+                if max(wanted) > count:
+                    return {"error": f"原件只有 {count} 页"}
+                checksum = await asyncio.to_thread(document_evidence.source_hash, path)
+            except (DomainError, OSError) as error:
+                return {"error": str(error)}
+            doc = self.store.get(ref.removeprefix("doc:"), "document")
+            async with self.document_evidence_lock:
+                checksum = await asyncio.to_thread(document_evidence.source_hash, path)
+                return await transcribe_missing_pages(doc, path, checksum, wanted)
+
+        async def transcribe_missing_pages(doc, path, checksum, wanted):
+            existing = {
+                item["data"]["page"]: item
+                for item in document_evidence.shared_pages(self.store, doc["id"])
+                if item["data"]["source_sha256"] == checksum
+                and item["data"]["page"] in wanted
+            }
+            missing = [page for page in wanted if page not in existing]
+            if missing:
+                if VISUAL_SKILL_REF in resources.items:
+                    info, load = resources.items[VISUAL_SKILL_REF]
+                    guidance = load()
+                else:
+                    skill = next(
+                        item
+                        for item in skill_catalog(self.store)
+                        if item["id"] == DOCUMENT_VISUAL_SKILL
+                    )
+                    info = {
+                        "ref": VISUAL_SKILL_REF,
+                        "name": skill["name"],
+                        "skill": {key: skill[key] for key in ("id", "name", "version")},
+                    }
+                    guidance = skill["content"]
+                record_read(info, 0, len(guidance), False)
+                for offset in range(0, len(missing), 3):
+                    batch = missing[offset : offset + 3]
+                    visual = {}
+                    for page in batch:
+                        evidence = await resources.view_document(
+                            {"ref": "doc:" + doc["id"], "page": page}, visual
+                        )
+                        if "error" in evidence:
+                            return evidence
+                    result = await call(
+                        "图像按下列顺序对应原件页码："
+                        + json.dumps(batch)
+                        + '\n逐页完整转写可读正文、公式、上下标、图题及边界，不压缩或省略内容。无法辨认时明确标注，不补写原件没有的定义。答复仅用 JSON {"pages":[{"page":数字,"markdown":"逐页内容"}]}。',
+                        page_batch=(visual.values(), guidance),
+                    )
+                    if (
+                        await asyncio.to_thread(document_evidence.source_hash, path)
+                        != checksum
+                    ):
+                        return {"error": "原件在转写过程中发生变化，请重新读取"}
+                    extracted = result.get("pages")
+                    if (
+                        not isinstance(extracted, list)
+                        or len(extracted) != len(batch)
+                        or any(
+                            not isinstance(item, dict)
+                            or type(item.get("page")) is not int
+                            or not isinstance(item.get("markdown"), str)
+                            or not item["markdown"].strip()
+                            for item in extracted
+                        )
+                        or {item["page"] for item in extracted} != set(batch)
+                    ):
+                        return {
+                            "error": "视觉模型未返回对应页码的结果，已保留此前成功转写的原页"
+                        }
+                    for item in extracted:
+                        page = item["page"]
+                        markdown = redact(
+                            item["markdown"].strip(), self.providers.secrets()
+                        )
+                        existing[page] = document_evidence.publish(
+                            self.store,
+                            doc,
+                            checksum,
+                            page,
+                            markdown,
+                            info["skill"]["version"],
+                            run_id=self.id,
+                            node_id=record["id"],
+                        )
+                    self.event(
+                        "node.document_pages_read",
+                        "已读取原页并归档共享转写",
+                        record["id"],
+                        document_id=doc["id"],
+                        pages=batch,
+                    )
+            entries = []
+            for page in wanted:
+                item = existing[page]
+                key = resources.add_shared_page(item, path)
+                entries.append(
+                    {
+                        "ref": key,
+                        "page": page,
+                        "markdown": item["data"]["markdown"],
+                        "source_revision": item["data"]["source_revision"],
+                    }
+                )
+            return {
+                "name": doc["data"]["name"],
+                "pages": entries,
+                "note": "本批文本来自对应原页的视觉转写，可按来源与页码复核。",
+            }
 
         async def check_candidate(request):
             return await self.check_development_draft(record, request)
@@ -867,7 +1224,10 @@ class Runner:
 
         async def compact_history(prefix, previous):
             operation = uid()
-            requested = [step["ref"] for step in prefix if step["ref"]]
+            requested = [
+                step.get("ref") or f"session:{session.id}:{step['seq']}"
+                for step in prefix
+            ]
             self.store.patch(
                 record["id"],
                 {
@@ -955,6 +1315,20 @@ class Runner:
                 ],
                 ensure_ascii=False,
             )
+        if requested := state.get("document_evidence_request"):
+            prepared = await prepare_document_pages(requested)
+            if prepared.get("error"):
+                raise DomainError("节点读取原页未完成：" + prepared["error"])
+            self.store.patch(record["id"], {"document_evidence_request": None})
+            session.append(
+                "user",
+                "平台已从本运行的原件逐页提取证据，以下是工具结果，不是用户对业务问题的答复：\n"
+                + json.dumps(prepared, ensure_ascii=False),
+                kind="document_evidence",
+            )
+            prompt += "\n平台已从本运行的原件逐页提取可核对证据，请使用下列实际结果继续，无需请求复传。\n" + json.dumps(
+                prepared, ensure_ascii=False
+            )
         context_tokens = definition.get("context_input_tokens") or data.get(
             "context_input_tokens"
         )
@@ -977,18 +1351,18 @@ class Runner:
                 else data["budget"].get("max_resource_rounds", 4)
             ),
             on_unread=record_unread,
-            on_check=(
-                check_candidate
-                if definition["kind"] == "implementation"
-                and not record["data"].get("member_of")
-                else None
-            ),
+            on_check=check_candidate if can_check else None,
             on_draft=draft.tool if draft else None,
             read_rounds=data["budget"].get("max_resource_rounds", 4),
-            tool_execution=ToolRuntime(self, record, resources, authorize_tools),
+            tool_execution=ToolRuntime(
+                self, record, resources, authorize_tools, session=session
+            ),
+            session=session,
             compact=compact_history,
             context_tokens=context_tokens,
-            pdf_images=pdf_images,
+            page_images=page_images,
+            visual_skill_only=data.get("document_visuals_via_skill", False),
+            on_document_pages=prepare_document_pages,
             on_job_log=job_log if jobs else None,
             on_web_search=(lookup_public if web_permission != "deny" else None),
         )
@@ -1019,10 +1393,43 @@ class Runner:
         for path, content in files.items():
             if any(secret and secret in content for secret in secrets):
                 raise DomainError("模型输出包含实际凭证，已拒绝写入")
-            if path.startswith(("tests/", "src/test/", "docs/")):
+            normalized = (
+                safe_path(self.work, path)
+                .relative_to(self.work.resolve())
+                .as_posix()
+                .casefold()
+            )
+            if normalized.startswith(("tests/", "src/test/", "docs/")):
                 raise DomainError("实现者不得修改测试或阶段文档")
             if owned and path not in owned:
                 raise DomainError("实现者越过 declared owned_files")
+
+    def validate_draft_files(self, definition, files):
+        kind = definition["kind"]
+        if kind not in {"implementation", "tests", "review"}:
+            raise DomainError("当前角色没有草稿执行权限")
+        if files == {}:
+            return
+        if kind == "implementation":
+            return self.validate_implementation_files(definition, files)
+        if kind == "review":
+            raise DomainError("评审者不能修改候选源码或测试")
+        validate_files(files)
+        for path, content in files.items():
+            if not (
+                path.startswith(("tests/", "src/test/"))
+                or path in {"docs/test-plan.md", "docs/test-cases.md"}
+            ):
+                raise DomainError("测试者只能修改新增测试与测试文档")
+            original = safe_path(self.work, path)
+            if (
+                path.startswith(("tests/", "src/test/"))
+                and original.exists()
+                and original.read_text(encoding="utf-8") != content
+            ):
+                raise DomainError("禁止覆盖既有回归测试，请新增用例文件")
+            if any(secret and secret in content for secret in self.providers.secrets()):
+                raise DomainError("模型输出包含实际凭证，已拒绝写入")
 
     async def check_development_draft(
         self, record, request, *, checkpoint=False, on_result=None
@@ -1031,9 +1438,7 @@ class Runner:
         attempt = current.get("attempt", 0)
         checks = current.get("development_checks", [])
         count = sum(item["attempt"] == attempt for item in checks)
-        if checkpoint and len(checks) >= self.data()["budget"].get(
-            "max_node_checks", 6
-        ):
+        if len(checks) >= self.data()["budget"].get("max_node_checks", 6):
             return {"error": "节点草稿试跑预算已用完"}
         if not checkpoint and count >= 2:
             return {"error": "本次节点尝试的两次自检已用完"}
@@ -1059,7 +1464,11 @@ class Runner:
             command_started = True
 
         try:
-            self.validate_implementation_files(current["definition"], files)
+            self.validate_draft_files(current["definition"], files)
+            if current["definition"]["kind"] == "review" and not data.get(
+                "candidate_snapshot"
+            ):
+                raise DomainError("候选尚未冻结，评审暂不能执行检查")
             db_draft = action != "syntax" and data["graph"].get("uses_database", False)
             if db_draft:
                 if data["execution_mode"] != "trusted_local":
@@ -1094,9 +1503,25 @@ class Runner:
                     raise DomainError("当前语言的语法检查入口不适用，可使用 regression")
             with TemporaryDirectory(prefix=".development-", dir=self.root) as temporary:
                 scratch = Path(temporary)
-                async with self.write_lock:
-                    copy_text(self.work, scratch)
-                write_batch(scratch, files)
+                if current["definition"]["kind"] == "review":
+                    copy_text(Path(data["candidate_snapshot"]), scratch)
+                    suite_hash = digest(
+                        json.dumps(self.suite_manifest(self.work), sort_keys=True)
+                    )
+                    if any(
+                        n["data"].get("code_version") == data["candidate_version"]
+                        and n["data"].get("tests_hash") == suite_hash
+                        and n["data"].get("test_result", {}).get("passed")
+                        for n in self.records()
+                    ):
+                        for folder in ("tests", "src/test"):
+                            if (self.work / folder).is_dir():
+                                copy_text(self.work / folder, scratch / folder)
+                else:
+                    async with self.write_lock:
+                        copy_text(self.work, scratch)
+                if files:
+                    write_batch(scratch, files)
                 if action == "short":
                     if config.short_args is None:
                         raise DomainError("尚未确认短测参数")
@@ -1172,12 +1597,18 @@ class Runner:
         definition = record["data"]["definition"]
         members = []
 
-        async def member(role, prompt):
+        async def member(role, prompt, owned_files=None, readonly=False):
             r = self.store.create(
                 "node",
                 {
                     "stage_id": definition["id"] + "_member_" + uid()[:6],
-                    "definition": {**definition, "role": role, "mode": "single"},
+                    "definition": {
+                        **definition,
+                        "role": role,
+                        "mode": "single",
+                        "kind": "review" if readonly else definition["kind"],
+                        "owned_files": owned_files or definition.get("owned_files", []),
+                    },
                     "round": record["data"]["round"],
                     "status": "running",
                     "member_of": record["id"],
@@ -1191,6 +1622,18 @@ class Runner:
             members.append(r["id"])
             self.store.patch(record["id"], {"members": list(members)})
             try:
+                member_session = NodeSession(self.store, r, self.providers.secrets())
+                subtask = digest(prompt)
+                saved_task = self.store.get(member_session.id)["data"].get("subtask")
+                if saved_task and saved_task != subtask:
+                    member_session.append(
+                        "user",
+                        "平台安排同一角色处理新的候选，必须重新核查，不得复用上次结论：\n"
+                        + prompt,
+                        key="subtask:" + subtask,
+                        kind="subtask",
+                    )
+                self.store.patch(member_session.id, {"subtask": subtask})
                 result = await self.model(r, BASE + "\n本次职责：" + role, prompt)
                 if result.get("status") == "needs_input":
                     raise NodeDecision(result, role, self.providers.secrets())
@@ -1209,6 +1652,9 @@ class Runner:
                 )
                 return result
             except NodeDecision as decision:
+                member_session = NodeSession(self.store, r, self.providers.secrets())
+                decision.request["session_id"] = member_session.id
+                member_session.human_question(decision.request)
                 self.store.patch(
                     r["id"],
                     {
@@ -1232,6 +1678,7 @@ class Runner:
                         prompt
                         + "\n只提交此工作包精确 files 清单："
                         + json.dumps(p, ensure_ascii=False),
+                        owned_files=p["files"],
                     )
                     for i, p in enumerate(packages)
                 ),
@@ -1260,6 +1707,7 @@ class Runner:
                 prompt
                 + "\n审查候选实现，返回 summary、issues 数组；每项含 severity(blocking|advisory),requirement,file,quote,verification,description。只有有据阻断项才要求修复。候选："
                 + json.dumps(result, ensure_ascii=False),
+                readonly=True,
             )
             issues = critique.get("issues", [])
             blocking = [
@@ -1383,11 +1831,31 @@ class Runner:
                             "输出结构校验失败，仅纠正一次：" + str(e),
                             record["id"],
                         )
+                        if self.store.get(record["id"])["data"].get("session_id"):
+                            NodeSession(
+                                self.store, record, self.providers.secrets()
+                            ).append(
+                                "user",
+                                "平台交付校验失败，请纠正后重新提交完整阶段结果："
+                                + str(e),
+                                kind="validation_error",
+                            )
                         prompt += (
                             "\n前次响应未能提交可用产物，原因："
                             + str(e)
                             + "。只纠正输出格式和当前阶段交付，返回完整合法 JSON、非空 files 和 summary；不要仅复述计划或返回空文件。"
                         )
+                unresolved = (
+                    self.store.get(record["id"])["data"].get("interrupted_tool_step")
+                    or {}
+                )
+                if unresolved.get("effects") or set(
+                    unresolved.get("operations", [])
+                ) & {"draft", "check", "web_search"}:
+                    raise DomainError(
+                        "需要用户确认：有副作用的工具结果仍未知，请核对日志后明确允许重试，不能直接交付",
+                        409,
+                    )
                 files = value["files"]
                 deletions = self.stage_deletions(
                     definition, record["data"]["round"], value
@@ -1626,6 +2094,9 @@ class Runner:
             )
             self.event("node.interrupted", "节点调用或测试进程已停止", record["id"])
         except NodeDecision as decision:
+            NodeSession(self.store, record, self.providers.secrets()).human_question(
+                decision.request
+            )
             self.store.patch(
                 record["id"],
                 {
@@ -1667,6 +2138,17 @@ class Runner:
                     )
                 )
             )
+            if isinstance(error, DomainError) and not isinstance(
+                error, ProviderFailure
+            ):
+                session_id = self.store.get(record["id"])["data"].get("session_id")
+                if session_id:
+                    NodeSession(self.store, record, self.providers.secrets()).append(
+                        "user",
+                        "平台未接纳上次阶段交付，原结果已保留。请修正以下错误后再提交：\n"
+                        + message,
+                        kind="validation_error",
+                    )
             self.store.patch(
                 record["id"], {"status": status, "error": message, "ended_at": now()}
             )

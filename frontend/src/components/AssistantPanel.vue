@@ -408,7 +408,7 @@ onBeforeUnmount(() => ++generation);
           ><Paperclip :size="16" />附件<input
             type="file"
             multiple
-            accept=".png,.jpg,.jpeg,.webp,.docx,.pdf,.md,.txt,.html,.json,.yaml,.yml"
+            accept=".png,.jpg,.jpeg,.webp,.docx,.pptx,.pdf,.md,.txt,.html,.json,.yaml,.yml"
             :disabled="uploading || busy || !!jobId"
             @change="
               (e: any) => {

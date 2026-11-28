@@ -223,7 +223,10 @@ class Providers:
         node_id=None,
         max_output=8192,
         reasoning_effort=None,
+        *,
+        history=None,
     ):
+        """Generate with optional normalized turns preceding the current user prompt."""
         visited = set()
         last_error = None
         while provider_id and provider_id not in visited and len(visited) < 3:
@@ -249,6 +252,7 @@ class Providers:
                             run_id,
                             node_id,
                             max_output,
+                            history=history,
                         )
                     except ProviderFailure as e:
                         last_error = e
@@ -281,10 +285,24 @@ class Providers:
         raise last_error or ProviderFailure("没有可用的模型配置", 502)
 
     async def _call(
-        self, id, p, system, prompt, project_id, run_id, node_id, max_output
+        self,
+        id,
+        p,
+        system,
+        prompt,
+        project_id,
+        run_id,
+        node_id,
+        max_output,
+        *,
+        history=None,
     ):
         run_id = run_id or operation_context.get()
-        images = image_context.get() or []
+        turns = [
+            *(history or []),
+            {"role": "user", "content": prompt, "images": image_context.get() or []},
+        ]
+        images = [image for turn in turns for image in turn.get("images", [])]
         node_attempt = (
             self.store.get(node_id, "node")["data"].get("attempt", 0)
             if node_id
@@ -300,16 +318,38 @@ class Providers:
         # especially for Chinese requirements. Actual supplier usage replaces the reservation.
         reservation = (
             max_output
-            + len((system + prompt).encode("utf-8"))
+            + len(system.encode("utf-8"))
+            + sum(len(turn["content"].encode("utf-8")) for turn in turns)
             + 128
             + 16000 * len(images)
         )
         if run_id:
             self.store.reserve_call(run_id, reservation)
-        system, prompt = redact(system, self.secrets()), redact(prompt, self.secrets())
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
+        secrets = self.secrets()
+        system = redact(system, secrets)
+        # Keep binary payloads only in the request, never in persisted messages.
+        turns = [
+            {**turn, "content": redact(turn["content"], secrets)} for turn in turns
+        ]
+        messages = [{"role": "system", "content": system}] + [
+            {
+                "role": turn["role"],
+                "content": turn["content"],
+                **(
+                    {
+                        "images": [
+                            {
+                                "id": redact(i["id"], secrets),
+                                "mime": redact(i["mime"], secrets),
+                            }
+                            for i in turn["images"]
+                        ]
+                    }
+                    if turn.get("images")
+                    else {}
+                ),
+            }
+            for turn in turns
         ]
         call = self.store.create(
             "call",
@@ -329,7 +369,8 @@ class Providers:
                 "reasoning_effort": p.get("reasoning_effort", "auto"),
                 "request_parameters": parameters,
                 "image_attachments": [
-                    {"id": i["id"], "mime": i["mime"]} for i in images
+                    {"id": redact(i["id"], secrets), "mime": redact(i["mime"], secrets)}
+                    for i in images
                 ],
             },
             project_id=project_id,
@@ -354,9 +395,33 @@ class Providers:
                 "instructions": system,
                 "input": [
                     {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": prompt}],
+                        "role": turn["role"],
+                        "content": (
+                            turn["content"]
+                            if turn["role"] == "assistant" and not turn.get("images")
+                            else [
+                                {
+                                    "type": (
+                                        "output_text"
+                                        if turn["role"] == "assistant"
+                                        else "input_text"
+                                    ),
+                                    "text": turn["content"],
+                                }
+                            ]
+                            + [
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:"
+                                    + i["mime"]
+                                    + ";base64,"
+                                    + i["data"],
+                                }
+                                for i in turn.get("images", [])
+                            ]
+                        ),
                     }
+                    for turn in turns
                 ],
                 "stream": stream,
                 "store": False,
@@ -365,14 +430,47 @@ class Providers:
         elif protocol == "gemini":
             body = {
                 "systemInstruction": {"parts": [{"text": system}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "contents": [
+                    {
+                        "role": "model" if turn["role"] == "assistant" else "user",
+                        "parts": [{"text": turn["content"]}]
+                        + [
+                            {"inlineData": {"mimeType": i["mime"], "data": i["data"]}}
+                            for i in turn.get("images", [])
+                        ],
+                    }
+                    for turn in turns
+                ],
                 "generationConfig": {"maxOutputTokens": max_output},
             }
             stream = True
         else:
             body = {
                 "model": p["model"],
-                "messages": messages,
+                "messages": [{"role": "system", "content": system}]
+                + [
+                    {
+                        "role": turn["role"],
+                        "content": (
+                            [{"type": "text", "text": turn["content"]}]
+                            + [
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": "data:"
+                                        + i["mime"]
+                                        + ";base64,"
+                                        + i["data"]
+                                    },
+                                }
+                                for i in turn["images"]
+                            ]
+                            if turn.get("images")
+                            else turn["content"]
+                        ),
+                    }
+                    for turn in turns
+                ],
                 "stream": stream,
                 "max_tokens": max_output,
             }
@@ -382,37 +480,6 @@ class Providers:
             body["generationConfig"].update(parameters)
         else:
             body.update(parameters)
-        if images:
-            if protocol == "responses":
-                body["input"][0]["content"].extend(
-                    {
-                        "type": "input_image",
-                        "image_url": "data:" + i["mime"] + ";base64," + i["data"],
-                    }
-                    for i in images
-                )
-            elif protocol == "gemini":
-                body["contents"][0]["parts"].extend(
-                    {"inlineData": {"mimeType": i["mime"], "data": i["data"]}}
-                    for i in images
-                )
-            else:
-                body["messages"] = [
-                    messages[0],
-                    {
-                        "role": "user",
-                        "content": [{"type": "text", "text": prompt}]
-                        + [
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": "data:" + i["mime"] + ";base64," + i["data"]
-                                },
-                            }
-                            for i in images
-                        ],
-                    },
-                ]
         headers = (
             {"x-goog-api-key": key}
             if protocol == "gemini"
