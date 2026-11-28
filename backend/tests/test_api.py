@@ -1074,6 +1074,14 @@ def test_waiting_run_requires_an_answer_before_requeue(client, monkeypatch):
     run = module.store.create(
         "run", {"status": "needs_input"}, project_id=project["id"]
     )
+    node = module.store.create(
+        "node",
+        {
+            "status": "needs_input",
+            "decision_request": {"question": "Which definition?"},
+        },
+        parent_id=run["id"],
+    )
     route = f"/api/runs/{run['id']}/control"
     assert (
         client.post(route, json={"action": "resume", "instruction": " "}).status_code
@@ -1088,6 +1096,10 @@ def test_waiting_run_requires_an_answer_before_requeue(client, monkeypatch):
         .json()["data"]
     )
     assert record["status"] == "queued" and record["input_revision"] == 1
+    assert record["confirmed_decisions"] == [
+        {"questions": ["Which definition?"], "answer": "Confirmed expected behavior"}
+    ]
+    assert module.store.get(node["id"])["data"]["status"] == "pending"
 
 
 @pytest.mark.parametrize("mode", ["records", "files"])

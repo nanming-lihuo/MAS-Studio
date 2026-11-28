@@ -57,6 +57,7 @@ export interface Project {
   executor: string;
   profile: string;
   delivery_entry?: string;
+  allow_public_search?: boolean;
   delivery_outputs?: string[];
   execution_config?: ExecutionConfig | null;
   provider_id: string;

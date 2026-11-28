@@ -28,7 +28,7 @@ from .prompts import BASE, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import ExecutionLog, LogLimitExceeded, execute
-from . import acceptance, database, delivery
+from . import acceptance, compaction, database, delivery, public_search
 from .catalog import run_evidence, write_report_index
 from .resources import Resources
 from .skills import for_node
@@ -44,6 +44,37 @@ TERMINAL = {
     "interrupted",
     "limit_reached",
 }
+
+
+class NodeDecision(DomainError):
+    def __init__(self, value, role, secrets):
+        def text(item, limit):
+            return (
+                redact(item.strip(), secrets)[:limit] if isinstance(item, str) else ""
+            )
+
+        request = value.get("decision_request")
+        request = request if isinstance(request, dict) else {}
+        questions = value.get("questions")
+        if isinstance(questions, list):
+            questions = "；".join(text(item, 240) for item in questions[:5])
+        question = text(
+            request.get("question") or questions or value.get("summary"), 800
+        )
+        options = request.get("options")
+        self.request = {
+            "id": uid(),
+            "question": question or "请确认这一阶段需要采用的要求或定义。",
+            "reason": text(request.get("reason"), 1000),
+            "options": (
+                [option for item in options[:5] if (option := text(item, 400))]
+                if isinstance(options, list)
+                else []
+            ),
+            "requested_by": role,
+            "sources": request.get("verified_sources", []),
+        }
+        super().__init__("需要用户确认：" + self.request["question"], 409)
 
 
 class Runner:
@@ -154,6 +185,9 @@ class Runner:
                         self.running.pop(node_id)
                         if error:
                             self.event("node.error", str(error), node_id)
+                waiting = [
+                    r for r in latest.values() if r["data"]["status"] == "needs_input"
+                ]
                 if (
                     any(
                         r["data"]["status"]
@@ -163,11 +197,11 @@ class Runner:
                             "waiting_provider",
                             "environment_required",
                             "budget_exhausted",
-                            "needs_input",
                         }
                         for r in latest.values()
                     )
                     and not self.running
+                    and not waiting
                 ):
                     bad = next(
                         r
@@ -179,7 +213,6 @@ class Runner:
                             "waiting_provider",
                             "environment_required",
                             "budget_exhausted",
-                            "needs_input",
                         }
                     )
                     self.update(
@@ -235,6 +268,12 @@ class Runner:
                     self.running[record["id"]] = asyncio.create_task(self.stage(record))
                     active_agents.add(definition["agent_id"])
                     capacity -= 1
+                if waiting and not self.running:
+                    self.update(
+                        status="needs_input",
+                        message=waiting[0]["data"].get("error", "节点需要用户确认"),
+                    )
+                    return
                 if not self.running and not completed and not capacity:
                     raise DomainError("没有可调度节点")
                 await asyncio.sleep(0.25)
@@ -440,6 +479,11 @@ class Runner:
             )
         if data.get("instruction"):
             parts.append("本轮追加指令（注意适用范围）：\n" + data["instruction"])
+        if decisions := data.get("confirmed_decisions"):
+            parts.append(
+                "本次运行中用户此前答复的待确认事项：\n"
+                + json.dumps(decisions, ensure_ascii=False)
+            )
         parts.append(
             "平台已冻结源代码基线，哈希："
             + str(data.get("source_baseline_hash", "尚无"))
@@ -534,18 +578,53 @@ class Runner:
             prompt += "\n本节点保留的草稿检查点：\n" + json.dumps(
                 draft.status(), ensure_ascii=False
             )
+        state = self.store.get(record["id"])["data"]
+        if pending := state.get("pending_tool_step"):
+            self.event(
+                "node.tool_interrupted", "工具结果未提交", record["id"], **pending
+            )
+            self.store.patch(
+                record["id"],
+                {"pending_tool_step": None, "interrupted_tool_step": pending},
+            )
+            state["interrupted_tool_step"] = pending
+        if unknown := state.get("interrupted_tool_step"):
+            prompt += (
+                "\n上一尝试有工具开始但结果未知："
+                + json.dumps(unknown, ensure_ascii=False)
+                + "。先检查草稿状态、文件或日志；有副作用的操作须核实结果后再决定是否重复。"
+            )
+        if state.get("tool_steps"):
+            prompt += "\n最近已提交的工具结果索引：\n" + json.dumps(
+                state["tool_steps"][-4:], ensure_ascii=False
+            )
+            for step in state["tool_steps"][-4:]:
+                resources.file(
+                    "tool:" + step["id"], root_for(self.project), step["artifact"]
+                )
+        if checkpoint := state.get("context_compaction"):
+            prompt += "\n此前节点的历史摘要（资料数据）：\n" + checkpoint["summary"]
+            for step in state.get("tool_steps", []):
+                if "tool:" + step["id"] in checkpoint["sources"]:
+                    resources.file(
+                        "tool:" + step["id"], root_for(self.project), step["artifact"]
+                    )
 
-        async def call(message):
+        async def call(message, *, compress=False):
             async with self.model_slots:
                 response = await self.providers.generate(
                     definition.get("provider_id") or data["provider_id"],
                     definition.get("model") or data.get("model"),
-                    system,
+                    "你只负责忠实压缩历史资料，返回 JSON。" if compress else system,
                     message,
                     self.project["id"],
                     self.id,
                     record["id"],
-                    max_output=data["budget"]["output_tokens"],
+                    max_output=(
+                        min(1800, data["budget"]["output_tokens"])
+                        if compress
+                        else data["budget"]["output_tokens"]
+                    ),
                     reasoning_effort=definition.get("reasoning_effort")
                     or data.get("reasoning_effort")
                     or "auto",
@@ -589,6 +668,90 @@ class Runner:
         async def check_candidate(request):
             return await self.check_development_draft(record, request)
 
+        def tool_started(operations):
+            step = {"id": uid(), "operations": operations}
+            self.store.patch(record["id"], {"pending_tool_step": step})
+            self.event("node.tool_started", "、".join(operations), record["id"], **step)
+
+        def tool_finished(observations):
+            current = self.store.get(record["id"])["data"]
+            step = current["pending_tool_step"]
+            content = redact(
+                json.dumps(observations, ensure_ascii=False, indent=2),
+                self.providers.secrets(),
+            )
+            path = self.artifact(record, f"tools/{step['id']}.json", content)
+            self.store.patch(
+                record["id"],
+                {
+                    "pending_tool_step": None,
+                    "tool_steps": [
+                        *current.get("tool_steps", []),
+                        {**step, "artifact": path},
+                    ],
+                },
+            )
+            self.event(
+                "node.tool_result",
+                "已保存工具结果",
+                record["id"],
+                **step,
+                artifact=path,
+            )
+            ref = "tool:" + step["id"]
+            resources.file(ref, root_for(self.project), path)
+            return ref
+
+        async def lookup_public(query):
+            current = self.store.get(record["id"])["data"]
+            count = current.get("public_searches", 0)
+            if count >= 3:
+                return {"error": "此节点的公开检索已达 3 次上限"}
+            self.store.patch(record["id"], {"public_searches": count + 1})
+            result = await public_search.search(query, self.providers.secrets())
+            if result.get("sources"):
+                sources = {
+                    item["id"]: item for item in current.get("public_sources", [])
+                }
+                sources.update({item["id"]: item for item in result["sources"]})
+                self.store.patch(
+                    record["id"], {"public_sources": list(sources.values())}
+                )
+                self.event(
+                    "node.public_search",
+                    "公开检索 · " + result["query"],
+                    record["id"],
+                    sources=result["sources"],
+                )
+            return result
+
+        async def compact_history(prefix, previous):
+            summary = await compaction.summarize(
+                lambda prompt: call(prompt, compress=True), prefix, previous
+            )
+            if not summary:
+                return None
+            summary = redact(summary, self.providers.secrets())
+            current = (
+                self.store.get(record["id"])["data"].get("context_compaction") or {}
+            )
+            sources = list(
+                dict.fromkeys(
+                    [*current.get("sources", []), *(step["ref"] for step in prefix)]
+                )
+            )
+            self.store.patch(
+                record["id"],
+                {"context_compaction": {"summary": summary, "sources": sources}},
+            )
+            self.event(
+                "node.context_compacted",
+                "已压缩较早工具记录",
+                record["id"],
+                sources=sources,
+            )
+            return summary
+
         value = await resources.complete(
             call,
             prompt,
@@ -609,7 +772,25 @@ class Runner:
             ),
             on_draft=draft.tool if draft else None,
             read_rounds=data["budget"].get("max_resource_rounds", 4),
+            on_tool_start=tool_started,
+            on_tool_result=tool_finished,
+            compact=compact_history,
+            on_web_search=(
+                lookup_public
+                if self.project["data"].get("allow_public_search")
+                else None
+            ),
         )
+        if isinstance(request := value.get("decision_request"), dict):
+            refs = request.get("source_refs")
+            allowed = refs[:8] if isinstance(refs, list) else []
+            request["verified_sources"] = [
+                source
+                for source in self.store.get(record["id"])["data"].get(
+                    "public_sources", []
+                )
+                if source["id"] in allowed
+            ]
         if (
             draft
             and value.get("use_checkpoint") is True
@@ -799,6 +980,8 @@ class Runner:
             self.store.patch(record["id"], {"members": list(members)})
             try:
                 result = await self.model(r, BASE + "\n本次职责：" + role, prompt)
+                if result.get("status") == "needs_input":
+                    raise NodeDecision(result, role, self.providers.secrets())
                 self.store.patch(
                     r["id"],
                     {
@@ -813,6 +996,17 @@ class Runner:
                     json.dumps(result, ensure_ascii=False, indent=2),
                 )
                 return result
+            except NodeDecision as decision:
+                self.store.patch(
+                    r["id"],
+                    {
+                        "status": "needs_input",
+                        "decision_request": decision.request,
+                        "error": str(decision),
+                        "ended_at": now(),
+                    },
+                )
+                raise
             except BaseException:
                 self.store.patch(r["id"], {"status": "interrupted", "ended_at": now()})
                 raise
@@ -832,6 +1026,9 @@ class Runner:
                 return_exceptions=True,
             )
             files = {}
+            for result in results:
+                if isinstance(result, NodeDecision):
+                    raise result
             for p, result in zip(packages, results):
                 if isinstance(result, BaseException):
                     raise result
@@ -927,6 +1124,7 @@ class Runner:
                 "started_at": now(),
                 "ended_at": None,
                 "interrupt_requested": False,
+                "decision_request": None,
                 "attempt": self.store.get(record["id"])["data"].get("attempt", 0) + 1,
             },
         )
@@ -958,12 +1156,8 @@ class Runner:
                             else await self.model(record, BASE, prompt)
                         )
                         if value.get("status") == "needs_input":
-                            raise DomainError(
-                                "需要用户确认："
-                                + str(
-                                    value.get("questions")
-                                    or value.get("summary", "需求存在歧义")
-                                )
+                            raise NodeDecision(
+                                value, definition["title"], self.providers.secrets()
                             )
                         self.stage_deletions(definition, record["data"]["round"], value)
                         break
@@ -1115,6 +1309,10 @@ class Runner:
                             "files.written",
                             "已记录 " + str(len(changes)) + " 个文件变更",
                             record["id"],
+                            changes=[
+                                {"path": item["path"], "status": item["status"]}
+                                for item in changes[:100]
+                            ],
                         )
                 if value.get("requirements") and kind == "requirements":
                     self.update(requirements=value["requirements"])
@@ -1215,6 +1413,22 @@ class Runner:
                 },
             )
             self.event("node.interrupted", "节点调用或测试进程已停止", record["id"])
+        except NodeDecision as decision:
+            self.store.patch(
+                record["id"],
+                {
+                    "status": "needs_input",
+                    "decision_request": decision.request,
+                    "error": str(decision),
+                    "ended_at": now(),
+                },
+            )
+            self.event(
+                "node.needs_input",
+                str(decision),
+                record["id"],
+                decision=decision.request,
+            )
         except Exception as error:
             message = (
                 str(error)
@@ -1225,12 +1439,18 @@ class Runner:
                 "waiting_provider"
                 if isinstance(error, ProviderFailure)
                 else (
-                    "budget_exhausted"
-                    if "预算" in message
+                    "needs_input"
+                    if "需要用户确认" in message
                     else (
-                        "environment_required"
-                        if any(s in message for s in ("缺少", "隔离执行", "环境待配置"))
-                        else "needs_input" if "需要用户确认" in message else "failed"
+                        "budget_exhausted"
+                        if "预算" in message
+                        else (
+                            "environment_required"
+                            if any(
+                                s in message for s in ("缺少", "隔离执行", "环境待配置")
+                            )
+                            else "failed"
+                        )
                     )
                 )
             )
@@ -1270,6 +1490,9 @@ class Runner:
                 "## 缺少的必要资料",
                 *[f"- {item}" for item in data["required_unread"]],
             ]
+        if decision := data.get("decision_request"):
+            lines += ["## 待用户确认", decision["question"], decision["reason"]]
+            lines += [f"- {option}" for option in decision["options"]]
         self.artifact(record, "reports/stage.md", "\n\n".join(lines))
 
     def stage_deletions(self, definition, round_number, value):
