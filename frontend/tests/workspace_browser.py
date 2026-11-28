@@ -280,6 +280,47 @@ def run_browser(url, storage):
             "seconds": 60,
             "evaluations": 100,
         }
+        store.patch(runs[0], {"status": "needs_input", "delivery_check": {}})
+        store.create(
+            "node",
+            {
+                "stage_id": "requirements",
+                "round": 1,
+                "status": "needs_input",
+                "definition": {
+                    "id": "requirements",
+                    "kind": "requirements",
+                    "title": "需求分析",
+                },
+                "decision_request": {
+                    "id": "levy-definition",
+                    "requested_by": "需求分析",
+                    "question": "应使用哪个公开定义？",
+                    "reason": "课程摘录没有给出定义。",
+                    "options": ["采用公开定义", "补充原始资料"],
+                },
+            },
+            project_id=ids[0],
+            parent_id=runs[0],
+        )
+        page.reload()
+        page.get_by_role("button", name="补充说明并继续", exact=True).click()
+        modal = page.locator(".modal")
+        expect(modal.get_by_text("应使用哪个公开定义？", exact=False)).to_be_visible()
+        expect(modal.get_by_text("采用公开定义", exact=True)).to_be_visible()
+        submit = modal.get_by_role("button", name="继续运行", exact=True)
+        expect(submit).to_be_disabled()
+        modal.get_by_label("答复", exact=True).fill("确认采用公开定义")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/control")
+        ) as confirmation:
+            submit.click()
+        assert confirmation.value.ok, confirmation.value.text()
+        assert (
+            store.get(runs[0])["data"]["confirmed_decisions"][0]["answer"]
+            == "确认采用公开定义"
+        )
+        assert store.get(runs[0])["data"]["confirmed_decisions"][0]["id"] == "levy-definition"
         assert not errors, errors
         browser.close()
 

@@ -277,6 +277,135 @@ def build_runner(store, tmp_path, cls=FixtureRunner):
     return cls(store, r["id"], "test-worker")
 
 
+@pytest.mark.parametrize(
+    "asking_stage", ["architecture", "implementation", "review", "tests"]
+)
+def test_node_decision_blocks_delivery_and_resumes_with_answer(
+    store, tmp_path, asking_stage
+):
+    class AskingRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if (
+                record["data"]["stage_id"] == asking_stage
+                and "Use source A" not in prompt
+            ):
+                return {
+                    "status": "needs_input",
+                    "decision_request": {
+                        "question": "Which source defines the required behavior?",
+                        "reason": "The supplied document omits the definition.",
+                        "options": ["Use source A", "Supply the original definition"],
+                    },
+                    "files": {"placeholder.py": "raise NotImplementedError\n"},
+                }
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, AskingRunner)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "needs_input"
+    node = runner.latest()[asking_stage]
+    assert node["data"]["decision_request"]["options"][0] == "Use source A"
+    assert not (runner.work / "placeholder.py").exists()
+    assert not (runner.root.parent.parent / "workspace" / "service.py").exists()
+    requirements_id = runner.latest()["requirements"]["id"]
+
+    store.patch(node["id"], {"status": "pending", "error": ""})
+    runner.update(status="queued", instruction="Use source A", input_revision=1)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    assert runner.latest()[asking_stage]["data"]["attempt"] == 2
+    assert runner.latest()[asking_stage]["data"]["decision_request"] is None
+    assert runner.latest()["requirements"]["id"] == requirements_id
+    assert runner.latest()["requirements"]["data"]["attempt"] == 1
+
+
+def test_public_reference_can_be_confirmed_and_reach_downstream(
+    store, tmp_path, monkeypatch
+):
+    from mas.decisions import answer
+
+    class ResearchRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            stage = record["data"]["stage_id"]
+            if stage == "requirements" and "Use the SFU definition" not in prompt:
+                return await Runner.model(self, record, system, prompt)
+            if stage == "implementation":
+                assert "Use the SFU definition" in prompt and "sfu.ca" in prompt
+                return {
+                    "files": {
+                        "objective.py": (
+                            "from math import pi, sin\n"
+                            "def levy(point):\n"
+                            "    w = [(x + 3) / 4 for x in point]\n"
+                            "    return (sin(pi * w[0]) ** 2\n"
+                            "            + sum((v - 1) ** 2 * (1 + 10 * sin(pi * v + 1) ** 2) for v in w[:-1])\n"
+                            "            + (w[-1] - 1) ** 2 * (1 + sin(2 * pi * w[-1]) ** 2))\n"
+                        )
+                    },
+                    "summary": "Implemented the confirmed objective",
+                }
+            if stage == "tests":
+                return {
+                    "files": {
+                        "tests/test_objective.py": (
+                            "from math import sin\n"
+                            "import unittest\n"
+                            "from objective import levy\n"
+                            "class TestObjective(unittest.TestCase):\n"
+                            "    def test_known_values(self):\n"
+                            "        self.assertAlmostEqual(levy([1, 1]), 0)\n"
+                            "        self.assertAlmostEqual(levy([5, 1]), 1 + 10 * sin(1) ** 2)\n"
+                        ),
+                        "docs/test-plan.md": "# Plan\nCheck independent numerical values.",
+                        "docs/test-cases.md": "# Cases\nMinimum and nonzero reference.",
+                    },
+                    "summary": "Generated objective checks",
+                }
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, ResearchRunner)
+    runner.project["data"]["allow_public_search"] = True
+    replies = iter(
+        [
+            {"web_search": "Levy benchmark function SFU"},
+            {
+                "status": "needs_input",
+                "decision_request": {
+                    "question": "Use the public definition?",
+                    "source_refs": ["source:valid", "source:invented"],
+                },
+            },
+        ]
+    )
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps(next(replies)), "call_id": "fixture"}
+
+    async def search(query, secrets):
+        return {
+            "query": query,
+            "sources": [
+                {
+                    "id": "source:valid",
+                    "url": "https://www.sfu.ca/~ssurjano/levy.html",
+                    "title": "Levy",
+                    "excerpt": "Definition",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    monkeypatch.setattr("mas.public_search.search", search)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "needs_input"
+    decision = runner.latest()["requirements"]["data"]["decision_request"]
+    assert [source["id"] for source in decision["sources"]] == ["source:valid"]
+    answer(store, runner.id, {decision["id"]: "Use the SFU definition"})
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    assert runner.latest()["tests"]["data"]["test_result"]["passed"]
+
+
 def test_workflow_delivers_documents_and_real_test_evidence(store, tmp_path):
     runner = build_runner(store, tmp_path)
     asyncio.run(runner.run_job())
@@ -834,9 +963,18 @@ def test_node_tools_resume_and_run_the_saved_draft(store, tmp_path, monkeypatch)
         asyncio.run(Runner.model(runner, record, "fixture", "task"))
     assert (runner.work / "service.py").read_text() == "value = 1\n"
     assert store.get(record["id"])["data"]["draft_checkpoint"]["revision"] == 1
+    saved_steps = store.get(record["id"])["data"]["tool_steps"]
+    assert [step["operations"] for step in saved_steps] == [["read"], ["draft"]]
+    store.patch(
+        record["id"],
+        {"pending_tool_step": {"id": "unfinished", "operations": ["draft"]}},
+    )
     result = asyncio.run(Runner.model(runner, record, "fixture", "task"))
     assert result["files"] == {"service.py": "value = 2\n"}
     assert store.get(record["id"])["data"]["development_checks"][-1]["passed"]
+    assert (
+        store.get(record["id"])["data"]["interrupted_tool_step"]["id"] == "unfinished"
+    )
 
 
 def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp_path):

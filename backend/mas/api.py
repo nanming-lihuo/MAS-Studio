@@ -238,6 +238,7 @@ class ProjectInput(BaseModel):
     executor: str = Field(default="python", pattern="^(python|node|java)$")
     profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
     delivery_entry: str = Field(default="", max_length=500)
+    allow_public_search: bool = False
     delivery_outputs: list[str] = Field(default_factory=list, max_length=30)
     execution_config: ExecutionConfig | None = None
     provider_id: str = ""
@@ -780,6 +781,12 @@ async def control(id: str, body: dict):
             raise DomainError("节点不属于该运行或未在执行", 409)
         return store.patch(node["id"], {"interrupt_requested": True})
     if action == "resume":
+        if "answers" in body:
+            from .decisions import answer
+
+            resumed = answer(store, id, body["answers"])
+            startup_worker()
+            return resumed
         if run["data"]["status"] == "passed":
             raise DomainError("已通过的版本不能复用旧运行修改，请创建修改轮次", 409)
         if any(
@@ -789,6 +796,13 @@ async def control(id: str, body: dict):
             raise DomainError("本项目已有其他活动运行", 409)
         instruction = str(body.get("instruction", "") or "").strip()[:10000]
         awaiting_input = run["data"]["status"] == "needs_input"
+        if awaiting_input and any(
+            node["data"].get("status") == "needs_input"
+            and not node["data"].get("member_of")
+            and (node["data"].get("decision_request") or {}).get("id")
+            for node in store.list("node", parent_id=id, limit=1000)
+        ):
+            raise DomainError("请在运行界面分别答复有编号的节点问题", 409)
         if needs_resume_instruction(run["data"]) and not instruction:
             raise DomainError("请先补充待确认事项，再继续运行", 409)
         updates = {
@@ -798,6 +812,19 @@ async def control(id: str, body: dict):
         }
         if awaiting_input:
             updates["input_revision"] = run["data"].get("input_revision", 0) + 1
+            if instruction:
+                questions = [
+                    node["data"]["decision_request"]["question"]
+                    for node in store.list("node", parent_id=id, limit=1000)
+                    if node["data"].get("status") == "needs_input"
+                    and not node["data"].get("member_of")
+                    and node["data"].get("decision_request")
+                ]
+                if questions:
+                    updates["confirmed_decisions"] = [
+                        *run["data"].get("confirmed_decisions", []),
+                        {"questions": questions, "answer": instruction},
+                    ]
         requeue = run["data"]["status"] not in ACTIVE
         if run["data"]["status"] == "paused":
             updates["status"] = "running"
@@ -1829,7 +1856,8 @@ async def assistant_job(body: dict):
         record["id"],
         {
             "conversation_snapshot": [
-                r["data"] for r in conversation(store, pid, 14, workspace_scope=scope)
+                {**r["data"], "message_id": r["id"]}
+                for r in conversation(store, pid, 60, workspace_scope=scope)
             ]
         },
     )
@@ -2205,6 +2233,11 @@ async def confirm_assistant_action(id: str, body: dict):
                 {
                     "action": kind.split("_")[0],
                     "instruction": args.get("instruction", ""),
+                    **(
+                        {"answers": args["answers"]}
+                        if kind == "resume_run" and "answers" in args
+                        else {}
+                    ),
                 },
             )
             result = {"project_id": pid, "run_id": rid, "message": "运行控制指令已提交"}

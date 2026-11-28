@@ -1,0 +1,154 @@
+import asyncio
+
+import pytest
+
+from mas import compaction, public_search
+from mas.assistant import Assistant
+from mas.config import DomainError
+from mas.decisions import answer
+from mas.resources import Resources
+from mas.providers import Providers
+from mas.store import Store
+
+
+def test_assistant_reuses_saved_summary_in_its_own_scope(tmp_path):
+    store = Store(tmp_path / "assistant.sqlite3")
+    scope = "first-project"
+    messages = [
+        store.create(
+            "chat", {"role": "user", "content": f"history {i}"}, project_id=scope
+        )
+        for i in range(18)
+    ]
+    history = [{**item["data"], "message_id": item["id"]} for item in messages]
+    calls = []
+
+    async def model(prompt, **kwargs):
+        calls.append(prompt)
+        return {"summary": "The confirmed source is A."}
+
+    def reopen():
+        assistant = Assistant.__new__(Assistant)
+        assistant.store = Store(store.path)
+        assistant.providers = Providers(assistant.store)
+        assistant.data = {"scope": scope}
+        assistant.id = "fixture-job"
+        assistant.model = model
+        return assistant
+
+    first = asyncio.run(reopen().compact_conversation(history))
+    assert asyncio.run(reopen().compact_conversation(history)) == first
+    assert len(calls) == 1 and first["conversation"] == history[-10:]
+    assert first["earlier_conversation_summary"] == "The confirmed source is A."
+    assert store.get(messages[0]["id"])["data"]["content"] == "history 0"
+
+
+def test_numbered_replies_survive_reopen_and_are_idempotent(tmp_path):
+    path = tmp_path / "harness.sqlite3"
+    store = Store(path)
+    run = store.create("run", {"status": "needs_input"}, project_id="p")
+    nodes = [
+        store.create(
+            "node",
+            {
+                "status": "needs_input",
+                "attempt": 2,
+                "decision_request": {"id": key, "question": key},
+            },
+            parent_id=run["id"],
+        )
+        for key in ("levy", "seed")
+    ]
+    store = Store(path)
+    with pytest.raises(DomainError):
+        answer(store, run["id"], {"levy": "Use SFU", "wrong": "none"})
+    assert store.get(nodes[0]["id"])["data"]["status"] == "needs_input"
+    payload = {"levy": "Use the SFU definition"}
+    first = answer(store, run["id"], payload)
+    assert answer(Store(path), run["id"], payload)["version"] == first["version"]
+    assert first["data"]["confirmed_decisions"][0]["node_id"] == nodes[0]["id"]
+    assert store.get(nodes[1]["id"])["data"]["status"] == "needs_input"
+    assert len(store.events(run["id"])) == 1
+
+
+def test_old_tool_context_is_replaced_but_recent_results_stay():
+    resources = Resources()
+    for index in range(12):
+        resources.add(str(index), str(index), lambda i=index: f"{i:02d}" * 2000)
+    requests = []
+    saved = []
+
+    async def call(prompt):
+        requests.append(prompt)
+        if len(requests) > 4:
+            return {"summary": "finished"}
+        start = (len(requests) - 1) * 3
+        return {"read": [{"ref": str(i)} for i in range(start, start + 3)]}
+
+    def record_result(data):
+        saved.append(data)
+        return f"tool:{len(saved)}"
+
+    async def compact(prefix, previous):
+        async def model(prompt):
+            assert "tool:1" in prompt
+            return {"summary": "read source tool:1"}
+
+        return await compaction.summarize(model, prefix, previous)
+
+    result = asyncio.run(
+        resources.complete(
+            call,
+            "Task",
+            lambda *_: None,
+            rounds=5,
+            on_tool_result=record_result,
+            compact=compact,
+        )
+    )
+    assert result["summary"] == "finished"
+    assert len(saved) == 4 and saved[0][0]["text"].startswith("000000")
+    assert "read source tool:1" in requests[-1] and "000000000000" not in requests[-1]
+    assert "090909090909" in requests[-1]
+
+
+def test_search_only_sends_public_terms_and_keeps_external_evidence(monkeypatch):
+    sent = []
+    monkeypatch.setenv("MAS_TAVILY_API_KEY", "fake-search-key")
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        @property
+        def content(self):
+            return self
+
+        async def iter_chunked(self, _):
+            yield b'{"results":[{"url":"https://www.sfu.ca/~ssurjano/levy.html","title":"Levy","content":"Definition"}]}'
+
+    class Session(Response):
+        def __init__(self, **kwargs):
+            pass
+
+        def post(self, url, **kwargs):
+            sent.append((url, kwargs))
+            return Response()
+
+    monkeypatch.setattr(public_search.aiohttp, "ClientSession", Session)
+    assert "error" in asyncio.run(public_search.search("C:\\private.txt", []))
+    assert "error" in asyncio.run(
+        public_search.search("secret-credential", ["secret-credential"])
+    )
+    assert not sent
+    result = asyncio.run(public_search.search("Levy benchmark function SFU", []))
+    assert sent[0][1]["json"]["query"] == "Levy benchmark function SFU"
+    assert sent[0][1]["allow_redirects"] is False
+    assert result["sources"][0]["id"].startswith("source:")
+    assert result["sources"][0]["excerpt"] == "Definition"
+    assert "fake-search-key" not in str(result)

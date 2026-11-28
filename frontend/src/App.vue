@@ -305,6 +305,20 @@ const currentStatus = computed(
 );
 const evidence = computed(() => run.value?.evidence);
 const awaitingInput = computed(() => currentStatus.value === "needs_input" && deliveryCheck.value?.blocking !== "experiment_budget");
+const pendingDecisions = computed(() =>
+  (run.value?.nodes ?? [])
+    .filter((node) => node.data.status === "needs_input" && !node.data.member_of && node.data.decision_request)
+    .map((node) => ({ nodeId: node.id, ...node.data.decision_request }) as {
+      nodeId: string; id?: string; question: string; reason: string; requested_by: string; options: string[];
+      sources?: { id: string; url: string; title: string; excerpt: string }[];
+    }),
+);
+const decisionReplies = ref<Record<string, string>>({});
+const numberedDecisions = computed(() => pendingDecisions.value.filter((item) => item.id));
+const submittedReplies = computed(() => Object.fromEntries(numberedDecisions.value.flatMap(({ id }) => {
+  const answer = decisionReplies.value[id!]?.trim();
+  return answer ? [[id!, answer]] : [];
+})));
 const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
 watch(runningStages, (stages) => {
   const stage = stages.find(
@@ -911,10 +925,12 @@ async function control(action: string) {
       action,
       instruction: instruction.value,
       node_id: stageRun.value?.id,
+      ...(action === "resume" && numberedDecisions.value.length ? { answers: submittedReplies.value } : {}),
     });
     if (run.value?.run.id !== id) return;
     modal.value = "";
     instruction.value = "";
+    decisionReplies.value = {};
     if (action === "resume") {
       if (result.version >= run.value.run.version)
         run.value = { ...run.value, run: result };
@@ -1737,7 +1753,11 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                           .definition.title || e.node_id
                       }}
                     </p>
-                    <pre>{{ e.data }}</pre>
+                    <button v-if="e.data.artifact" class="text-button" @click="openFile(e.data.artifact)">查看工具结果</button>
+                    <ul v-if="e.type === 'files.written' && e.data.changes?.length">
+                      <li v-for="change in e.data.changes" :key="change.path">{{ change.path }} · {{ change.status }}</li>
+                    </ul>
+                    <details><summary>技术详情</summary><pre>{{ e.data }}</pre></details>
                   </details>
                 </section>
                 <section class="content-card" v-if="run?.telemetry">
@@ -1932,6 +1952,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   >
                 </div>
                 <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" :key="project.id" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" v-model:config="draft.execution_config" @valid="briefExecutionValid = $event" :disabled="editLocked" />
+                <label><input type="checkbox" v-model="draft.allow_public_search" :disabled="editLocked" /> 允许节点检索公开资料（查询词会发送至 Tavily）</label>
                 <details>
                   <summary>按需阅读资料的预算</summary>
                   <div class="field-grid">
@@ -2973,6 +2994,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             >
           </div>
           <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" v-model:config="creationDraft.execution_config" @valid="creationExecutionValid = $event" />
+          <label><input type="checkbox" v-model="creationDraft.allow_public_search" /> 允许节点检索公开资料（查询词会发送至 Tavily）</label>
           <label
             >模型供应商<select
               v-model="creationDraft.provider_id"
@@ -3178,7 +3200,24 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <p class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
           </p>
-          <label
+          <section v-for="decision in pendingDecisions" :key="decision.id ?? decision.nodeId">
+            <strong>{{ decision.requested_by }} · {{ decision.question }}</strong>
+            <p v-if="decision.reason">{{ decision.reason }}</p>
+            <ul v-if="decision.sources?.length">
+              <li v-for="source in decision.sources" :key="source.id">
+                <a :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a>
+                <p>{{ source.excerpt }}</p>
+              </li>
+            </ul>
+            <ul v-if="decision.options.length">
+              <li v-for="option in decision.options" :key="option">
+                <button v-if="decision.id" type="button" @click="decisionReplies[decision.id] = option">{{ option }}</button>
+                <template v-else>{{ option }}</template>
+              </li>
+            </ul>
+            <label v-if="decision.id">答复<textarea v-model="decisionReplies[decision.id]" rows="3" /></label>
+          </section>
+          <label v-if="!numberedDecisions.length"
             >{{
               awaitingInput
                 ? "待确认事项的答复（必填）"
@@ -3485,7 +3524,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         ><button
           v-if="modal === 'resume'"
           class="primary"
-          :disabled="!!busy || (awaitingInput && !instruction.trim())"
+          :disabled="!!busy || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim()))"
           @click="control('resume')"
         >
           继续运行</button

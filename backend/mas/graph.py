@@ -254,6 +254,8 @@ def signature(project, graph):
         )
     if project.get("execution_config"):
         fields["execution_config"] = project["execution_config"]
+    if project.get("allow_public_search"):
+        fields["allow_public_search"] = True
     for key in ("builtin_skills", "skill_ids"):
         if key in project:
             fields[key] = project[key]
