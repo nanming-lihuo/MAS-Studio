@@ -29,12 +29,16 @@ const props = defineProps<{
   files: FileEntry[];
   openPath?: string;
   running?: boolean;
+  parentVersion?: number;
 }>();
 const emit = defineEmits<{
   (e: "notice", message: string): void;
   (e: "changed"): void;
   (e: "dirty", value: boolean): void;
+  (e: "open-parent"): void;
 }>();
+const workingFileCount = computed(() => props.files.filter(({ path }) => path.startsWith("workspace/")).length);
+const runFileCount = computed(() => props.files.filter(({ path }) => path.startsWith("runs/")).length);
 const tabs = ref<any[]>([]),
   active = ref(""),
   filter = ref(""),
@@ -427,7 +431,14 @@ defineExpose({ open });
         ><button class="quiet small" @click="collapsed = new Set()">展开</button
         ><button class="quiet small" @click="collapseAll">折叠</button>
       </div>
-      <div class="files-count">{{ visible.length }} 个文件 · 按目录分层</div>
+      <div class="files-count">
+        显示 {{ visible.length }} / {{ files.length }} 个本版本文件<br />
+        工作副本 {{ workingFileCount }} · 本版运行文件 {{ runFileCount }}
+      </div>
+      <div v-if="parentVersion !== undefined" class="files-count">
+        上一基线版本的过程文档和报告保存在 v{{ parentVersion }}。
+        <button class="quiet small" @click="emit('open-parent')">查看 v{{ parentVersion }} 的文件</button>
+      </div>
       <div role="tree" aria-label="项目文件目录">
         <button
           v-for="row in rows"
