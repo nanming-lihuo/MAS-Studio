@@ -370,6 +370,463 @@ def test_node_reads_reply_document_and_receives_reply_image(
     assert image_context.get() is None
 
 
+@pytest.mark.parametrize("response_kind", ["required_unread", "needs_input"])
+def test_legacy_node_recovers_listed_pdf_pages_at_final_step(
+    store, tmp_path, monkeypatch, response_kind
+):
+    from PIL import Image
+    from mas.providers import image_context
+    from mas import document_evidence
+
+    runner = build_runner(store, tmp_path, Runner)
+    source = tmp_path / "course.pdf"
+    image = Image.new("RGB", (24, 20), "white")
+    image.save(source, save_all=True, append_images=[image] * 19)
+    doc = store.create(
+        "document",
+        {"name": source.name, "source_path": str(source), "text": "Extracted text"},
+        project_id=runner.project["id"],
+    )
+    runner.update(
+        document_ids=[doc["id"]],
+        skill_snapshot=[],
+        budget={**runner.data()["budget"], "max_resource_rounds": 1},
+    )
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    missing = [
+        "课程 PDF 第 12、13 页：已有文本和 view_pdf 成功回执，但当前没有可目视核对的原页内容。",
+        "课程 PDF 第 14–16、18–20 页：已有文本抽取，但当前没有可目视核对的原页内容。",
+    ]
+    normal_calls = 0
+    seen_pages = []
+
+    async def generate(*args, **kwargs):
+        nonlocal normal_calls
+        if image_context.get():
+            current = [int(item["id"].split(":")[-1]) for item in image_context.get()]
+            seen_pages.extend(current)
+            result = {
+                "pages": [
+                    {"page": page, "markdown": f"Verified page {page}"}
+                    for page in current
+                ]
+            }
+        else:
+            normal_calls += 1
+            if normal_calls == 1:
+                result = {"read": [{"ref": "doc:" + doc["id"]}]}
+            elif normal_calls == 2:
+                result = {
+                    "files": {
+                        "docs/requirements.md": "partial",
+                        "required_unread": missing,
+                    }
+                }
+                if response_kind == "needs_input":
+                    result = {"status": "needs_input", "required_unread": missing}
+            else:
+                assert all(
+                    f"Verified page {page}" in args[3]
+                    for page in [12, 13, 14, 15, 16, 18, 19, 20]
+                )
+                result = {"summary": "Evidence available"}
+        return {"text": json.dumps(result), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    assert (
+        asyncio.run(runner.model(node, "fixture", "task"))["summary"]
+        == "Evidence available"
+    )
+    assert seen_pages == [12, 13, 14, 15, 16, 18, 19, 20]
+    assert runner.data()["skill_snapshot"] == []
+    assert len(document_evidence.shared_pages(store, doc["id"])) == 8
+    assert (
+        store.get(node["id"])["data"]["skill_refs"][0]["id"]
+        == "builtin-document-visuals"
+    )
+
+
+def test_pdf_page_recovery_preserves_human_and_permission_questions(tmp_path):
+    from mas import document_evidence
+
+    index = Resources()
+    index.visual_sources["doc:one"] = tmp_path / "course.pdf"
+    assert (
+        document_evidence.from_result(
+            {
+                "decision_request": {
+                    "question": "请确认课程 PDF 第17页的公式是否应采用SFU定义"
+                }
+            },
+            index,
+        )
+        is None
+    )
+    assert (
+        document_evidence.from_result(
+            {
+                "decision_request": {"permission": {"action": "public_search"}},
+                "required_unread": ["第17页原页没有读取"],
+            },
+            index,
+        )
+        is None
+    )
+    assert document_evidence.from_result(
+        {
+            "required_unread": [
+                "课程 PDF 第12、13页原页没有读取",
+                "第14–16、18–20页原页尚未核对",
+            ]
+        },
+        index,
+    )["pages"] == [12, 13, 14, 15, 16, 18, 19, 20]
+    index.visual_sources["doc:two"] = tmp_path / "other.pdf"
+    assert (
+        document_evidence.from_result(
+            {"required_unread": ["课程 PDF 第12、13页原页没有读取"]}, index
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("suffix", [".pdf", ".PDF"])
+def test_pdf_renders_directly_without_office_or_subprocess(
+    tmp_path, monkeypatch, suffix
+):
+    import io
+    from PIL import Image
+    from mas import pdf_pages
+
+    source = tmp_path / ("original" + suffix)
+    image = Image.new("RGB", (120, 80), "red")
+    image.save(source, format="PDF", save_all=True, append_images=[image])
+    original = source.read_bytes()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("PDF must not invoke Office or launch a process")
+
+    monkeypatch.setattr(pdf_pages, "as_pdf", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    assert pdf_pages.open_page(source) == 2
+    for page in (1, 2):
+        rendered = pdf_pages.open_page(source, page)
+        with Image.open(io.BytesIO(rendered)) as preview:
+            assert preview.format == "PNG"
+            assert preview.width > 0 and preview.height > 0
+            red, green, blue = preview.convert("RGB").getpixel((20, 20))
+            assert red > 200 and green < 30 and blue < 30
+    assert source.read_bytes() == original
+    with pytest.raises(DomainError, match="页码超出范围"):
+        pdf_pages.open_page(source, 3)
+
+
+def test_document_skill_automatically_retrieves_pages_and_shares_evidence(
+    store, tmp_path, monkeypatch
+):
+    from PIL import Image
+    from mas.providers import image_context
+    from mas.skills import snapshot
+
+    runner = build_runner(store, tmp_path, Runner)
+    source = tmp_path / "required.pdf"
+    first = Image.new("RGB", (24, 20), "white")
+    first.save(source, save_all=True, append_images=[first] * 3)
+    doc = store.create(
+        "document",
+        {
+            "name": source.name,
+            "source_path": str(source),
+            "text": "Indexed text",
+            "revision": 2,
+        },
+        project_id=runner.project["id"],
+    )
+    runner.update(
+        document_ids=[doc["id"]],
+        document_visuals_via_skill=True,
+        skill_snapshot=snapshot(store, {}),
+    )
+    definitions = runner.data()["graph"]["nodes"]
+    node = runner.ensure_node(definitions[0], 1)
+    later = runner.ensure_node(definitions[1], 2)
+    observed = []
+    first_call = True
+
+    async def generate(*args, **kwargs):
+        nonlocal first_call
+        visible = image_context.get()
+        prompt = args[3]
+        if visible:
+            pages = [int(item["id"].split(":")[-1]) for item in visible]
+            observed.append(pages)
+            value = {
+                "pages": [
+                    {"page": page, "markdown": f"Page {page} checked"} for page in pages
+                ]
+            }
+        elif first_call:
+            first_call = False
+            assert "转写保留顺序" not in prompt
+            value = {
+                "status": "needs_input",
+                "decision_request": {
+                    "question": "请平台回传 required.pdf 第 1–4 页的原页"
+                },
+            }
+        else:
+            assert all(f"Page {page} checked" in prompt for page in range(1, 5))
+            value = {"summary": "Verified"}
+        return {"text": json.dumps(value), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    assert asyncio.run(runner.model(node, "fixture", "task"))["summary"] == "Verified"
+    assert observed == [[1, 2, 3], [4]]
+    assert (
+        store.get(node["id"])["data"]["skill_refs"][0]["id"]
+        == "builtin-document-visuals"
+    )
+    index = runner.resources(later, runner.data())
+    shared = [ref for ref in index.items if ref.startswith("doc-page:")]
+    assert len(shared) == 4 and all(
+        index.items[ref][1]().startswith("Page ") for ref in shared
+    )
+    store.patch(
+        later["id"],
+        {
+            "document_evidence_request": {
+                "ref": "doc:" + doc["id"],
+                "pages": [1, 2, 3, 4],
+            }
+        },
+    )
+    assert asyncio.run(runner.model(later, "fixture", "task"))["summary"] == "Verified"
+    assert observed == [[1, 2, 3], [4]]
+
+
+def test_single_page_transcription_uses_shared_evidence_and_preserves_long_text(
+    store, tmp_path, monkeypatch
+):
+    from PIL import Image
+    from mas.providers import image_context
+    from mas.skills import snapshot
+    from mas import document_evidence
+
+    runner = build_runner(store, tmp_path, Runner)
+    source = tmp_path / "source.pdf"
+    Image.new("RGB", (24, 20), "white").save(source)
+    doc = store.create(
+        "document",
+        {"name": source.name, "source_path": str(source), "text": "text"},
+        project_id=runner.project["id"],
+    )
+    runner.update(
+        document_ids=[doc["id"]],
+        document_visuals_via_skill=True,
+        skill_snapshot=snapshot(store, {}),
+    )
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    full_text = "Full formula evidence. " * 160
+    requests = 0
+
+    async def generate(*args, **kwargs):
+        nonlocal requests
+        requests += 1
+        if image_context.get():
+            value = {"pages": [{"page": 1, "markdown": full_text}]}
+        elif requests == 1:
+            value = {
+                "view_document": {
+                    "ref": "doc:" + doc["id"],
+                    "page": 1,
+                    "purpose": "transcribe",
+                }
+            }
+        else:
+            assert full_text.strip() in args[3]
+            value = {"summary": "done"}
+        return {"text": json.dumps(value), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    assert asyncio.run(runner.model(node, "fixture", "task"))["summary"] == "done"
+    (saved,) = document_evidence.shared_pages(store, doc["id"])
+    assert saved["data"]["markdown"] == full_text.strip()
+    source.write_bytes(source.read_bytes() + b"\n% changed")
+    with pytest.raises(DomainError, match="原件已变化"):
+        document_evidence.shared_text(saved, source)
+
+
+def test_document_evidence_queue_checks_frozen_inputs_without_user_decisions(
+    store, tmp_path
+):
+    from mas import document_evidence
+
+    runner = build_runner(store, tmp_path)
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    store.patch(
+        node["id"],
+        {"status": "needs_input", "decision_request": {"question": "请提供原页"}},
+    )
+    runner.update(status="needs_input", document_ids=["frozen-doc"])
+    with pytest.raises(DomainError, match="冻结输入"):
+        document_evidence.queue(store, runner.id, node["id"], "other-doc", [1])
+    with pytest.raises(DomainError, match="页码"):
+        document_evidence.queue(store, runner.id, node["id"], "frozen-doc", [0])
+    store.patch(
+        node["id"], {"decision_request": {"permission": {"action": "public_search"}}}
+    )
+    with pytest.raises(DomainError, match="等待项"):
+        document_evidence.queue(store, runner.id, node["id"], "frozen-doc", [1])
+    store.patch(node["id"], {"decision_request": {"question": "请提供原页"}})
+    result = document_evidence.queue(store, runner.id, node["id"], "frozen-doc", [1, 2])
+    assert result["data"]["status"] == "queued"
+    assert not result["data"].get("confirmed_decisions")
+    assert store.get(node["id"])["data"]["document_evidence_request"]["pages"] == [1, 2]
+
+
+def test_pptx_text_import_reports_broken_xml():
+    import io
+    import zipfile
+    from pptx import Presentation
+    from mas.files import extract_document
+
+    buffer = io.BytesIO()
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[6])
+    deck.save(buffer)
+    damaged = io.BytesIO()
+    with zipfile.ZipFile(buffer) as original, zipfile.ZipFile(damaged, "w") as output:
+        for item in original.infolist():
+            output.writestr(
+                item,
+                (
+                    b"<p:sld"
+                    if item.filename == "ppt/slides/slide1.xml"
+                    else original.read(item)
+                ),
+            )
+    with pytest.raises(DomainError, match="PPTX 正文"):
+        extract_document("broken.pptx", damaged.getvalue())
+
+
+def test_office_cleanup_never_kills_an_unrelated_process(tmp_path, monkeypatch):
+    from mas import office_preview
+    import psutil
+
+    path = tmp_path / "instance.json"
+    path.write_text(json.dumps({"pid": 123, "created_at": 20}), encoding="utf-8")
+    killed = []
+
+    class Process:
+        def create_time(self):
+            return 20
+
+        def name(self):
+            return "WINWORD.EXE"
+
+        def kill(self):
+            killed.append(123)
+
+        def wait(self, timeout):
+            pass
+
+    monkeypatch.setattr(psutil, "Process", lambda *_: Process())
+    office_preview.cleanup_office(path, 21)
+    assert not killed
+    path.write_text(json.dumps({"pid": 123, "created_at": 19}), encoding="utf-8")
+    office_preview.cleanup_office(path, 10)
+    assert not killed
+    path.write_text(json.dumps({"pid": 123, "created_at": 20}), encoding="utf-8")
+    office_preview.cleanup_office(path, 10)
+    assert killed == [123]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Office automation")
+@pytest.mark.parametrize("suffix", [".docx", ".pptx"])
+def test_office_export_tracks_only_its_new_instance(tmp_path, monkeypatch, suffix):
+    from types import SimpleNamespace
+    import psutil
+    import win32com.client
+    import win32process
+    from mas.office_preview import export_office
+
+    calls = []
+    document = SimpleNamespace(
+        ExportAsFixedFormat=lambda *args: calls.append("export"),
+        SaveAs=lambda *args: calls.append("export"),
+        Close=lambda *args: calls.append("close"),
+    )
+    probe = SimpleNamespace(
+        Windows=lambda _: SimpleNamespace(Hwnd=200, HWND=lambda: 200),
+        Close=lambda *_: None,
+    )
+    app = SimpleNamespace(
+        HWND=(lambda: 200) if suffix == ".pptx" else 200,
+        Options=SimpleNamespace(),
+        Documents=SimpleNamespace(
+            Add=lambda: probe, Open=lambda *args, **kwargs: document
+        ),
+        Presentations=SimpleNamespace(
+            Add=lambda *_: probe, Open=lambda *args: document, Count=0
+        ),
+        Quit=lambda *args: calls.append("quit"),
+    )
+    before = SimpleNamespace(pid=10, name=lambda: "WINWORD.EXE", create_time=lambda: 1)
+    owned = SimpleNamespace(
+        pid=20,
+        name=lambda: "WINWORD.EXE" if suffix == ".docx" else "POWERPNT.EXE",
+        create_time=lambda: 2,
+    )
+    monkeypatch.setattr(psutil, "process_iter", lambda: [before])
+    monkeypatch.setattr(psutil, "Process", lambda pid: owned)
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda hwnd: (1, 20))
+    monkeypatch.setattr(win32com.client, "DispatchEx", lambda *_: app)
+    from pywintypes import com_error
+
+    def inactive(*args):
+        raise com_error(-1, "inactive", None, None)
+
+    monkeypatch.setattr(win32com.client, "GetActiveObject", inactive)
+    identity = tmp_path / "instance.json"
+    assert (
+        export_office(
+            str(tmp_path / ("source" + suffix)),
+            str(tmp_path / "source.pdf"),
+            str(identity),
+        )
+        == 0
+    )
+    assert json.loads(identity.read_text()) == {"pid": 20, "created_at": 2}
+    assert calls == ["export", "close", "quit"]
+    assert app.AutomationSecurity == 3
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Office automation")
+def test_office_timeout_invokes_scoped_cleanup(tmp_path, monkeypatch):
+    from docx import Document
+    from mas import office_preview
+
+    source = tmp_path / "source.docx"
+    Document().save(source)
+    cleaned = []
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(office_preview.shutil, "which", lambda *_: None)
+    monkeypatch.setattr(office_preview.subprocess, "run", timeout)
+    monkeypatch.setattr(
+        office_preview,
+        "cleanup_office",
+        lambda path, started: cleaned.append(path.name),
+    )
+    office_preview.as_pdf.cache_clear()
+    with pytest.raises(subprocess.TimeoutExpired):
+        office_preview.as_pdf(str(source), (source.stat().st_size, 0, 0))
+    assert cleaned == ["office-instance.json"]
+
+
 def test_team_search_approval_survives_new_member_attempt(store, tmp_path, monkeypatch):
     from mas import public_search
     from mas.decisions import answer
@@ -418,6 +875,16 @@ def test_team_search_approval_survives_new_member_attempt(store, tmp_path, monke
     answer(store, runner.id, {request["id"]: public_search.ALLOW_ONCE})
     assert set(asyncio.run(runner.team(parent, "build"))["files"]) == {"a.py", "b.py"}
     assert len(member_ids) == 2 and searches == ["Levy benchmark definition"]
+    from mas.node_session import NodeSession
+
+    member = next(
+        n
+        for n in store.list("node", parent_id=runner.id, limit=1000)
+        if n["data"].get("team_slot", "").endswith(" 1")
+    )
+    NodeSession(store, member).append(
+        "user", "平台安排一次新的检索，请重新申请授权。", kind="continuation"
+    )
     with pytest.raises(NodeDecision):
         asyncio.run(runner.team(parent, "build"))
     assert len(searches) == 1

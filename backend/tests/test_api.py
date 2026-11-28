@@ -35,6 +35,85 @@ def client(tmp_path, monkeypatch):
         yield client
 
 
+def test_legacy_required_unread_exposes_local_pdf_recovery(client, monkeypatch):
+    from PIL import Image
+    import io
+    from mas.graph import template
+
+    p = (
+        client.post(
+            "/api/projects",
+            json={
+                "name": "Local evidence",
+                "task": "Read original pages",
+                "provider_id": "fixture",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    buffer = io.BytesIO()
+    image = Image.new("RGB", (24, 20), "white")
+    image.save(buffer, format="PDF", save_all=True, append_images=[image] * 19)
+    doc = (
+        client.post(
+            f"/api/projects/{p['id']}/documents",
+            files={"file": ("course.pdf", buffer.getvalue(), "application/pdf")},
+        )
+        .raise_for_status()
+        .json()
+    )
+    run = module.store.create(
+        "run",
+        {
+            "status": "needs_input",
+            "document_ids": [doc["id"]],
+            "graph": template("light"),
+            "budget": module.Budget().model_dump(),
+        },
+        project_id=p["id"],
+    )
+    missing = [
+        "课程 PDF 第12、13页：没有可核对的原页内容。",
+        "课程 PDF 第14–16、18–20页：没有原页内容。",
+    ]
+    node = module.store.create(
+        "node",
+        {
+            "stage_id": "requirements",
+            "definition": {"kind": "requirements"},
+            "status": "needs_input",
+            "round": 1,
+            "required_unread": missing,
+            "error": "必要资料尚未读取",
+        },
+        project_id=p["id"],
+        parent_id=run["id"],
+    )
+    detail = client.get(f"/api/runs/{run['id']}").raise_for_status().json()
+    assert detail["local_document_questions"][node["id"]] == [
+        12,
+        13,
+        14,
+        15,
+        16,
+        18,
+        19,
+        20,
+    ]
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    resumed = (
+        client.post(f"/api/runs/{run['id']}/nodes/{node['id']}/read-local-document")
+        .raise_for_status()
+        .json()
+    )
+    assert resumed["data"]["status"] == "queued"
+    assert not resumed["data"].get("confirmed_decisions")
+    assert module.store.get(node["id"])["data"]["document_evidence_request"][
+        "pages"
+    ] == [12, 13, 14, 15, 16, 18, 19, 20]
+
+
 def test_authentication_and_host_binding(client):
     assert (
         client.get("/api/projects", headers={"host": "attacker.example"}).status_code

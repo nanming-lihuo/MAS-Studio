@@ -1,0 +1,626 @@
+import asyncio
+import json
+
+import pytest
+
+from mas.config import DomainError
+from mas.decisions import answer
+from mas.engine import Runner
+from mas.node_session import NodeSession
+from mas.providers import Providers
+from mas.resources import Resources
+from mas.store import Store
+from mas.tool_runtime import ToolRuntime
+from mas.files import write_batch, file_bytes
+from test_core import build_runner, FixtureRunner
+
+
+def test_node_conversation_survives_question_restart_and_real_debugging(
+    tmp_path, monkeypatch
+):
+    store = Store(tmp_path / "sessions.sqlite3")
+
+    class DevelopingRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return await Runner.model(self, record, system, prompt)
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, DevelopingRunner)
+    runner.update(
+        context_input_tokens=100000,
+        budget={**runner.data()["budget"], "max_node_steps": 15},
+    )
+    write_batch(
+        runner.root.parent.parent / "workspace",
+        {
+            "service.py": "def add(a,b): return a+b\n",
+            "tests/test_existing.py": "import unittest\nfrom service import add\nclass TestExisting(unittest.TestCase):\n def test_sum(self): self.assertEqual(add(2,3),5)\n",
+        },
+    )
+    outputs = iter(
+        [
+            {"read": [{"ref": "file:service.py"}]},
+            {
+                "draft": {
+                    "action": "edit",
+                    "files": {"service.py": "def add(a,b): return a-b\n"},
+                }
+            },
+            {"draft": {"action": "run", "check": "regression"}},
+            {
+                "draft": {
+                    "action": "edit",
+                    "replace": [{"path": "service.py", "old": "a-b", "new": "a+b"}],
+                }
+            },
+            {"draft": {"action": "run", "check": "regression"}},
+            {
+                "status": "needs_input",
+                "decision_request": {
+                    "question": "Which output label belongs in README?",
+                    "options": ["CSV", "JSON"],
+                },
+            },
+            {
+                "draft": {
+                    "action": "edit",
+                    "files": {"README.md": "Output label: CSV\n"},
+                }
+            },
+            {
+                "use_checkpoint": True,
+                "files": {},
+                "summary": "Implemented and self-tested",
+            },
+        ]
+    )
+    seen = []
+
+    async def generate(self, *args, **kwargs):
+        messages = [*kwargs.get("history", []), {"role": "user", "content": args[3]}]
+        seen.append(messages)
+        return {
+            "text": json.dumps(next(outputs)),
+            "call_id": "fixture-" + str(len(seen)),
+        }
+
+    monkeypatch.setattr(Providers, "generate", generate)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "needs_input"
+    node = runner.latest()["implementation"]
+    first_session = node["data"]["session_id"]
+    checks = node["data"]["development_checks"]
+    assert [check["passed"] for check in checks] == [False, True]
+    assert "AssertionError" in (runner.root.parent.parent / checks[0]["log"]).read_text(
+        encoding="utf-8"
+    )
+    request = node["data"]["decision_request"]
+    reopened = Store(store.path)
+    receipt = answer(reopened, runner.id, {request["id"]: "CSV"})
+    assert receipt["data"]["status"] == "queued"
+    assert (
+        answer(reopened, runner.id, {request["id"]: "CSV"})["version"]
+        == receipt["version"]
+    )
+    resumed = DevelopingRunner(reopened, runner.id, "resumed-worker")
+    asyncio.run(resumed.run_job())
+    assert resumed.data()["status"] == "passed", resumed.data()
+    node = resumed.latest()["implementation"]
+    assert node["data"]["session_id"] == first_session
+    assert len(node["data"]["development_checks"]) == 2
+    assert "CSV" in file_bytes(resumed.work, "README.md").decode()
+    after_reply = seen[6]
+    assert any(
+        m["role"] == "assistant" and "Which output label" in m["content"]
+        for m in after_reply
+    )
+    assert any(
+        m["role"] == "user" and "AssertionError" in m["content"] for m in after_reply
+    )
+    assert any(
+        m["role"] == "user" and "CSV" in m["content"] and "答复" in m["content"]
+        for m in after_reply
+    )
+    assert (
+        len(
+            [
+                m
+                for m in NodeSession(reopened, node).messages()
+                if m.get("decision_id") == request["id"] and m["role"] == "user"
+            ]
+        )
+        == 1
+    )
+
+
+def test_response_before_tool_execution_is_replayed_without_another_model_call(
+    tmp_path, monkeypatch
+):
+    store = Store(tmp_path / "pending.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    record = runner.new_node(runner.data()["graph"]["nodes"][0])
+    session = NodeSession(store, record)
+    session.start("Read original material")
+    session.response({"read": [{"ref": "file:service.py"}]})
+    write_batch(runner.work, {"service.py": "VALUE = 42\n"})
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(kwargs.get("history"))
+        assert "42" in args[3]
+        return {"text": '{"summary":"Read completed"}', "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    assert (
+        asyncio.run(runner.model(record, "fixture", "task"))["summary"]
+        == "Read completed"
+    )
+    assert len(calls) == 1
+    assert len(store.get(record["id"])["data"]["tool_steps"]) == 1
+
+
+def test_unknown_execution_is_not_automatically_replayed(tmp_path, monkeypatch):
+    store = Store(tmp_path / "unknown.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(
+        n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+    )
+    record = runner.new_node(definition)
+    session = NodeSession(store, record)
+    session.start("Run a check")
+    session.response({"draft": {"action": "run"}})
+    store.patch(
+        record["id"],
+        {
+            "pending_tool_step": {
+                "id": "crashed",
+                "status": "started",
+                "operations": ["draft"],
+                "effects": ["draft:run"],
+            }
+        },
+    )
+    responses = iter(
+        [
+            {"draft": {"action": "run"}},
+            {"summary": "Unknown execution requires inspection"},
+        ]
+    )
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("Unknown command replayed")
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps(next(responses)), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner, "check_development_draft", forbidden)
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    result = asyncio.run(runner.model(store.get(record["id"]), "fixture", "task"))
+    assert "Unknown" in result["summary"]
+    assert store.get(record["id"])["data"]["interrupted_tool_step"]["id"] == "crashed"
+
+
+def test_session_pagination_stable_team_identity_and_isolation(tmp_path):
+    store = Store(tmp_path / "identity.sqlite3")
+    run = store.create("run", {})
+    parent = store.create(
+        "node", {"stage_id": "build", "round": 1}, parent_id=run["id"]
+    )
+
+    def member(slot):
+        return store.create(
+            "node", {"member_of": parent["id"], "team_slot": slot}, parent_id=run["id"]
+        )
+
+    first = NodeSession(store, member("package-1"))
+    first.start("Task")
+    for i in range(240):
+        first.append("user", str(i))
+    second = NodeSession(Store(store.path), member("package-1"))
+    assert first.id == second.id
+    assert len(second.messages()) == 241
+    page = second.messages(limit=50)
+    assert (
+        len(page) == 50 and len(second.messages(after=page[-1]["seq"], limit=50)) == 50
+    )
+    assert not NodeSession(store, member("package-2")).messages()
+
+
+def test_compaction_retains_decision_and_original_history(tmp_path):
+    store = Store(tmp_path / "compact.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    session.start("Keep the original product contract")
+    for i in range(8):
+        session.response({"read": [i]})
+        session.tool_result([{str(i): "evidence " * 700}])
+    session.human_question({"id": "scope", "question": "Keep the interface?"})
+    session.append(
+        "user", "Keep interface unchanged", kind="human_reply", decision_id="scope"
+    )
+    before = session.messages()
+
+    async def summarize(prefix, previous):
+        assert prefix[-1]["role"] == "user"
+        return "Previously read original evidence"
+
+    projected = asyncio.run(session.project(summarize, 14000))
+    assert len(session.messages()) == len(before)
+    assert "Keep interface unchanged" in json.dumps(projected)
+    assert "original product contract" in json.dumps(projected)
+    assert "Previously read" in json.dumps(projected)
+
+
+def test_changed_instructions_at_same_revision_are_appended_in_order(tmp_path):
+    store = Store(tmp_path / "instructions.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    session.start("Task")
+    for text in ("A", "A", "B", "A"):
+        session.sync_replies({"instruction": text, "input_revision": 1})
+    assert [
+        m["content"].split("\n")[-1]
+        for m in session.messages()
+        if m.get("kind") == "human_reply"
+    ] == ["A", "B", "A"]
+
+
+def test_challenge_review_rechecks_the_new_candidate(tmp_path, monkeypatch):
+    store = Store(tmp_path / "challenge.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    parent = runner.ensure_node(
+        {
+            "id": "team",
+            "title": "Team",
+            "kind": "implementation",
+            "role": "build",
+            "mode": "challenge",
+        },
+        1,
+    )
+    reviewed = []
+
+    async def generate(*args, **kwargs):
+        node = store.get(args[6])
+        role = node["data"]["definition"]["role"]
+        if role == "证据审查者":
+            reviewed.append([*kwargs.get("history", []), {"content": args[3]}])
+            value = (
+                {
+                    "issues": [
+                        {
+                            "severity": "blocking",
+                            "file": "service.py",
+                            "quote": "return a-b",
+                            "requirement": "REQ1",
+                            "verification": "2+3=5",
+                        }
+                    ]
+                }
+                if len(reviewed) == 1
+                else {"issues": []}
+            )
+        else:
+            value = {
+                "files": {
+                    "service.py": (
+                        "def add(a,b): return a-b\n"
+                        if role == "实现者"
+                        else "def add(a,b): return a+b\n"
+                    )
+                }
+            }
+        return {"text": json.dumps(value), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    assert "a+b" in asyncio.run(runner.team(parent, "build"))["files"]["service.py"]
+    assert len(reviewed) == 2
+    assert "a+b" in reviewed[1][-1]["content"]
+
+
+def test_rejected_final_output_is_not_replayed_after_error_is_cleared(
+    tmp_path, monkeypatch
+):
+    store = Store(tmp_path / "reject.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    record = runner.new_node(
+        next(
+            n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+        )
+    )
+    seen = []
+
+    async def generate(*args, **kwargs):
+        seen.append([*kwargs.get("history", []), {"content": args[3]}])
+        value = (
+            {"files": {"tests/test_forbidden.py": "forbidden"}}
+            if len(seen) == 1
+            else {"files": {"service.py": "VALUE = 1\n"}}
+        )
+        return {"text": json.dumps(value), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    assert store.get(record["id"])["data"]["status"] == "failed"
+    store.patch(record["id"], {"status": "pending", "error": ""})
+    asyncio.run(runner.stage(store.get(record["id"])))
+    assert store.get(record["id"])["data"]["status"] == "completed"
+    assert len(seen) == 2
+    assert "平台未接纳" in json.dumps(seen[1], ensure_ascii=False)
+
+
+def test_cancelled_started_effect_is_unknown_and_journaled_atomically(tmp_path):
+    store = Store(tmp_path / "effect.sqlite3")
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(
+            n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+        )
+    )
+    session = NodeSession(store, record)
+    session.start("Task")
+    session.response({"draft": {"action": "edit"}})
+
+    async def cancelled():
+        with pytest.raises(asyncio.CancelledError):
+            async with ToolRuntime(
+                runner, record, Resources(), session=session
+            ).execute({"draft": {"action": "edit"}}, []):
+                raise asyncio.CancelledError
+
+    asyncio.run(cancelled())
+    state = store.get(record["id"])["data"]
+    assert state["interrupted_tool_step"]["status"] == "unknown"
+    assert state["pending_tool_step"] is None
+    assert session.messages()[-1]["kind"] == "tool_result"
+    assert "unknown" in session.messages()[-1]["content"]
+
+
+def test_pdf_image_replays_after_reopen_without_storing_base64(tmp_path, monkeypatch):
+    from PIL import Image
+    from mas.providers import image_context
+
+    store = Store(tmp_path / "images.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    source = tmp_path / "original.pdf"
+    Image.new("RGB", (30, 30), "red").save(source)
+    doc = store.create(
+        "document",
+        {"name": source.name, "source_path": str(source), "text": "image"},
+        project_id=runner.project["id"],
+    )
+    runner.update(document_ids=[doc["id"]])
+    record = runner.new_node(runner.data()["graph"]["nodes"][0])
+    images = []
+    calls = 0
+
+    async def generate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "text": json.dumps(
+                    {"view_pdf": {"ref": "doc:" + doc["id"], "page": 1}}
+                ),
+                "call_id": "first",
+            }
+        if calls == 2:
+            images.extend(image_context.get())
+            raise asyncio.CancelledError
+        assert image_context.get()[0]["data"] == images[0]["data"]
+        return {"text": '{"summary":"Image restored"}', "call_id": "resumed"}
+
+    monkeypatch.setattr(
+        Providers, "generate", lambda self, *args, **kwargs: generate(*args, **kwargs)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runner.model(record, "fixture", "Read image"))
+    resumed = Runner(Store(store.path), runner.id, "new-worker")
+    assert (
+        asyncio.run(resumed.model(store.get(record["id"]), "fixture", "Read image"))[
+            "summary"
+        ]
+        == "Image restored"
+    )
+    session = NodeSession(store, store.get(record["id"]))
+    assert images[0]["data"][:80] not in json.dumps(session.messages())
+    session.append("user", "Inspect again", kind="continuation")
+    source.write_bytes(source.read_bytes() + b"\n% source revision changed")
+    with pytest.raises(DomainError, match="原件版本已变化"):
+        asyncio.run(resumed.model(store.get(record["id"]), "fixture", "Read image"))
+
+
+def test_known_platform_logs_are_read_before_asking_the_user():
+    resources = Resources()
+    resources.add("doc:one", "Text", lambda: "Original material")
+    resources.add(
+        "evidence:runtime",
+        "运行事实",
+        lambda: "Platform budget is recorded, not a missing user authorization",
+    )
+    resources.add(
+        "evidence:baseline",
+        "logs/baseline-execution.txt",
+        lambda: "Traceback: ModuleNotFoundError: algorithms",
+    )
+    calls = []
+
+    async def call(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return {"read": [{"ref": "doc:one"}]}
+        if len(calls) == 2:
+            return {
+                "required_unread": [
+                    "最新冻结基线完整stdout/stderr与traceback未取得",
+                    "正式授权、预算账本未取得",
+                ]
+            }
+        assert "ModuleNotFoundError: algorithms" in prompt
+        assert "Platform budget is recorded" in prompt
+        return {"summary": "Diagnose import path from real evidence"}
+
+    result = asyncio.run(resources.complete(call, "Task", lambda *_: None, rounds=1))
+    assert result["summary"] == "Diagnose import path from real evidence"
+    assert len(calls) == 3
+
+
+def test_runtime_evidence_includes_baseline_traceback_and_source_manifest(tmp_path):
+    store = Store(tmp_path / "evidence.sqlite3")
+    runner = build_runner(store, tmp_path)
+    write_batch(
+        runner.work,
+        {
+            "service.py": "VALUE = 1\n",
+            "tests/test_existing.py": "import unittest\nclass Baseline(unittest.TestCase):\n def test_failure(self): self.assertEqual(1, 2)\n",
+        },
+    )
+    asyncio.run(runner.prepare_baseline())
+    record = runner.new_node(runner.data()["graph"]["nodes"][0])
+    resources = runner.resources(record, runner.data())
+    facts = json.loads(resources.items["evidence:runtime"][1]())
+    assert facts["baseline_validation"]["passed"] is False
+    assert "service.py" in json.loads(resources.items["manifest:source"][1]())["files"]
+    assert "VALUE = 1" in resources.items["source-file:service.py"][1]()
+    assert any(
+        "Traceback" in load()
+        for info, load in resources.items.values()
+        if info["ref"].startswith("evidence:")
+        and info["name"].endswith("baseline-execution.txt")
+    )
+
+
+def test_compaction_failure_keeps_history_and_reopen_projection(tmp_path):
+    store = Store(tmp_path / "failure.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    session.start("Contract")
+    for i in range(7):
+        session.response({"read": i})
+        session.tool_result([{"text": "evidence " * 800}])
+
+    async def no_summary(*args):
+        return None
+
+    before = session.messages()
+    with pytest.raises(DomainError, match="输入预算"):
+        asyncio.run(session.project(no_summary, 3000))
+    assert session.messages() == before
+    assert not store.get(session.id)["data"].get("compacted_through")
+    assert asyncio.run(NodeSession(Store(store.path), node).project()) == asyncio.run(
+        session.project()
+    )
+
+
+def test_question_reply_only_reaches_the_target_team_session(tmp_path):
+    store = Store(tmp_path / "team-answer.sqlite3")
+    run = store.create("run", {"status": "needs_input"}, project_id="project")
+    parent = store.create("node", {"status": "needs_input"}, parent_id=run["id"])
+
+    def member(slot):
+        return store.create(
+            "node", {"member_of": parent["id"], "team_slot": slot}, parent_id=run["id"]
+        )
+
+    first, second = NodeSession(store, member("first")), NodeSession(
+        store, member("second")
+    )
+    first.start("First task")
+    second.start("Second task")
+    request = {"id": "scope", "question": "Choose output", "session_id": first.id}
+    first.human_question(request)
+    store.patch(parent["id"], {"decision_request": request})
+    result = answer(store, run["id"], {"scope": "CSV"})
+    second.sync_replies(result["data"])
+    assert (
+        first.messages()[-1]["role"] == "user"
+        and "CSV" in first.messages()[-1]["content"]
+    )
+    assert len(second.messages()) == 1
+
+
+@pytest.mark.parametrize(
+    "previous,current",
+    [
+        (
+            {"effects": ["draft:run"], "operations": ["draft"]},
+            {"check": {"action": "regression", "files": {}}},
+        ),
+        ({"effects": ["check"], "operations": ["check"]}, {"draft": {"action": "run"}}),
+        ({"operations": ["draft"]}, {"check": {"action": "short", "files": {}}}),
+    ],
+)
+def test_unknown_execution_barrier_cannot_be_bypassed_by_tool_alias(
+    tmp_path, previous, current
+):
+    store = Store(tmp_path / "aliases.sqlite3")
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(runner.data()["graph"]["nodes"][0])
+    store.patch(
+        record["id"],
+        {"interrupted_tool_step": {"id": "unknown", "status": "unknown", **previous}},
+    )
+    observations = []
+
+    async def attempted():
+        async with ToolRuntime(runner, record, Resources()).execute(
+            current, observations
+        ) as allowed:
+            assert allowed is False
+
+    asyncio.run(attempted())
+    assert "阻止重放" in observations[0]["error"]
+    assert store.get(record["id"])["data"]["interrupted_tool_step"]["id"] == "unknown"
+
+
+def test_node_cannot_deliver_while_an_effect_remains_unknown(tmp_path, monkeypatch):
+    store = Store(tmp_path / "unknown-delivery.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    record = runner.new_node(
+        next(
+            n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+        )
+    )
+    store.patch(
+        record["id"],
+        {
+            "interrupted_tool_step": {
+                "id": "unknown",
+                "status": "unknown",
+                "effects": ["draft:run"],
+                "operations": ["draft"],
+            }
+        },
+    )
+
+    async def generate(*args, **kwargs):
+        return {
+            "text": '{"files":{"service.py":"VALUE = 1"},"summary":"done"}',
+            "call_id": "fixture",
+        }
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(store.get(record["id"])))
+    assert store.get(record["id"])["data"]["status"] == "needs_input"
+    assert not (runner.work / "service.py").exists()
+
+
+def test_role_tools_cannot_modify_other_roles_files(tmp_path):
+    store = Store(tmp_path / "permissions.sqlite3")
+    runner = build_runner(store, tmp_path)
+    write_batch(runner.work, {"tests/test_existing.py": "original regression"})
+    for kind, files in [
+        ("review", {"service.py": "changed"}),
+        ("tests", {"service.py": "changed"}),
+        ("tests", {"tests/test_existing.py": "changed"}),
+        ("implementation", {"tests/test_new.py": "changed"}),
+        ("implementation", {"Tests/test_new.py": "changed"}),
+        ("implementation", {"src/Test/Main.java": "changed"}),
+    ]:
+        with pytest.raises(DomainError):
+            runner.validate_draft_files({"kind": kind}, files)
+    runner.validate_draft_files({"kind": "tests"}, {"tests/test_new.py": "new test"})

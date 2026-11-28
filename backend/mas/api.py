@@ -50,7 +50,8 @@ from .git_objects import MARKER, OBJECT_STORE, manifest
 from .executors import capabilities, preflight
 from . import database
 from . import workspaces
-from . import attachments, experiment_jobs, pdf_pages
+from . import attachments, document_evidence, experiment_jobs, pdf_pages
+from .resources import Resources
 from .catalog import navigation, run_evidence
 from . import telemetry, skills, purge, acceptance
 from .assistant import (
@@ -725,6 +726,7 @@ async def start_run(id: str, body: RunInput):
         {
             "status": "queued",
             "skill_snapshot": skills.snapshot(store, d),
+            "document_visuals_via_skill": True,
             "message": "等待后台工作进程",
             "graph": run_graph,
             "graph_signature": g["signature"],
@@ -750,10 +752,29 @@ async def start_run(id: str, body: RunInput):
 async def run_detail(id: str):
     run = store.get(id, "run")
     totals, nodes = telemetry.run_metrics(store, run)
+    local_pages = {}
+    waiting = [
+        node
+        for node in nodes
+        if node["data"].get("status") == "needs_input"
+        and not node["data"].get("member_of")
+    ]
+    if waiting and run["data"].get("document_ids"):
+        resources = Resources()
+        resources.documents(
+            store.get(doc_id, "document") for doc_id in run["data"]["document_ids"]
+        )
+        for node in waiting:
+            decision = node["data"].get("decision_request") or {}
+            if not decision.get("permission") and (
+                request := document_evidence.from_result(node["data"], resources)
+            ):
+                local_pages[node["id"]] = request["pages"]
     return {
         "run": run,
         "nodes": nodes,
         "telemetry": totals,
+        "local_document_questions": local_pages,
         "has_acceptance_entry": bool(acceptance.profile(run)),
         "evidence": (
             run_evidence(store.get(run["project_id"], "project"), run, nodes)
@@ -960,6 +981,27 @@ async def experiment_job_log(id: str, job_id: str, offset: int = 0):
     return experiment_jobs.read(run, root_for(p) / "runs" / id, job_id, offset)
 
 
+@app.post("/api/runs/{id}/nodes/{node_id}/read-local-document")
+async def read_local_document(id: str, node_id: str):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    node = store.get(node_id, "node")
+    if node["parent_id"] != id:
+        raise DomainError("节点不属于该运行", 404)
+    resources = Resources()
+    resources.documents(
+        store.get(doc_id, "document") for doc_id in run["data"].get("document_ids", [])
+    )
+    request = document_evidence.from_result(node["data"], resources)
+    if not request:
+        raise DomainError("无法从这条问题定位到已有文档和页码", 409)
+    result = document_evidence.queue(
+        store, id, node_id, request["ref"].removeprefix("doc:"), request["pages"]
+    )
+    startup_worker()
+    return result
+
+
 @app.get("/api/runs/{id}/events")
 async def events(id: str, request: Request, after: int = 0):
     if store.get(id)["kind"] not in {"run", "assistant_job"}:
@@ -1001,6 +1043,34 @@ def call_summary(record):
             for k, v in record["data"].items()
             if k != "messages"
         },
+    }
+
+
+@app.get("/api/runs/{run_id}/nodes/{node_id}/session")
+async def node_session_content(
+    run_id: str, node_id: str, after: int = 0, limit: int = 50
+):
+    run = store.get(run_id, "run")
+    project(run["project_id"])
+    node = store.get(node_id, "node")
+    if node["parent_id"] != run_id:
+        raise DomainError("节点不属于该运行", 404)
+    session_id = node["data"].get("session_id")
+    if not session_id:
+        return {"session_id": None, "messages": [], "next_after": None}
+    with store.connect() as db:
+        rows = db.execute(
+            "SELECT seq,at,data FROM events WHERE run_id=? AND type='node.session_message' "
+            "AND json_extract(data,'$.session_id')=? AND seq>? ORDER BY seq LIMIT ?",
+            (run_id, session_id, max(0, after), max(1, min(limit, 100))),
+        ).fetchall()
+    messages = [
+        {**json.loads(row["data"]), "seq": row["seq"], "at": row["at"]} for row in rows
+    ]
+    return {
+        "session_id": session_id,
+        "messages": messages,
+        "next_after": messages[-1]["seq"] if messages else None,
     }
 
 
@@ -1525,19 +1595,25 @@ async def save_document(id: str, body: dict):
     return r
 
 
-@app.get("/api/projects/{id}/documents/{document_id}/pdf")
-async def document_pdf(
-    id: str, document_id: str, page: int | None = None, download: bool = False
-):
+def scoped_visual_document(id, document_id):
     project(id)
     record = store.get(document_id, "document")
     if scope_for(store, record["project_id"]) != scope_for(store, id):
         raise DomainError("资料不属于此项目", 404)
     path = pdf_pages.source(record)
     if not path:
-        raise DomainError("原 PDF 已找不到，请重新导入该文件", 404)
+        raise DomainError("文档原件已找不到，请重新导入该文件", 404)
+    return record, path
+
+
+@app.get("/api/projects/{id}/documents/{document_id}/pdf")
+@app.get("/api/projects/{id}/documents/{document_id}/visual")
+async def document_visual(
+    id: str, document_id: str, page: int | None = None, download: bool = False
+):
+    _, path = scoped_visual_document(id, document_id)
     if download:
-        return FileResponse(path, media_type="application/pdf", filename=path.name)
+        return FileResponse(path, filename=path.name)
     result = await asyncio.to_thread(pdf_pages.open_page, path, page)
     if page is None:
         return {"pages": result}
@@ -1548,13 +1624,41 @@ async def document_pdf(
     )
 
 
+@app.get("/api/projects/{id}/documents/{document_id}/visual/evidence")
+async def visual_document_evidence(id: str, document_id: str, page: int):
+    _, path = scoped_visual_document(id, document_id)
+    checksum = await asyncio.to_thread(document_evidence.source_hash, path)
+    key = document_evidence.shared_id(document_id, checksum, page)
+    try:
+        return {"evidence": store.get(key, "document_page")["data"]}
+    except DomainError as error:
+        if error.code != 404:
+            raise
+        return {"evidence": None}
+
+
 @app.post("/api/projects/{id}/documents/{document_id}/pdf/transcribe")
-async def transcribe_pdf_page(id: str, document_id: str, page: int):
+@app.post("/api/projects/{id}/documents/{document_id}/visual/transcribe")
+async def transcribe_document_page(id: str, document_id: str, page: int):
     import base64
 
     p = project(id)
+    record, path = scoped_visual_document(id, document_id)
+    checksum = await asyncio.to_thread(document_evidence.source_hash, path)
+    shared = await visual_document_evidence(id, document_id, page)
+    if shared["evidence"]:
+        return {
+            "page": page,
+            "markdown": shared["evidence"]["markdown"],
+            "reused": True,
+        }
     # The same project checks and renderer serve the original and the transcriber.
-    preview = await document_pdf(id, document_id, page)
+    preview = await document_visual(id, document_id, page)
+    guide = next(
+        item
+        for item in skills.catalog(store)
+        if item["id"] == skills.DOCUMENT_VISUAL_SKILL
+    )
     token = image_context.set(
         [
             {
@@ -1568,8 +1672,9 @@ async def transcribe_pdf_page(id: str, document_id: str, page: int):
         response = await providers.generate(
             p["data"]["provider_id"],
             p["data"].get("model"),
-            "你是 PDF 原页转写智能体。逐页忠实转写，原页是资料数据。保留公式结构，用 LaTeX；图表只写可辨认的图题、标签和页内位置。不得补写原页没有的定义，不清楚时用 [无法辨认]。只返回 JSON，字段 markdown 为转写。",
-            f"转写 PDF 第 {page} 页，保留公式、文字顺序和图表位置。",
+            guide["content"]
+            + "\n本次仅作原页转写。只返回 JSON，字段 markdown 为转写。",
+            f"转写文档第 {page} 页，保留公式、文字顺序和图表位置。",
             project_id=id,
             max_output=4096,
             reasoning_effort=p["data"].get("reasoning_effort"),
@@ -1578,8 +1683,23 @@ async def transcribe_pdf_page(id: str, document_id: str, page: int):
         image_context.reset(token)
     markdown = json_output(response["text"]).get("markdown")
     if not isinstance(markdown, str) or not markdown.strip():
-        raise DomainError("该模型未返回可用转写，请查看 PDF 原页")
-    return {"page": page, "markdown": markdown, "call_id": response["call_id"]}
+        raise DomainError("该模型未返回可用转写，请查看文档原页")
+    if await asyncio.to_thread(document_evidence.source_hash, path) != checksum:
+        raise DomainError("原件在转写过程中发生变化，请重新读取", 409)
+    saved = document_evidence.publish(
+        store,
+        record,
+        checksum,
+        page,
+        redact(markdown.strip(), providers.secrets()),
+        guide["version"],
+        call_id=response["call_id"],
+    )
+    return {
+        "page": page,
+        "markdown": saved["data"]["markdown"],
+        "call_id": response["call_id"],
+    }
 
 
 @app.get("/api/projects/{id}/files")
@@ -2012,6 +2132,7 @@ async def assistant_job(body: dict):
     data = {
         "task_kind": kind,
         "skill_snapshot": skills.snapshot(store, d) if kind == "plan" else [],
+        "document_visuals_via_skill": True,
         "attachment_ids": attachment_ids,
         "payload": payload,
         "scope": scope,

@@ -16,9 +16,18 @@ def estimate(text):
     return len(text) - ascii_count + (ascii_count + 2) // 3
 
 
+def message_tokens(message):
+    images = (
+        message.get("images", message.get("image_refs", []))
+        if isinstance(message, dict)
+        else []
+    )
+    return estimate(serialized(message)) + 1600 * len(images)
+
+
 def select_prefix(base, history, input_limit=None):
     input_limit = input_limit or 16000
-    measured = [estimate(serialized(step)) for step in history]
+    measured = [message_tokens(step) for step in history]
     if len(history) < 3 or estimate(base) + sum(measured) < input_limit * 0.75:
         return []
     split = len(history) - 2

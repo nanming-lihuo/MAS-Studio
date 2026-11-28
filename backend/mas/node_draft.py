@@ -11,7 +11,16 @@ class NodeDraft:
         self.runner = runner
         self.record = record
         self.resources = resources
-        self.path = runner.root / ".node-drafts" / (record["id"] + ".json")
+        data = record["data"]
+        identity = (
+            [record["parent_id"], data["member_of"], data.get("team_slot", "")]
+            if data.get("member_of")
+            else None
+        )
+        key = (
+            "session-" + digest(json.dumps(identity))[:24] if identity else record["id"]
+        )
+        self.path = runner.root / ".node-drafts" / (key + ".json")
         self.state = (
             json.loads(self.path.read_text(encoding="utf-8"))
             if self.path.is_file()
@@ -95,9 +104,7 @@ class NodeDraft:
             if patch.get("sha256") and patch["sha256"] != digest(source):
                 raise DomainError("文件版本已变化，请重新读取文件")
             updated[path] = source.replace(old, new, 1)
-        self.runner.validate_implementation_files(
-            self.record["data"]["definition"], updated
-        )
+        self.runner.validate_draft_files(self.record["data"]["definition"], updated)
         if sum(len(text.encode("utf-8")) for text in updated.values()) > 8_000_000:
             raise DomainError("节点草稿总量超出 8 MB")
         self.save(

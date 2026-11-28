@@ -239,7 +239,7 @@ def import_candidates(paths):
         raise DomainError("请提供 1–20 个明确的本地文件/目录路径")
     from .files import TEXT_EXTS, IGNORE
 
-    allowed = TEXT_EXTS | {".pdf", ".docx"}
+    allowed = TEXT_EXTS | {".pdf", ".docx", ".pptx"}
     result = []
     skipped = []
     for name in paths:
@@ -398,19 +398,20 @@ class Assistant:
             for_node(self.data.get("skill_snapshot", []), {"kind": "plan"})
         )
         resources.documents(
-            latest_documents(self.store, p["id"], self.data.get("document_ids"))
+            latest_documents(self.store, p["id"], self.data.get("document_ids")),
+            self.store,
         )
 
         async def ask(prompt, system, use_attachments=True):
-            pdf_images = {}
+            page_images = {}
 
             async def call(message):
-                if not pdf_images:
+                if not page_images:
                     if use_attachments:
                         return await self.model(message, system)
                     return await self.model(message, system, use_attachments=False)
                 return await self.model(
-                    message, system, use_attachments, pdf_images.values()
+                    message, system, use_attachments, page_images.values()
                 )
 
             def loaded(info, offset, count, truncated):
@@ -435,7 +436,8 @@ class Assistant:
                 prompt,
                 loaded,
                 self.providers.secrets(),
-                pdf_images=pdf_images if use_attachments else None,
+                page_images=page_images if use_attachments else None,
+                visual_skill_only=self.data.get("document_visuals_via_skill", False),
             )
 
         payload = self.data.get("payload", {})

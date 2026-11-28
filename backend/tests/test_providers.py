@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 import json
 from aiohttp import web
 import pytest
@@ -182,6 +183,315 @@ def test_protocol_streaming_ignores_hidden_reasoning_and_records_usage(
         finally:
             image_context.reset(token)
             await server.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protocol", ["chat", "responses", "gemini"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_history_keeps_turns_images_redaction_and_usage(tmp_path, protocol, stream):
+    async def scenario():
+        received = []
+        secret = "private-history-test-token"
+        history = [
+            {"role": "user", "content": "最早需求 " + secret},
+            {"role": "assistant", "content": "请提供参考图？ " + secret},
+            {
+                "role": "user",
+                "content": "这是参考图 " + secret,
+                "images": [
+                    {"id": "past-image", "mime": "image/png", "data": "aGlzdG9yeQ=="}
+                ],
+            },
+            {"role": "assistant", "content": "本次需要什么修改？ " + secret},
+        ]
+        original_history = deepcopy(history)
+        current_images = [
+            {"id": "current-image", "mime": "image/jpeg", "data": "Y3VycmVudA=="},
+            {"id": "second-current-image", "mime": "image/png", "data": "c2Vjb25k"},
+        ]
+        system = "系统约束 " + secret
+        prompt = "修改颜色，这是新图 " + secret
+
+        async def handle(request):
+            body = await request.json()
+            received.append(body)
+            if protocol == "responses":
+                assert body["instructions"] == "系统约束 [已脱敏]"
+                assert body["store"] is False
+                turns = body["input"]
+                assert turns[1]["content"] == "请提供参考图？ [已脱敏]"
+                assert turns[3]["content"] == "本次需要什么修改？ [已脱敏]"
+                texts = [
+                    (
+                        turn["content"]
+                        if isinstance(turn["content"], str)
+                        else turn["content"][0]["text"]
+                    )
+                    for turn in turns
+                ]
+                images_by_turn = [
+                    (
+                        []
+                        if isinstance(turn["content"], str)
+                        else [
+                            part["image_url"]
+                            for part in turn["content"]
+                            if part["type"] == "input_image"
+                        ]
+                    )
+                    for turn in turns
+                ]
+                payload = {
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "done"}],
+                        }
+                    ],
+                    "status": "completed",
+                    "usage": {"total_tokens": 47},
+                }
+                events = [{"type": "response.completed", "response": payload}]
+            elif protocol == "gemini":
+                assert body["systemInstruction"]["parts"] == [
+                    {"text": "系统约束 [已脱敏]"}
+                ]
+                turns = body["contents"]
+                texts = [turn["parts"][0]["text"] for turn in turns]
+                images_by_turn = [
+                    [
+                        "data:"
+                        + part["inlineData"]["mimeType"]
+                        + ";base64,"
+                        + part["inlineData"]["data"]
+                        for part in turn["parts"]
+                        if "inlineData" in part
+                    ]
+                    for turn in turns
+                ]
+                payload = {
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": "done"}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {"totalTokenCount": 47},
+                }
+                events = [payload]
+            else:
+                assert body["messages"][0] == {
+                    "role": "system",
+                    "content": "系统约束 [已脱敏]",
+                }
+                turns = body["messages"][1:]
+                texts = [
+                    (
+                        turn["content"]
+                        if isinstance(turn["content"], str)
+                        else turn["content"][0]["text"]
+                    )
+                    for turn in turns
+                ]
+                images_by_turn = [
+                    (
+                        []
+                        if isinstance(turn["content"], str)
+                        else [
+                            part["image_url"]["url"]
+                            for part in turn["content"]
+                            if part["type"] == "image_url"
+                        ]
+                    )
+                    for turn in turns
+                ]
+                payload = {
+                    "choices": [
+                        {"message": {"content": "done"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"total_tokens": 47},
+                }
+                events = [payload]
+            assistant_role = "model" if protocol == "gemini" else "assistant"
+            assert [turn["role"] for turn in turns] == [
+                "user",
+                assistant_role,
+                "user",
+                assistant_role,
+                "user",
+            ]
+            assert texts == [
+                "最早需求 [已脱敏]",
+                "请提供参考图？ [已脱敏]",
+                "这是参考图 [已脱敏]",
+                "本次需要什么修改？ [已脱敏]",
+                "修改颜色，这是新图 [已脱敏]",
+            ]
+            assert images_by_turn == [
+                [],
+                [],
+                ["data:image/png;base64,aGlzdG9yeQ=="],
+                [],
+                [
+                    "data:image/jpeg;base64,Y3VycmVudA==",
+                    "data:image/png;base64,c2Vjb25k",
+                ],
+            ]
+            assert secret not in json.dumps(body)
+            if not stream and protocol != "gemini":
+                return web.json_response(payload)
+            result = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await result.prepare(request)
+            for value in events:
+                await result.write(("data: " + json.dumps(value) + "\n\n").encode())
+            return result
+
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", handle)
+        server = web.AppRunner(app)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        store = Store(tmp_path / "history.sqlite3")
+        providers = Providers(store)
+        providers.save(
+            "fixture",
+            {
+                "name": "fixture",
+                "base_url": f"http://127.0.0.1:{port}",
+                "protocol": protocol,
+                "model": "fixture-model",
+                "api_key": secret,
+                "enabled": True,
+                "stream": stream,
+            },
+        )
+        run = store.create("run", {"budget": {"max_calls": 3, "max_tokens": 100000}})
+        from mas.providers import image_context
+
+        token = image_context.set(current_images)
+        try:
+            response = await providers.generate(
+                "fixture",
+                None,
+                system,
+                prompt,
+                run_id=run["id"],
+                max_output=512,
+                history=history,
+            )
+            assert response["text"] == "done"
+            assert len(received) == 1
+            call = store.get(response["call_id"])["data"]
+            assert [(m["role"], m["content"]) for m in call["messages"]] == [
+                ("system", "系统约束 [已脱敏]"),
+                *[
+                    (m["role"], m["content"].replace(secret, "[已脱敏]"))
+                    for m in history
+                ],
+                ("user", "修改颜色，这是新图 [已脱敏]"),
+            ]
+            assert "images" not in call["messages"][1]
+            assert call["messages"][3]["images"] == [
+                {"id": "past-image", "mime": "image/png"}
+            ]
+            assert call["messages"][-1]["images"] == [
+                {"id": i["id"], "mime": i["mime"]} for i in current_images
+            ]
+            assert call["image_attachments"] == [
+                {"id": "past-image", "mime": "image/png"},
+                *[{"id": i["id"], "mime": i["mime"]} for i in current_images],
+            ]
+            assert call["reservation_tokens"] == (
+                512
+                + len((system + prompt).encode("utf-8"))
+                + 128
+                + 16000 * 3
+                + sum(len(m["content"].encode("utf-8")) for m in history)
+            )
+            assert call["usage_known"] and call["status"] == "completed"
+            assert response["usage"] == call["usage"]
+            assert store.get(run["id"])["data"]["tokens_charged"] == 47
+            persisted = json.dumps(store.list("call") + store.events(run["id"]))
+            assert secret not in persisted
+            for image in [*history[2]["images"], *current_images]:
+                assert image["data"] not in persisted
+            assert history == original_history
+        finally:
+            image_context.reset(token)
+            await server.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "failure", ["模型服务 HTTP 429", "模型输出达到上限", "模型服务 HTTP 400"]
+)
+def test_history_is_forwarded_through_retry_and_fallback(
+    tmp_path, monkeypatch, failure
+):
+    async def scenario():
+        providers = Providers(Store(tmp_path / "fallback.sqlite3"))
+        for provider_id in ("primary", "backup"):
+            providers.save(
+                provider_id,
+                {
+                    "name": provider_id,
+                    "base_url": "http://127.0.0.1:1",
+                    "protocol": "chat",
+                    "model": provider_id + "-model",
+                    "api_key": "private-fallback-test-token",
+                    "enabled": True,
+                    "fallback_id": "backup" if provider_id == "primary" else None,
+                    "fallback_model": (
+                        "larger-model" if provider_id == "primary" else None
+                    ),
+                },
+            )
+        history = [{"role": "assistant", "content": "哪种颜色？"}]
+        calls = []
+
+        async def fake_call(
+            id,
+            p,
+            system,
+            prompt,
+            project_id,
+            run_id,
+            node_id,
+            max_output,
+            *,
+            history=None,
+        ):
+            calls.append((id, p["model"], history, prompt))
+            if len(calls) == 1:
+                raise ProviderFailure(failure, 502)
+            return {"text": "ok"}
+
+        async def no_sleep(seconds):
+            pass
+
+        monkeypatch.setattr(providers, "_call", fake_call)
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        result = await providers.generate(
+            "primary", None, "sys", "蓝色", history=history
+        )
+        assert result["text"] == "ok"
+        assert len(calls) == 2
+        assert calls[0][:2] == ("primary", "primary-model")
+        expected = (
+            ("primary", "primary-model")
+            if "429" in failure
+            else (
+                ("primary", "larger-model")
+                if "上限" in failure
+                else ("backup", "backup-model")
+            )
+        )
+        assert calls[1][:2] == expected
+        assert all(call[2] is history and call[3] == "蓝色" for call in calls)
 
     asyncio.run(scenario())
 

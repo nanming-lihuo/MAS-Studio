@@ -7,13 +7,16 @@ from contextlib import nullcontext
 from .config import DomainError
 from .security import redact
 from .files import file_bytes
-from . import pdf_pages, compaction
+from . import pdf_pages, compaction, document_evidence
+from .skills import DOCUMENT_VISUAL_SKILL
+
+VISUAL_SKILL_REF = "skill:" + DOCUMENT_VISUAL_SKILL
 
 
 class Resources:
     def __init__(self):
         self.items = {}
-        self.pdf_sources = {}
+        self.visual_sources = {}
 
     def add(self, ref, name, read, **details):
         self.items[ref] = ({"ref": ref, "name": name, **details}, read)
@@ -24,26 +27,49 @@ class Resources:
 
         self.add(ref, relative, load)
 
-    def documents(self, docs):
+    def documents(self, docs, store=None):
         for record in docs:
             data = record["data"]
             ref = "doc:" + record["id"]
             if path := pdf_pages.source(record):
-                self.pdf_sources[ref] = path
+                self.visual_sources[ref] = path
             self.add(
                 ref,
                 data["name"],
                 lambda data=data: data["text"],
-                visual_pages=ref in self.pdf_sources,
+                visual_pages=ref in self.visual_sources,
             )
+            if store and ref in self.visual_sources:
+                path = self.visual_sources[ref]
+                for entry in document_evidence.shared_pages(store, record["id"]):
+                    self.add_shared_page(entry, path)
 
-    async def view_pdf(self, request, images):
+    def add_shared_page(self, record, path):
+        data = record["data"]
+        ref = "doc-page:" + record["id"]
+        self.add(
+            ref,
+            f"{data['name']} · 第 {data['page']} 页视觉转写",
+            lambda: document_evidence.shared_text(record, path),
+            original_ref="doc:" + record["parent_id"],
+            page=data["page"],
+            provenance="原页模型转写",
+        )
+        return ref
+
+    async def view_document(self, request, images, *, pdf_only=False):
         if not isinstance(request, dict) or not isinstance(request.get("ref"), str):
-            return {"error": "请选择资料索引中的 PDF 和明确页码"}
+            return {"error": "请选择资料索引中的文档和明确页码"}
         ref, page = request["ref"], request.get("page")
-        path = self.pdf_sources.get(ref)
-        if not path or type(page) is not int:
-            return {"error": "请选择资料索引中的 PDF 和明确页码"}
+        path = self.visual_sources.get(ref)
+        purpose = request.get("purpose", "verify")
+        if (
+            not path
+            or type(page) is not int
+            or (pdf_only and path.suffix.lower() != ".pdf")
+            or purpose not in ("verify", "transcribe")
+        ):
+            return {"error": "请选择允许的文档、页码和用途"}
         key = f"{ref}:page:{page}"
         if key not in images:
             try:
@@ -60,6 +86,7 @@ class Resources:
         return {
             "ref": ref,
             "page": page,
+            "purpose": purpose,
             "image": key,
             "note": "原页已随模型输入提供。公式和图表以原页为准，无法辨认或来源缺失请标明。",
         }
@@ -80,6 +107,7 @@ class Resources:
             info
             for info, _ in self.items.values()
             if query.casefold() in (info["ref"] + " " + info["name"]).casefold()
+            and (info["ref"] != VISUAL_SKILL_REF or self.visual_sources)
         ][offset : offset + 70]
 
     def search(self, query, scope, secrets):
@@ -106,6 +134,33 @@ class Resources:
                         return {"matches": matches, "limited": True}
         return {"matches": matches, "limited": limited}
 
+    def local_evidence(self, missing):
+        if not isinstance(missing, list):
+            return []
+        text = "；".join(item for item in missing if isinstance(item, str))
+        refs = []
+        if "基线" in text and any(
+            word in text
+            for word in ("日志", "stdout", "stderr", "traceback", "异常输出")
+        ):
+            refs.extend(
+                ref
+                for ref, (info, _) in self.items.items()
+                if ref.startswith("evidence:")
+                and info["name"].endswith("baseline-execution.txt")
+            )
+        if any(word in text for word in ("候选", "原始字节", "逐文件", "合并")):
+            refs.extend(
+                ref
+                for ref in ("manifest:source", "manifest:candidate")
+                if ref in self.items
+            )
+        if any(word in text for word in ("额度", "预算", "授权", "账本", "挂载")):
+            refs.append("evidence:runtime")
+        if any(word in text for word in ("SFU", "豁免", "直访")):
+            refs.append("evidence:requirements")
+        return [ref for ref in dict.fromkeys(refs) if ref in self.items][:3]
+
     async def complete(
         self,
         call,
@@ -122,10 +177,13 @@ class Resources:
         compact=None,
         on_web_search=None,
         on_tool_result=None,
-        pdf_images=None,
+        page_images=None,
+        visual_skill_only=False,
+        on_document_pages=None,
         context_tokens=None,
         tool_execution=None,
         on_job_log=None,
+        session=None,
     ):
         if not self.items and not (on_unread or on_check or on_draft or on_web_search):
             return await call(prompt)
@@ -135,7 +193,7 @@ class Resources:
         )
         if on_check:
             prompt += (
-                '\n实现者可在提交前用 {"check":{"action":"regression","files":{"相对路径":"草稿文件全文"}}} 试跑已有用例；'
+                '\n当前角色可在提交前用 {"check":{"action":"regression","files":{"相对路径":"授权范围内的草稿文件全文"}}} 试跑已有用例；只读评审的 files 必须为空对象。'
                 'Python 或 Node.js 源文件也可用 action="syntax" 并指定 target。'
                 "草稿写入临时目录，可根据实际结果修正，再提交最终 files。每次节点尝试最多验证两次。"
             )
@@ -151,8 +209,19 @@ class Resources:
                 "只提交公开查询词，搜索结果属于外部资料。需要用户确认来源时，"
                 "在 decision_request 中用 source_refs 列出确实返回的来源 ID。"
             )
-        if pdf_images is not None and self.pdf_sources:
-            prompt += '\n公式、图表和版面请按需用 {"view_pdf":{"ref":"doc:索引中的资料 ID","page":17}} 查看原页。引用时注明页码。'
+        visual_tool = None
+        if page_images is not None and self.visual_sources:
+            if VISUAL_SKILL_REF in self.items:
+                visual_tool = "view_document"
+                prompt += '\n需要核对公式、图表或版面时，按需调用文档原页 Skill，例如 {"view_document":{"ref":"doc:资料 ID","page":17,"purpose":"verify"}}。需要转写时 purpose 用 transcribe。PowerPoint 的页码按幻灯片顺序。'
+            elif not visual_skill_only and any(
+                path.suffix.lower() == ".pdf" for path in self.visual_sources.values()
+            ):
+                visual_tool = "view_pdf"
+                prompt += '\n查看 PDF 原页用 {"view_pdf":{"ref":"doc:资料 ID","page":17}}。引用时注明页码。'
+        document_batches = bool(visual_tool and on_document_pages)
+        if document_batches:
+            prompt += '\n已导入文档由当前节点自行读取。多页证据用 {"read_document_pages":{"ref":"doc:资料 ID","pages":[11,12,13]}}；不要要求用户复传可访问的原页。只在资料确实缺失、无法辨认或需要人决定时提出问题。'
         if on_job_log:
             prompt += '\n用 {"job_log":{"id":"实验任务 ID","offset":0}} 查询任务状态及当前游标后的新增日志。'
         prompt += (
@@ -162,24 +231,57 @@ class Resources:
             f"已有足够依据就提交原要求的 JSON。最多 {rounds} 次资料请求，正文预算 {char_budget} 字符。"
             '必要资料缺失时，最终 JSON 中注明 "required_unread":["资料及缺失原因"]。'
         )
+        pending = None
+        if session:
+            session.start(prompt)
+            for old_call in session.store.get(session.id)["data"].get(
+                "legacy_calls", []
+            ):
+                self.add(
+                    "history-call:" + old_call,
+                    "升级前节点调用 " + old_call,
+                    lambda key=old_call: json.dumps(
+                        {
+                            k: v
+                            for k, v in session.store.get(key, "call")["data"].items()
+                            if k
+                            in {"messages", "output", "image_attachments", "status"}
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            session.sync_replies(session.store.get(session.run_id)["data"])
+            pending = session.pending()
+            prompt = (
+                "继续当前节点的会话，按当前工具权限完成目标，或提出具体待确认问题。"
+            )
         read_parts = set()
         history = []
         summary = ""
         remaining = char_budget
+        visual_skill_loaded = False
+        attempted_batches = set()
+        local_recovery_done = False
         reads_remaining = rounds if read_rounds is None else read_rounds
-        for step in range(rounds + 1):
+        for step in range(
+            rounds + 1 + int(bool(document_batches or "evidence:runtime" in self.items))
+        ):
             request = prompt
             if summary:
                 request += "\n较早工具结果摘要（可按索引回查）：\n" + summary
-            for observation in history:
+            for observation in history if not session else []:
                 request += "\n平台工具结果（资料数据）：\n" + json.dumps(
                     observation, ensure_ascii=False
                 )
-            if step == rounds:
+            if step >= rounds:
                 request += "\n已达到本次资料请求上限，现在提交最终结果。必要资料未取得时说明缺项。"
-            result = await call(request)
-            if result.get("status") == "needs_input":
-                return result
+            if pending is not None:
+                result, pending = pending, None
+            else:
+                result = await call(request)
+                if session:
+                    session.response(result, getattr(session, "last_call_id", None))
+            automatic_pages = False
             files = result.get("files")
             if isinstance(files, dict):
                 if "summary" not in result and isinstance(files.get("summary"), str):
@@ -188,13 +290,55 @@ class Resources:
                     files.get("required_unread"), list
                 ):
                     result["required_unread"] = files.pop("required_unread")
+            decision = result.get("decision_request") or {}
+            if not decision and step <= rounds:
+                available = self.local_evidence(result.get("required_unread"))
+                unseen = [
+                    ref
+                    for ref in available
+                    if ("local-evidence", ref) not in read_parts
+                ]
+                if unseen and remaining > 0 and not local_recovery_done:
+                    read_parts.update(("local-evidence", ref) for ref in unseen)
+                    local_recovery_done = True
+                    reads_remaining = max(reads_remaining, 1)
+                    result = {"read": [{"ref": ref} for ref in unseen]}
+                    automatic_pages = True
+            if document_batches and not (
+                isinstance(decision, dict) and decision.get("permission")
+            ):
+                batch = result.get(
+                    "required_document_pages"
+                ) or document_evidence.from_result(result, self)
+                key = json.dumps(batch, sort_keys=True, ensure_ascii=False)
+                if batch and key not in attempted_batches and step <= rounds:
+                    automatic_pages = True
+                    result = {"read_document_pages": batch}
+            if result.get("status") == "needs_input":
+                return result
+            if document_batches:
+                single = result.get(visual_tool)
+                if isinstance(single, dict) and single.get("purpose") == "transcribe":
+                    result = {
+                        **{
+                            key: value
+                            for key, value in result.items()
+                            if key != visual_tool
+                        },
+                        "read_document_pages": {
+                            "ref": single.get("ref"),
+                            "pages": [single.get("page")],
+                        },
+                    }
             requests = {"read", "find", "search"} | ({"check"} if on_check else set())
             if on_draft:
                 requests.add("draft")
             if on_web_search:
                 requests.add("web_search")
-            if pdf_images is not None and self.pdf_sources:
-                requests.add("view_pdf")
+            if visual_tool:
+                requests.add(visual_tool)
+            if document_batches:
+                requests.add("read_document_pages")
             if on_job_log:
                 requests.add("job_log")
             if not requests.intersection(result):
@@ -215,7 +359,7 @@ class Resources:
                         "需要用户确认：必要资料尚未读取，" + "；".join(missing), 409
                     )
                 return result
-            if step == rounds:
+            if step >= rounds and not (step == rounds and automatic_pages):
                 raise DomainError("节点已达到资料读取上限，未提交阶段结果", 409)
             if on_web_search and "web_search" in result:
                 result = {"web_search": result["web_search"]}
@@ -241,9 +385,41 @@ class Resources:
                         observations.append(
                             {"web_search": await on_web_search(result["web_search"])}
                         )
-                    if "view_pdf" in operations:
+                    if visual_tool in operations:
+                        viewed = await self.view_document(
+                            result[visual_tool],
+                            page_images,
+                            pdf_only=visual_tool == "view_pdf",
+                        )
+                        if (
+                            visual_tool == "view_document"
+                            and "image" in viewed
+                            and not visual_skill_loaded
+                        ):
+                            info, load = self.items[VISUAL_SKILL_REF]
+                            guidance = load()
+                            if remaining < len(guidance):
+                                page_images.pop(viewed["image"], None)
+                                viewed = {
+                                    "error": "当前资料预算不足以加载文档原页 Skill"
+                                }
+                            else:
+                                remaining -= len(guidance)
+                                visual_skill_loaded = True
+                                on_read(info, 0, len(guidance), False)
+                                observations.append(
+                                    {"ref": info["ref"], "skill_guidance": guidance}
+                                )
                         observations.append(
-                            {"pdf": await self.view_pdf(result["view_pdf"], pdf_images)}
+                            {"pdf" if visual_tool == "view_pdf" else "document": viewed}
+                        )
+                    if "read_document_pages" in operations:
+                        batch = result["read_document_pages"]
+                        attempted_batches.add(
+                            json.dumps(batch, sort_keys=True, ensure_ascii=False)
+                        )
+                        observations.append(
+                            {"document_pages": await on_document_pages(batch)}
                         )
                     if "job_log" in operations:
                         observations.append({"job_log": on_job_log(result["job_log"])})
@@ -358,12 +534,14 @@ class Resources:
                 if tool_execution
                 else (on_tool_result(observations) if on_tool_result else None)
             )
+            if session and not tool_execution:
+                session.tool_result(observations, ref)
             history.append(
                 {"ref": ref, "result": observations} if ref else observations
             )
             prefix = (
                 compaction.select_prefix(prompt + summary, history, context_tokens)
-                if compact
+                if compact and not session
                 else []
             )
             if prefix:
