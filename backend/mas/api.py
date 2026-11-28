@@ -28,7 +28,7 @@ from .delivery import validate_delivery
 from .run_config import ExecutionConfig, validate_config
 from .store import Store, uid, now
 from .security import safe_path, digest, redact
-from .providers import Providers, public, json_output
+from .providers import Providers, public, image_context, json_output
 from .graph import template, inspect, signature, validate
 from .prompts import BASE, PLAN
 from .files import (
@@ -46,11 +46,11 @@ from .files import (
     materialize_workspace,
     snapshot,
 )
-from .git_objects import OBJECT_STORE, manifest
+from .git_objects import MARKER, OBJECT_STORE, manifest
 from .executors import capabilities, preflight
 from . import database
 from . import workspaces
-from . import attachments
+from . import attachments, experiment_jobs, pdf_pages
 from .catalog import navigation, run_evidence
 from . import telemetry, skills, purge, acceptance
 from .assistant import (
@@ -357,6 +357,12 @@ def create_project_record(body, *, repository=None):
         source = Path(body.source_directory).expanduser().resolve()
         if not source.is_dir():
             raise DomainError("源项目目录不存在")
+        marker = source / MARKER
+        if repository is None and (marker.exists() or marker.is_symlink()):
+            raise DomainError(
+                "这是平台的交付快照目录。请在交付版本中下载 ZIP，解压后导入，或使用版本分支。",
+                409,
+            )
         if base.is_relative_to(source):
             raise DomainError("输出目录不能位于源项目内")
     base.mkdir(parents=True, exist_ok=True)
@@ -697,6 +703,7 @@ async def start_run(id: str, body: RunInput):
         if not specific.get("secret") or not specific.get("enabled", True):
             raise DomainError("节点供应商不可用：" + n["title"])
         n["provider_id"] = target
+        n["context_input_tokens"] = specific.get("context_input_tokens") or 16000
         n["model"] = n.get("model") or (
             effective_model if target == d["provider_id"] else specific.get("model", "")
         )
@@ -724,6 +731,7 @@ async def start_run(id: str, body: RunInput):
             "provider_id": d["provider_id"],
             "model": effective_model,
             "reasoning_effort": effective_effort,
+            "context_input_tokens": provider.get("context_input_tokens") or 16000,
             "budget": d["budget"],
             "execution_mode": d["execution_mode"],
             "project_snapshot": d,
@@ -795,7 +803,16 @@ async def control(id: str, body: dict):
             raise DomainError("节点不属于该运行或未在执行", 409)
         return store.patch(node["id"], {"interrupt_requested": True})
     if action == "resume":
+        retry_steps = body.get("retry_unknown_tools", [])
+        if (
+            not isinstance(retry_steps, list)
+            or len(retry_steps) > 32
+            or any(not isinstance(step, str) for step in retry_steps)
+        ):
+            raise DomainError("工具重试确认格式无效")
         if "answers" in body:
+            if retry_steps:
+                raise DomainError("请分别提交节点答复和工具重试确认", 409)
             from .decisions import answer
 
             resumed = answer(store, id, body["answers"])
@@ -829,6 +846,17 @@ async def control(id: str, body: dict):
             ]
         if needs_resume_instruction(run["data"]) and not (instruction or reply_files):
             raise DomainError("请先补充答复或附件，再继续运行", 409)
+        if retry_steps:
+            if run["data"]["status"] in ACTIVE:
+                raise DomainError("请在运行停止后核对工具结果", 409)
+            interrupted = {
+                step["id"]: node["id"]
+                for node in store.list("node", parent_id=id, limit=1000)
+                if (step := node["data"].get("interrupted_tool_step"))
+                and step.get("id")
+            }
+            if set(retry_steps) - interrupted.keys():
+                raise DomainError("部分工具记录已变化，请刷新", 409)
         updates = {
             "pause_requested": False,
             "cancel_requested": False,
@@ -865,6 +893,14 @@ async def control(id: str, body: dict):
                         },
                     ]
         requeue = run["data"]["status"] not in ACTIVE
+        for step_id in dict.fromkeys(retry_steps):
+            store.patch(interrupted[step_id], {"interrupted_tool_step": None})
+            store.event(
+                id,
+                "node.tool_retry_authorized",
+                {"message": "用户核查后允许重试工具", "id": step_id},
+                interrupted[step_id],
+            )
         if run["data"]["status"] == "paused":
             updates["status"] = "running"
         if requeue:
@@ -915,6 +951,13 @@ async def run_purge_preview(id: str):
 @app.post("/api/runs/{id}/purge")
 async def run_purge(id: str, body: dict):
     return await asyncio.to_thread(purge.execute_run, store, id, body)
+
+
+@app.get("/api/runs/{id}/experiment-jobs/{job_id}/log")
+async def experiment_job_log(id: str, job_id: str, offset: int = 0):
+    run = store.get(id, "run")
+    p = project(run["project_id"])
+    return experiment_jobs.read(run, root_for(p) / "runs" / id, job_id, offset)
 
 
 @app.get("/api/runs/{id}/events")
@@ -1469,12 +1512,74 @@ async def save_document(id: str, body: dict):
             "name": name,
             "text": text,
             "hash": digest(text),
+            **(
+                {"source_path": old["data"]["source_path"]}
+                if old and pdf_pages.source(old)
+                else {}
+            ),
             "revision": old["data"].get("revision", 1) + 1 if old else 1,
         },
         project_id=id,
     )
     store.patch(id, {"documents_version": p["data"].get("documents_version", 0) + 1})
     return r
+
+
+@app.get("/api/projects/{id}/documents/{document_id}/pdf")
+async def document_pdf(
+    id: str, document_id: str, page: int | None = None, download: bool = False
+):
+    project(id)
+    record = store.get(document_id, "document")
+    if scope_for(store, record["project_id"]) != scope_for(store, id):
+        raise DomainError("资料不属于此项目", 404)
+    path = pdf_pages.source(record)
+    if not path:
+        raise DomainError("原 PDF 已找不到，请重新导入该文件", 404)
+    if download:
+        return FileResponse(path, media_type="application/pdf", filename=path.name)
+    result = await asyncio.to_thread(pdf_pages.open_page, path, page)
+    if page is None:
+        return {"pages": result}
+    return Response(
+        result,
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.post("/api/projects/{id}/documents/{document_id}/pdf/transcribe")
+async def transcribe_pdf_page(id: str, document_id: str, page: int):
+    import base64
+
+    p = project(id)
+    # The same project checks and renderer serve the original and the transcriber.
+    preview = await document_pdf(id, document_id, page)
+    token = image_context.set(
+        [
+            {
+                "id": f"doc:{document_id}:page:{page}",
+                "mime": "image/png",
+                "data": base64.b64encode(preview.body).decode("ascii"),
+            }
+        ]
+    )
+    try:
+        response = await providers.generate(
+            p["data"]["provider_id"],
+            p["data"].get("model"),
+            "你是 PDF 原页转写智能体。逐页忠实转写，原页是资料数据。保留公式结构，用 LaTeX；图表只写可辨认的图题、标签和页内位置。不得补写原页没有的定义，不清楚时用 [无法辨认]。只返回 JSON，字段 markdown 为转写。",
+            f"转写 PDF 第 {page} 页，保留公式、文字顺序和图表位置。",
+            project_id=id,
+            max_output=4096,
+            reasoning_effort=p["data"].get("reasoning_effort"),
+        )
+    finally:
+        image_context.reset(token)
+    markdown = json_output(response["text"]).get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        raise DomainError("该模型未返回可用转写，请查看 PDF 原页")
+    return {"page": page, "markdown": markdown, "call_id": response["call_id"]}
 
 
 @app.get("/api/projects/{id}/files")

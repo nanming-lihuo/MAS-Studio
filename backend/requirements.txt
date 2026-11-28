@@ -5,6 +5,7 @@ pydantic>=2,<3
 python-multipart>=0.0.9
 cryptography>=41
 pypdf>=5
+pypdfium2>=4.30,<6
 python-docx>=1
 Pillow>=10
 pymysql>=1.1

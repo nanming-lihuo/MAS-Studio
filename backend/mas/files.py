@@ -403,18 +403,24 @@ def extract_document(name, content):
             ) from None
     elif suffix == ".pdf":
         from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
 
-        reader = PdfReader(io.BytesIO(content))
-        if len(reader.pages) > 300:
-            raise DomainError("PDF 最多 300 页")
-        text = "\n\n".join(
-            f"## 第 {i+1} 页\n" + (p.extract_text() or "")
-            for i, p in enumerate(reader.pages)
-        )
-        if len(text.strip()) < 20:
-            raise DomainError(
-                "PDF 没有可提取正文，可能是扫描件；请先 OCR 或提供文本资料"
+        try:
+            reader = PdfReader(io.BytesIO(content))
+            if reader.is_encrypted:
+                raise DomainError("PDF 已加密，请解锁后导入")
+            if len(reader.pages) > 300:
+                raise DomainError("PDF 最多 300 页")
+            text = "\n\n".join(
+                f"## 第 {i+1} 页\n"
+                + (
+                    (p.extract_text() or "").strip()
+                    or "[此页没有文字层，请查看 PDF 原页]"
+                )
+                for i, p in enumerate(reader.pages)
             )
+        except (PdfReadError, ValueError, OSError) as error:
+            raise DomainError("PDF 格式无效或已损坏，请重新导入原文件") from error
     elif suffix in TEXT_EXTS:
         text = content.decode("utf-8-sig")
     else:

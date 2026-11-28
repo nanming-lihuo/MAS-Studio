@@ -36,6 +36,7 @@ import {
   Trash2,
 } from "lucide-vue-next";
 import GraphCanvas from "./components/GraphCanvas.vue";
+import { renderMarkdown } from "./markdown";
 import ResizeHandle from "./components/ResizeHandle.vue";
 import { panelSize } from "./panelSizes";
 const sidebarWidth = ref(panelSize("mas.sidebar.width", 224, 190, 460));
@@ -320,11 +321,17 @@ const decisionReplies = ref<Record<string, string>>({});
 const decisionFiles = ref<Record<string, ReplyAttachment[]>>({});
 const legacyReplyFiles = ref<ReplyAttachment[]>([]);
 const uploadingReply = ref(false);
+const retryToolSteps = ref<string[]>([]);
+const unknownTools = computed(() => (run.value?.nodes ?? []).flatMap((node) => {
+  const step = node.data.interrupted_tool_step;
+  return step?.id && (step.effects ?? step.operations)?.length ? [{ id: step.id as string, title: node.data.definition?.title ?? node.id, actions: (step.effects ?? step.operations).join("、") }] : [];
+}));
 watch(() => run.value?.run.id, () => {
   instruction.value = "";
   decisionReplies.value = {};
   decisionFiles.value = {};
   legacyReplyFiles.value = [];
+  retryToolSteps.value = [];
 });
 const numberedDecisions = computed(() => pendingDecisions.value.filter((item) => item.id));
 const awaitingInput = computed(() =>
@@ -957,6 +964,7 @@ async function control(action: string) {
       ...(humanReply && !numberedDecisions.value.length && legacyReplyFiles.value.length
         ? { attachment_ids: legacyReplyFiles.value.map((file) => file.id) }
         : {}),
+      ...(action === "resume" && retryToolSteps.value.length && !numberedDecisions.value.length ? { retry_unknown_tools: retryToolSteps.value } : {}),
     });
     if (run.value?.run.id !== id) return;
     modal.value = "";
@@ -964,6 +972,7 @@ async function control(action: string) {
     decisionReplies.value = {};
     decisionFiles.value = {};
     legacyReplyFiles.value = [];
+    retryToolSteps.value = [];
     if (action === "resume") {
       if (result.version >= run.value.run.version)
         run.value = { ...run.value, run: result };
@@ -1095,7 +1104,45 @@ function openDocument(d?: RecordData) {
   documentForm.value = d
     ? { name: d.data.name, text: d.data.text, expected_hash: d.data.hash }
     : { name: "团队规范.md", text: "" };
+  documentPdf.value = "";
+  documentPage.value = 1;
+  documentPageCount.value = 0;
+  documentTextMode.value = true;
+  if (d?.data.source_path?.toLowerCase().endsWith(".pdf") && project.value) {
+    const path = `/projects/${project.value.id}/documents/${d.id}/pdf`;
+    documentPdf.value = path;
+    documentTextMode.value = false;
+    api<{ pages: number }>(path).then((result) => {
+      if (documentPdf.value === path) documentPageCount.value = result.pages;
+    }).catch((error) => { if (documentPdf.value === path) tell(error.message); });
+  }
   modal.value = "document";
+}
+const documentPdf = ref("");
+const documentPage = ref(1);
+const documentPageCount = ref(0);
+const documentTextMode = ref(true);
+const pdfTranscription = ref<{ key: string; markdown: string }>();
+const pdfKey = computed(() => `${documentPdf.value}:${documentPage.value}`);
+async function transcribeDocumentPage() {
+  const key = pdfKey.value;
+  await task("转写 PDF 原页", async () => {
+    const result = await post<{ markdown: string }>(`${documentPdf.value}/transcribe?page=${documentPage.value}`);
+    if (key === pdfKey.value) pdfTranscription.value = { key, markdown: result.markdown };
+  });
+}
+const experimentLog = ref<{ runId: string; id: string; text: string; offset: number; status: string }>();
+const experimentJobs = computed(() => Object.values((run.value?.run.data.experiment_jobs ?? {}) as Record<string, { id: string; batch: string }>));
+const experimentStatus: Record<string, string> = { prepared: "待启动", running: "在运行", completed: "通过", failed: "失败", cancelled: "已取消", unknown: "结果未知" };
+async function readExperimentLog(id: string) {
+  const runId = run.value?.run.id;
+  if (!runId) return;
+  await task("读取实验日志", async () => {
+    const previous = experimentLog.value;
+    const same = previous?.runId === runId && previous.id === id;
+    const result = await api<{ text: string; next_offset: number; job: { status: string } }>(`/runs/${runId}/experiment-jobs/${id}/log?offset=${same ? previous.offset : 0}`);
+    if (run.value?.run.id === runId) experimentLog.value = { runId, id, text: ((same ? previous.text : "") + result.text).slice(-24000), offset: result.next_offset, status: result.job.status };
+  });
 }
 async function openFile(path: string) {
   openPath.value = "";
@@ -1598,6 +1645,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             >
               <Trash2 :size="14" />移除当前运行
             </button>
+            <button v-if="active && experimentJobs.length" class="small" @click="modal = 'run-diagnostics'">实验任务日志</button>
             <button
               v-if="detail?.archived_runs?.length"
               class="quiet small"
@@ -3267,6 +3315,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             <label>待确认事项的答复<textarea v-model="instruction" rows="5" /></label>
           </ReplyAttachments>
           <label v-else-if="!numberedDecisions.length">本次追加指令（可选）<textarea v-model="instruction" rows="5" /></label>
+          <section v-if="!numberedDecisions.length && !active && unknownTools.length">
+            <p>这些工具未能确认执行结果。核对文件或日志后，可允许重试。</p>
+            <label v-for="tool in unknownTools" :key="tool.id">
+              <input type="checkbox" v-model="retryToolSteps" :value="tool.id" />允许重试 {{ tool.title }} · {{ tool.actions }}
+            </label>
+          </section>
         </template>
         <template v-if="modal === 'interrupt'"
           ><p>
@@ -3297,6 +3351,17 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </template>
               <button v-if="deliveryCheck.log" @click="modal = ''; openFile(deliveryCheck.log!)">{{ deliveryCheck.log_truncated ? '实跑原始日志（已截断）' : '实跑原始日志' }}</button>
             </div>
+          </section>
+          <section v-if="experimentJobs.length">
+            <h3>实验任务日志</h3>
+            <div class="button-row">
+              <button v-for="job in experimentJobs" :key="job.id" :disabled="!!busy" @click="readExperimentLog(job.id)">{{ job.batch }} · {{ job.id.slice(0, 8) }}</button>
+            </div>
+            <template v-if="experimentLog?.runId === run.run.id">
+              <p>{{ experimentStatus[experimentLog.status] }} · 已读取 {{ experimentLog.offset }} 字节</p>
+              <pre style="max-height: 18rem; overflow: auto; white-space: pre-wrap">{{ experimentLog.text || '暂无输出' }}</pre>
+              <button :disabled="!!busy" @click="readExperimentLog(experimentLog.id)">读取后续日志</button>
+            </template>
           </section>
           <ul v-if="evidence?.diagnostic?.length" class="run-diagnostic-lines">
             <li v-for="line in evidence.diagnostic" :key="line">
@@ -3409,12 +3474,31 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           ><label
             >资料名称<input
               v-model="documentForm.name"
-              :disabled="active" /></label
-          ><label
-            >完整原文<textarea
+              :disabled="active || !!documentPdf" /></label>
+          <div v-if="documentPdf" class="button-row">
+            <button type="button" :aria-pressed="!documentTextMode" @click="documentTextMode = false">PDF 原页</button>
+            <button type="button" :aria-pressed="documentTextMode" @click="documentTextMode = true">可检索文本</button>
+            <a :href="'/api' + documentPdf + '?download=true'">下载原 PDF</a>
+          </div>
+          <template v-if="documentPdf && !documentTextMode">
+            <div class="button-row" v-if="documentPageCount">
+              <button type="button" :disabled="documentPage <= 1" @click="documentPage--">上一页</button>
+              <label>页码 <input type="number" :value="documentPage" min="1" :max="documentPageCount" @change="documentPage = Math.min(documentPageCount, Math.max(1, Number(($event.target as HTMLInputElement).value) || 1))" /></label>
+              <span>共 {{ documentPageCount }} 页</span>
+              <button type="button" :disabled="documentPage >= documentPageCount" @click="documentPage++">下一页</button>
+              <button type="button" :disabled="!!busy" title="使用项目的视觉模型，消耗模型额度" @click="transcribeDocumentPage">智能体转写本页</button>
+            </div>
+            <img v-if="documentPageCount" :src="'/api' + documentPdf + '?page=' + documentPage" :alt="`PDF 第 ${documentPage} 页原图`" style="display: block; max-width: 100%; margin: 10px auto; border: 1px solid #dfe5f0" />
+            <section v-if="pdfTranscription?.key === pdfKey">
+              <h3>智能体转写 · 请对照原页</h3>
+              <div class="assistant-markdown" v-html="renderMarkdown(pdfTranscription.markdown)" />
+            </section>
+          </template>
+          <label v-if="documentTextMode"
+            >{{ documentPdf ? '可检索文本（公式和图表以原页为准）' : '资料正文' }}<textarea
               v-model="documentForm.text"
               rows="17"
-              :disabled="active"
+              :disabled="active || published"
             />
           </label>
           <p class="field-hint">
@@ -3596,7 +3680,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         >
           确认终止</button
         ><button
-          v-if="modal === 'document'"
+          v-if="modal === 'document' && documentTextMode"
           class="primary"
           :disabled="!!busy || active"
           @click="saveDocument"

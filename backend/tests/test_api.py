@@ -1163,6 +1163,127 @@ def test_waiting_run_requires_an_answer_before_requeue(client, monkeypatch):
     assert module.store.get(node["id"])["data"]["status"] == "pending"
 
 
+def test_manual_import_rejects_snapshot_before_creating_workspace(client, tmp_path):
+    from mas.files import snapshot
+    from mas.git_objects import OBJECT_STORE
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("print(1)\n")
+    frozen = tmp_path / "versions" / "run-example"
+    snapshot(source, frozen, tmp_path / OBJECT_STORE)
+    destination = tmp_path / "workspace"
+    response = client.post(
+        "/api/projects",
+        json={
+            "name": "Import snapshot",
+            "task": "Import source",
+            "source_directory": str(frozen),
+            "output_directory": str(destination),
+        },
+    )
+    assert response.status_code == 409
+    assert "ZIP" in response.json()["detail"]
+    assert not destination.exists()
+
+
+def test_resume_only_unlocks_the_explicitly_reviewed_tool_step(client, monkeypatch):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    project = module.store.create("project", {"name": "Fixture"})
+    run = module.store.create(
+        "run", {"status": "interrupted"}, project_id=project["id"]
+    )
+    node = module.store.create(
+        "node",
+        {
+            "status": "interrupted",
+            "interrupted_tool_step": {"id": "pending-check", "effects": ["draft:run"]},
+        },
+        parent_id=run["id"],
+    )
+    route = f"/api/runs/{run['id']}/control"
+    assert (
+        client.post(
+            route, json={"action": "resume", "retry_unknown_tools": ["other-step"]}
+        ).status_code
+        == 409
+    )
+    assert (
+        module.store.get(node["id"])["data"]["interrupted_tool_step"]["id"]
+        == "pending-check"
+    )
+    client.post(
+        route, json={"action": "resume", "retry_unknown_tools": ["pending-check"]}
+    ).raise_for_status()
+    assert module.store.get(node["id"])["data"]["interrupted_tool_step"] is None
+    assert any(
+        event["type"] == "node.tool_retry_authorized"
+        for event in module.store.events(run["id"])
+    )
+
+
+def test_reference_pdf_keeps_scanned_original_and_visual_pages(
+    client, tmp_path, monkeypatch
+):
+    from PIL import Image
+    from mas.providers import image_context
+    import json
+
+    project = (
+        client.post(
+            "/api/projects",
+            json={
+                "name": "PDF fixture",
+                "task": "Read source",
+                "output_directory": str(tmp_path / "project"),
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    image = Image.new("RGB", (26, 18), "red")
+    source = BytesIO()
+    image.save(source, format="PDF")
+    raw = source.getvalue()
+    route = f"/api/projects/{project['id']}/documents"
+    doc = (
+        client.post(route, files={"file": ("scanned.pdf", raw)})
+        .raise_for_status()
+        .json()
+    )
+    pdf = f"{route}/{doc['id']}/pdf"
+    assert client.get(pdf).raise_for_status().json() == {"pages": 1}
+    assert client.get(pdf + "?download=true").content == raw
+    assert client.get(pdf + "?page=2").status_code == 404
+    assert client.get(pdf + "?page=1").content.startswith(b"\x89PNG")
+
+    async def generate(*args, **kwargs):
+        assert image_context.get()[0]["id"] == f"doc:{doc['id']}:page:1"
+        return {
+            "text": json.dumps({"markdown": "A scanned figure."}),
+            "call_id": "fixture",
+        }
+
+    monkeypatch.setattr(module.providers, "generate", generate)
+    assert (
+        client.post(pdf + "/transcribe?page=1").raise_for_status().json()["markdown"]
+        == "A scanned figure."
+    )
+    edited = (
+        client.post(
+            route + "/text",
+            json={
+                "name": "scanned.pdf",
+                "text": "Reviewed transcript",
+                "expected_hash": doc["data"]["hash"],
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert client.get(f"{route}/{edited['id']}/pdf?download=true").content == raw
+
+
 @pytest.mark.parametrize("numbered", [False, True])
 def test_reply_attachments_resume_waiting_node(client, monkeypatch, tmp_path, numbered):
     monkeypatch.setattr(module, "startup_worker", lambda: None)

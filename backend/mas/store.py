@@ -303,6 +303,23 @@ class Store:
                 )
         for row in rows:
             run = self.get(row[0])
+            jobs = run["data"].get("experiment_jobs", {})
+            recovered_jobs = {
+                key: (
+                    {
+                        **job,
+                        "status": (
+                            "unknown" if job["status"] == "running" else "cancelled"
+                        ),
+                        "ended_at": now(),
+                    }
+                    if job["status"] in {"running", "prepared"}
+                    else job
+                )
+                for key, job in jobs.items()
+            }
+            if recovered_jobs != jobs:
+                self.patch(row[0], {"experiment_jobs": recovered_jobs})
             checkpoint = run["data"].get("delivery_batches", {})
             if checkpoint.get("pending"):
                 from .batch_recovery import reconcile
@@ -311,6 +328,14 @@ class Store:
                 if recovered != checkpoint:
                     self.patch(row[0], {"delivery_batches": recovered})
             for node in self.list("node", parent_id=row[0], limit=1000):
+                if node["data"].get("pending_context_compaction"):
+                    from . import compaction
+
+                    compaction.recover(self, node)
+                if node["data"].get("pending_tool_step"):
+                    from .tool_runtime import recover
+
+                    recover(self, node)
                 if node["data"].get("status") == "running":
                     self.patch(
                         node["id"],

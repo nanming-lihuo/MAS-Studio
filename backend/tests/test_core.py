@@ -370,6 +370,59 @@ def test_node_reads_reply_document_and_receives_reply_image(
     assert image_context.get() is None
 
 
+def test_team_search_approval_survives_new_member_attempt(store, tmp_path, monkeypatch):
+    from mas import public_search
+    from mas.decisions import answer
+    from mas.engine import NodeDecision
+
+    runner = build_runner(store, tmp_path, Runner)
+    monkeypatch.setenv("MAS_TAVILY_API_KEY", "fixture-search-key")
+    runner.project["data"]["public_search_permission"] = "ask"
+    definition = {
+        "id": "team",
+        "title": "Team",
+        "kind": "implementation",
+        "role": "build",
+        "mode": "parallel",
+        "work_packages": [{"files": ["a.py"]}, {"files": ["b.py"]}],
+    }
+    parent = runner.ensure_node(definition, 1)
+    searches = []
+    member_ids = set()
+
+    async def generate(*args, **kwargs):
+        node = store.get(args[6], "node")
+        if node["data"]["team_slot"].endswith(" 1"):
+            member_ids.add(node["id"])
+            result = (
+                {"files": {"a.py": "a = 1\n"}}
+                if '"web_search": {' in args[3]
+                else {"web_search": "Levy benchmark definition"}
+            )
+        else:
+            result = {"files": {"b.py": "b = 1\n"}}
+        return {"text": json.dumps(result), "call_id": "fixture"}
+
+    async def search(query, _):
+        searches.append(query)
+        return {"query": query, "sources": []}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    monkeypatch.setattr(public_search, "search", search)
+    with pytest.raises(NodeDecision) as pending:
+        asyncio.run(runner.team(parent, "build"))
+    assert not searches
+    request = pending.value.request
+    store.patch(parent["id"], {"status": "needs_input", "decision_request": request})
+    runner.update(status="needs_input")
+    answer(store, runner.id, {request["id"]: public_search.ALLOW_ONCE})
+    assert set(asyncio.run(runner.team(parent, "build"))["files"]) == {"a.py", "b.py"}
+    assert len(member_ids) == 2 and searches == ["Levy benchmark definition"]
+    with pytest.raises(NodeDecision):
+        asyncio.run(runner.team(parent, "build"))
+    assert len(searches) == 1
+
+
 @pytest.mark.parametrize("ask_permission", [False, True])
 def test_public_reference_can_be_confirmed_and_reach_downstream(
     store, tmp_path, monkeypatch, ask_permission
@@ -417,10 +470,10 @@ def test_public_reference_can_be_confirmed_and_reach_downstream(
             return await super().model(record, system, prompt)
 
     runner = build_runner(store, tmp_path, ResearchRunner)
+    monkeypatch.setenv("MAS_TAVILY_API_KEY", "fixture-search-key")
     runner.project["data"]["allow_public_search"] = True
     if ask_permission:
         runner.project["data"]["public_search_permission"] = "ask"
-        monkeypatch.setenv("MAS_TAVILY_API_KEY", "fixture-search-key")
     replies = iter(
         [
             *(
@@ -772,6 +825,7 @@ assert Path('config.json').is_file()
 results = Path('../results')
 results.mkdir(exist_ok=True)
 if sys.argv[1] == 'data':
+    print('data batch complete')
     (results / 'data.csv').write_text('group,value\\na,1\\nb,3\\n')
 else:
     assert (results / 'data.csv').is_file()
@@ -797,6 +851,18 @@ else:
     assert result["outputs"][1]["sources"] == [
         {"path": "results/data.csv", "sha256": result["outputs"][0]["sha256"]}
     ]
+    from mas import experiment_jobs
+
+    jobs = runner.data()["experiment_jobs"]
+    assert len(jobs) == 2 and all(job["status"] == "completed" for job in jobs.values())
+    data_job = next(job for job in jobs.values() if job["batch"] == "data")
+    first_chunk = experiment_jobs.read(
+        store.get(runner.id), runner.root, data_job["id"], 0
+    )
+    assert "data batch complete" in first_chunk["text"]
+    assert not experiment_jobs.read(
+        store.get(runner.id), runner.root, data_job["id"], first_chunk["next_offset"]
+    )["text"]
 
 
 @pytest.mark.parametrize("failure", ["child_running", "file_written"])
@@ -1024,6 +1090,12 @@ def test_node_tools_resume_and_run_the_saved_draft(store, tmp_path, monkeypatch)
                 }
             },
             asyncio.CancelledError(),
+            {
+                "draft": {
+                    "action": "edit",
+                    "replace": [{"path": "service.py", "old": "2", "new": "3"}],
+                }
+            },
             {"draft": {"action": "run", "check": "regression"}},
             {"use_checkpoint": True, "files": {}, "summary": "ok"},
         ]
@@ -1044,7 +1116,14 @@ def test_node_tools_resume_and_run_the_saved_draft(store, tmp_path, monkeypatch)
     assert [step["operations"] for step in saved_steps] == [["read"], ["draft"]]
     store.patch(
         record["id"],
-        {"pending_tool_step": {"id": "unfinished", "operations": ["draft"]}},
+        {
+            "pending_tool_step": {
+                "id": "unfinished",
+                "operations": ["draft"],
+                "effects": ["draft:edit"],
+                "status": "started",
+            }
+        },
     )
     result = asyncio.run(Runner.model(runner, record, "fixture", "task"))
     assert result["files"] == {"service.py": "value = 2\n"}

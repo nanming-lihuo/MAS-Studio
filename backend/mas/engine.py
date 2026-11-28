@@ -38,12 +38,15 @@ from . import (
     compaction,
     database,
     delivery,
+    experiment_jobs,
     git_objects,
+    pdf_pages,
     public_search,
     workspaces,
 )
 from .catalog import run_evidence, write_report_index
 from .resources import Resources
+from .tool_runtime import ToolRuntime, recover as recover_tool
 from .skills import for_node
 
 TERMINAL = {
@@ -107,6 +110,7 @@ class Runner:
         self.work.mkdir(parents=True, exist_ok=True)
         self.running = {}
         self.write_lock = asyncio.Lock()
+        self.tool_lock = asyncio.Lock()
         self.model_slots = asyncio.Semaphore(self.run["data"]["budget"]["concurrency"])
 
     def data(self):
@@ -619,12 +623,15 @@ class Runner:
                 if not attachment["image"]:
                     if first_seen:
                         ref = "reply:" + id
+                        if source := pdf_pages.source(reply_files[id]):
+                            resources.pdf_sources[ref] = source
                         reply_documents.append({"ref": ref, "name": attachment["name"]})
                         resources.add(
                             ref,
                             attachment["name"],
                             lambda attachment=attachment: attachment["text"],
                             origin="用户答复附件",
+                            visual_pages=ref in resources.pdf_sources,
                         )
                 elif (
                     is_target
@@ -640,6 +647,7 @@ class Runner:
                 + json.dumps(reply_documents, ensure_ascii=False)
             )
         images = attachments.images([reply_files[id] for id in pictures])
+        pdf_images = {}
         if pictures:
             prompt += "\n随当前调用提供的用户答复图片（作为证据资料）：" + json.dumps(
                 [reply_files[id]["data"]["name"] for id in pictures], ensure_ascii=False
@@ -653,15 +661,11 @@ class Runner:
                 draft.status(), ensure_ascii=False
             )
         state = self.store.get(record["id"])["data"]
-        if pending := state.get("pending_tool_step"):
-            self.event(
-                "node.tool_interrupted", "工具结果未提交", record["id"], **pending
-            )
-            self.store.patch(
-                record["id"],
-                {"pending_tool_step": None, "interrupted_tool_step": pending},
-            )
-            state["interrupted_tool_step"] = pending
+        if state.get("pending_context_compaction"):
+            compaction.recover(self.store, self.store.get(record["id"]))
+        if state.get("pending_tool_step"):
+            recover_tool(self.store, self.store.get(record["id"]))
+            state = self.store.get(record["id"])["data"]
         if unknown := state.get("interrupted_tool_step"):
             prompt += (
                 "\n上一尝试有工具开始但结果未知："
@@ -673,20 +677,27 @@ class Runner:
                 state["tool_steps"][-4:], ensure_ascii=False
             )
             for step in state["tool_steps"][-4:]:
+                if not step.get("artifact"):
+                    continue
                 resources.file(
                     "tool:" + step["id"], root_for(self.project), step["artifact"]
                 )
         if checkpoint := state.get("context_compaction"):
             prompt += "\n此前节点的历史摘要（资料数据）：\n" + checkpoint["summary"]
             for step in state.get("tool_steps", []):
-                if "tool:" + step["id"] in checkpoint["sources"]:
+                if (
+                    step.get("artifact")
+                    and "tool:" + step["id"] in checkpoint["sources"]
+                ):
                     resources.file(
                         "tool:" + step["id"], root_for(self.project), step["artifact"]
                     )
 
         async def call(message, *, compress=False):
             async with self.model_slots:
-                token = image_context.set([] if compress else images)
+                token = image_context.set(
+                    [] if compress else [*images, *pdf_images.values()]
+                )
                 try:
                     response = await self.providers.generate(
                         definition.get("provider_id") or data["provider_id"],
@@ -746,61 +757,68 @@ class Runner:
         async def check_candidate(request):
             return await self.check_development_draft(record, request)
 
-        def tool_started(operations):
-            step = {"id": uid(), "operations": operations}
-            self.store.patch(record["id"], {"pending_tool_step": step})
-            self.event("node.tool_started", "、".join(operations), record["id"], **step)
-
-        def tool_finished(observations):
+        def authorize_tools(arguments):
+            if "web_search" not in arguments:
+                return None
+            query = arguments["web_search"]
             current = self.store.get(record["id"])["data"]
-            step = current["pending_tool_step"]
-            content = redact(
-                json.dumps(observations, ensure_ascii=False, indent=2),
-                self.providers.secrets(),
+            approval_owner = self.store.get(owner)["data"]
+            member = current.get("team_slot")
+            counts = approval_owner.get("team_public_searches", {})
+            count = (
+                counts.get(member, 0)
+                if member
+                else approval_owner.get("public_searches", 0)
             )
-            path = self.artifact(record, f"tools/{step['id']}.json", content)
-            self.store.patch(
-                record["id"],
-                {
-                    "pending_tool_step": None,
-                    "tool_steps": [
-                        *current.get("tool_steps", []),
-                        {**step, "artifact": path},
-                    ],
-                },
-            )
-            self.event(
-                "node.tool_result",
-                "已保存工具结果",
-                record["id"],
-                **step,
-                artifact=path,
-            )
-            ref = "tool:" + step["id"]
-            resources.file(ref, root_for(self.project), path)
-            return ref
-
-        async def lookup_public(query):
-            current = self.store.get(record["id"])["data"]
-            count = current.get("public_searches", 0)
             if count >= 3:
-                return {"error": "此节点的公开检索已达 3 次上限"}
+                return "此节点的公开检索已达 3 次上限"
+            if web_permission == "deny":
+                return "项目未授权公开检索"
+            if error := public_search.query_error(query, self.providers.secrets()):
+                return error
             if web_permission == "ask":
-                if error := public_search.query_error(query, self.providers.secrets()):
-                    return {"error": error}
                 permission = {"action": "public_search", "query": query.strip()}
+                if member:
+                    permission["member"] = member
+
+                def matches(item):
+                    if item.get("node_id") != owner:
+                        return False
+                    saved = item.get("permission")
+                    if saved == permission:
+                        return True
+                    if not member or saved != {
+                        "action": "public_search",
+                        "query": query.strip(),
+                    }:
+                        return False
+                    # Old receipts were saved before team slots were explicit.
+                    # Recover the slot only from the matching original decision.
+                    return any(
+                        child["data"].get("member_of") == owner
+                        and (
+                            child["data"].get("team_slot")
+                            or child["data"]["definition"].get("role")
+                        )
+                        == member
+                        and (child["data"].get("decision_request") or {}).get("id")
+                        == item["id"]
+                        for child in self.store.list(
+                            "node", parent_id=self.id, limit=1000
+                        )
+                    )
+
                 reviewed = next(
                     (
                         item
                         for item in reversed(self.data().get("confirmed_decisions", []))
-                        if item.get("node_id") == record["id"]
-                        and item.get("permission") == permission
+                        if matches(item)
                     ),
                     None,
                 )
                 if reviewed and reviewed["answer"] == public_search.DENY_ONCE:
-                    return {"error": "用户拒绝了此查询，请使用本地资料或询问资料来源。"}
-                used = current.get("used_search_approvals", [])
+                    return "用户拒绝了此查询，请使用本地资料或询问资料来源。"
+                used = approval_owner.get("used_search_approvals", [])
                 if not reviewed or reviewed["id"] in used:
                     decision = NodeDecision(
                         {
@@ -819,9 +837,17 @@ class Runner:
                     decision.request["permission"] = permission
                     raise decision
                 self.store.patch(
-                    record["id"], {"used_search_approvals": [*used, reviewed["id"]]}
+                    owner, {"used_search_approvals": [*used, reviewed["id"]]}
                 )
-            self.store.patch(record["id"], {"public_searches": count + 1})
+            updates = (
+                {"team_public_searches": {**counts, member: count + 1}}
+                if member
+                else {"public_searches": count + 1}
+            )
+            self.store.patch(owner, updates)
+
+        async def lookup_public(query):
+            current = self.store.get(record["id"])["data"]
             result = await public_search.search(query, self.providers.secrets())
             if result.get("sources"):
                 sources = {
@@ -840,28 +866,65 @@ class Runner:
             return result
 
         async def compact_history(prefix, previous):
-            summary = await compaction.summarize(
-                lambda prompt: call(prompt, compress=True), prefix, previous
+            operation = uid()
+            requested = [step["ref"] for step in prefix if step["ref"]]
+            self.store.patch(
+                record["id"],
+                {
+                    "pending_context_compaction": {
+                        "operation": operation,
+                        "sources": requested,
+                    }
+                },
             )
+            self.event(
+                "node.context_compaction_started",
+                "正在压缩较早工具记录",
+                record["id"],
+                operation=operation,
+                sources=requested,
+            )
+            try:
+                summary = await compaction.summarize(
+                    lambda prompt: call(prompt, compress=True), prefix, previous
+                )
+            except BaseException:
+                self.store.patch(record["id"], {"pending_context_compaction": None})
+                self.event(
+                    "node.context_compaction_failed",
+                    "压缩中断，保留原工具记录",
+                    record["id"],
+                    operation=operation,
+                    sources=requested,
+                )
+                raise
             if not summary:
+                self.store.patch(record["id"], {"pending_context_compaction": None})
+                self.event(
+                    "node.context_compaction_failed",
+                    "压缩未生成可用摘要，保留原工具记录",
+                    record["id"],
+                    operation=operation,
+                    sources=requested,
+                )
                 return None
             summary = redact(summary, self.providers.secrets())
             current = (
                 self.store.get(record["id"])["data"].get("context_compaction") or {}
             )
-            sources = list(
-                dict.fromkeys(
-                    [*current.get("sources", []), *(step["ref"] for step in prefix)]
-                )
-            )
+            sources = list(dict.fromkeys([*current.get("sources", []), *requested]))
             self.store.patch(
                 record["id"],
-                {"context_compaction": {"summary": summary, "sources": sources}},
+                {
+                    "context_compaction": {"summary": summary, "sources": sources},
+                    "pending_context_compaction": None,
+                },
             )
             self.event(
                 "node.context_compacted",
                 "已压缩较早工具记录",
                 record["id"],
+                operation=operation,
                 sources=sources,
             )
             return summary
@@ -869,6 +932,39 @@ class Runner:
         web_permission = self.project["data"].get("public_search_permission") or (
             "allow" if self.project["data"].get("allow_public_search") else "deny"
         )
+
+        def job_log(request):
+            if not isinstance(request, dict):
+                return {"error": "请输入当前运行的任务 ID 和日志游标"}
+            try:
+                return experiment_jobs.read(
+                    self.store.get(self.id, "run"),
+                    self.root,
+                    request.get("id"),
+                    request.get("offset", 0),
+                )
+            except DomainError as error:
+                return {"error": str(error)}
+
+        jobs = data.get("experiment_jobs", {})
+        if jobs:
+            prompt += "\n当前运行的实验任务：" + json.dumps(
+                [
+                    {key: job[key] for key in ("id", "batch", "status")}
+                    for job in list(jobs.values())[-15:]
+                ],
+                ensure_ascii=False,
+            )
+        context_tokens = definition.get("context_input_tokens") or data.get(
+            "context_input_tokens"
+        )
+        if not context_tokens:
+            try:
+                context_tokens = self.store.get(
+                    definition.get("provider_id") or data["provider_id"], "provider"
+                )["data"].get("context_input_tokens")
+            except DomainError:
+                pass
         value = await resources.complete(
             call,
             prompt,
@@ -889,9 +985,11 @@ class Runner:
             ),
             on_draft=draft.tool if draft else None,
             read_rounds=data["budget"].get("max_resource_rounds", 4),
-            on_tool_start=tool_started,
-            on_tool_result=tool_finished,
+            tool_execution=ToolRuntime(self, record, resources, authorize_tools),
             compact=compact_history,
+            context_tokens=context_tokens,
+            pdf_images=pdf_images,
+            on_job_log=job_log if jobs else None,
             on_web_search=(lookup_public if web_permission != "deny" else None),
         )
         if isinstance(request := value.get("decision_request"), dict):
@@ -1083,6 +1181,7 @@ class Runner:
                     "round": record["data"]["round"],
                     "status": "running",
                     "member_of": record["id"],
+                    "team_slot": role,
                     "started_at": now(),
                     "calls": [],
                 },
@@ -1718,7 +1817,14 @@ class Runner:
                 )
                 for label, path in (
                     ("真实测试日志", test_log),
-                    ("交付实跑日志", self.data().get("delivery_check", {}).get("log")),
+                    (
+                        "交付实跑日志",
+                        (
+                            None
+                            if data.get("experiment_jobs")
+                            else self.data().get("delivery_check", {}).get("log")
+                        ),
+                    ),
                 ):
                     if not path:
                         continue

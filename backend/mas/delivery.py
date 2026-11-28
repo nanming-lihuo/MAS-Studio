@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import database
+from . import database, experiment_jobs
 from .executors import (
     LOG_LIMIT,
     ExecutionLog,
@@ -254,13 +254,24 @@ async def run_batches(
             raise DomainError("实验执行预算已用完，请追加时长或声明求值预算后继续")
         argv = entry_program(scratch, project, [*config.args, *batch.args])
         before = time.monotonic()
+        job = experiment_jobs.begin(runner, record, batch.id)
+        runner.event(
+            "experiment.job_prepared",
+            "实验批次已分配任务 ID",
+            record["id"],
+            job_id=job["id"],
+            batch=batch.id,
+        )
+        log_path = experiment_jobs.log_path(runner.root, job["id"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         checkpoint["evaluations"] += batch.evaluations
         checkpoint["pending"] = {
             "id": batch.id,
+            "job_id": job["id"],
             "reserved_seconds": timeout,
         }
         runner.update(delivery_batches=checkpoint)
-        attempt = {"id": batch.id, "status": "failed"}
+        attempt = {"id": batch.id, "job_id": job["id"], "status": "failed"}
         evidence["batches"].append(attempt)
 
         def record_process(pid, container_name):
@@ -269,7 +280,30 @@ async def run_batches(
                 launch_recorded=True,
                 container=container_name,
             )
-            runner.update(delivery_batches=checkpoint)
+            job.update(
+                status="running",
+                started_at=now(),
+                process=checkpoint["pending"]["process"],
+            )
+            experiment_jobs.save(
+                runner.store, runner.id, job, delivery_batches=checkpoint
+            )
+            runner.event(
+                "experiment.job_started",
+                "实验批次已启动",
+                record["id"],
+                job_id=job["id"],
+                batch=batch.id,
+            )
+
+        def capture_job(text):
+            clean = redact(text, secrets).encode("utf-8")
+            with log_path.open("ab") as log:
+                remaining = LOG_LIMIT - log.tell()
+                log.write(
+                    clean[:remaining].decode("utf-8", errors="ignore").encode("utf-8")
+                )
+            capture(text)
 
         try:
             result = await runner.guarded(
@@ -280,7 +314,7 @@ async def run_batches(
                     data["execution_mode"],
                     timeout,
                     runtime_env=runtime_env,
-                    on_output=capture,
+                    on_output=capture_job,
                     on_command=started,
                     program=argv,
                     protect_workspace=True,
@@ -290,6 +324,7 @@ async def run_batches(
                 ),
             )
             evidence["exit_codes"].extend(result["exit_codes"])
+            job["exit_codes"] = result["exit_codes"]
             if result.get("integrity_changes"):
                 evidence["error"] = "实跑修改了候选文件：" + "、".join(
                     result["integrity_changes"]
@@ -323,10 +358,28 @@ async def run_batches(
             checkpoint["completed"][batch.id] = saved
             evidence["outputs"].extend(saved)
             attempt["status"] = "passed"
+        except asyncio.CancelledError:
+            job["status"] = "cancelled"
+            raise
         finally:
+            if job["status"] != "cancelled":
+                job["status"] = (
+                    "completed" if attempt["status"] == "passed" else "failed"
+                )
+            job["ended_at"] = now()
             checkpoint.pop("pending", None)
             checkpoint["seconds"] += round(time.monotonic() - before, 3)
-            runner.update(delivery_batches=checkpoint)
+            experiment_jobs.save(
+                runner.store, runner.id, job, delivery_batches=checkpoint
+            )
+            runner.event(
+                "experiment.job_finished",
+                "实验批次已结算",
+                record["id"],
+                job_id=job["id"],
+                batch=batch.id,
+                status=job["status"],
+            )
     by_path = {item["path"]: item for item in evidence["outputs"]}
     for path, rule in config.output_checks.items():
         if rule.source_files:
