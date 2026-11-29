@@ -492,6 +492,20 @@ def test_history_is_forwarded_through_retry_and_fallback(
         )
         assert calls[1][:2] == expected
         assert all(call[2] is history and call[3] == "蓝色" for call in calls)
+        if "429" not in failure:
+            calls.clear()
+            with pytest.raises(ProviderFailure):
+                await providers.generate(
+                    "primary",
+                    None,
+                    "sys",
+                    "蓝色",
+                    history=history,
+                    allow_fallback=False,
+                )
+            assert [(id, model) for id, model, *_ in calls] == [
+                ("primary", "primary-model")
+            ]
 
     asyncio.run(scenario())
 

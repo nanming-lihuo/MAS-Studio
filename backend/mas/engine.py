@@ -662,6 +662,8 @@ class Runner:
     async def model(self, record, system, prompt):
         definition = record["data"]["definition"]
         data = self.data()
+        binding = data.get("runtime_model_override") or definition
+        provider_id = binding.get("provider_id") or data["provider_id"]
         resources = self.resources(record, data)
         owner = record["data"].get("member_of") or record["id"]
         reply_files = {}
@@ -906,8 +908,8 @@ class Runner:
                 token = image_context.set(request_images)
                 try:
                     response = await self.providers.generate(
-                        definition.get("provider_id") or data["provider_id"],
-                        definition.get("model") or data.get("model"),
+                        provider_id,
+                        binding.get("model") or data.get("model"),
                         (
                             page_batch[1]
                             if page_batch
@@ -926,10 +928,15 @@ class Runner:
                             if compress
                             else data["budget"]["output_tokens"]
                         ),
-                        reasoning_effort=definition.get("reasoning_effort")
+                        reasoning_effort=binding.get("reasoning_effort")
                         or data.get("reasoning_effort")
                         or "auto",
                         **({"history": history} if history is not None else {}),
+                        **(
+                            {"allow_fallback": False}
+                            if binding.get("allow_fallback") is False
+                            else {}
+                        ),
                     )
                 finally:
                     image_context.reset(token)
@@ -1329,14 +1336,14 @@ class Runner:
             prompt += "\n平台已从本运行的原件逐页提取可核对证据，请使用下列实际结果继续，无需请求复传。\n" + json.dumps(
                 prepared, ensure_ascii=False
             )
-        context_tokens = definition.get("context_input_tokens") or data.get(
+        context_tokens = binding.get("context_input_tokens") or data.get(
             "context_input_tokens"
         )
         if not context_tokens:
             try:
-                context_tokens = self.store.get(
-                    definition.get("provider_id") or data["provider_id"], "provider"
-                )["data"].get("context_input_tokens")
+                context_tokens = self.store.get(provider_id, "provider")["data"].get(
+                    "context_input_tokens"
+                )
             except DomainError:
                 pass
         value = await resources.complete(

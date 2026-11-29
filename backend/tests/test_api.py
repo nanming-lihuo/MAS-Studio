@@ -133,6 +133,49 @@ def test_authentication_and_host_binding(client):
     assert raw.get("/api/projects").status_code == 401
 
 
+def test_switch_run_model_requires_safe_boundary_and_preserves_run_state(client):
+    owner = module.store.create(
+        "project", {"name": "Fixture", "provider_id": "other", "model": "project-model"}
+    )
+    run = module.store.create(
+        "run",
+        {
+            "status": "running",
+            "provider_id": "old",
+            "model": "old-model",
+            "calls_reserved": 7,
+            "tokens_charged": 123,
+            "project_snapshot": {"model": "old-model"},
+        },
+        project_id=owner["id"],
+    )
+    completed = module.store.create(
+        "node",
+        {"status": "completed", "session_id": "original-session"},
+        parent_id=run["id"],
+    )
+    route = f"/api/runs/{run['id']}/model"
+    body = {"provider_id": "fixture", "model": "new-model", "reasoning_effort": "auto"}
+    assert client.put(route, json=body).status_code == 409
+    module.store.patch(run["id"], {"status": "waiting_provider"})
+    assert client.put(route, json={**body, "provider_id": "missing"}).status_code == 422
+    updated = client.put(route, json=body).raise_for_status().json()
+    data = updated["data"]
+    assert data["runtime_model_override"]["model"] == "new-model"
+    assert not data["runtime_model_override"]["allow_fallback"]
+    assert (data["status"], data["calls_reserved"], data["tokens_charged"]) == (
+        "waiting_provider",
+        7,
+        123,
+    )
+    assert data["project_snapshot"] == {"model": "old-model"}
+    assert module.store.get(owner["id"]) == owner
+    assert module.store.get(completed["id"]) == completed
+    assert [item["type"] for item in module.store.events(run["id"])] == [
+        "run.model_changed"
+    ]
+
+
 def test_document_revision_invalidates_confirmation_and_old_version_is_retained(client):
     p = client.post(
         "/api/projects",

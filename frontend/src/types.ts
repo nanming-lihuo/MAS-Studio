@@ -144,6 +144,7 @@ export interface ProjectDetail {
   versions: RecordData[];
 }
 export interface RunDetail {
+  can_switch_model?: boolean;
   local_document_questions?: Record<string, number[]>;
   has_acceptance_entry?: boolean;
   telemetry?: any;

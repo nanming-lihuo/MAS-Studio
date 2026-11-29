@@ -8,6 +8,7 @@ from mas.decisions import answer
 from mas.engine import Runner
 from mas.node_session import NodeSession
 from mas.providers import Providers
+from mas.runtime_model import amend as switch_model
 from mas.resources import Resources
 from mas.store import Store
 from mas.tool_runtime import ToolRuntime
@@ -76,8 +77,10 @@ def test_node_conversation_survives_question_restart_and_real_debugging(
         ]
     )
     seen = []
+    bindings = []
 
     async def generate(self, *args, **kwargs):
+        bindings.append((args[0], args[1], kwargs.get("allow_fallback", True)))
         messages = [*kwargs.get("history", []), {"role": "user", "content": args[3]}]
         seen.append(messages)
         return {
@@ -97,6 +100,17 @@ def test_node_conversation_survives_question_restart_and_real_debugging(
     )
     request = node["data"]["decision_request"]
     reopened = Store(store.path)
+    Providers(reopened).save(
+        "alternate",
+        {
+            "name": "Alternate",
+            "base_url": "https://example.com",
+            "protocol": "responses",
+            "api_key": "alternate-fixture-key",
+            "model": "alternate-default",
+        },
+    )
+    switch_model(reopened, runner.id, "alternate", "alternate-explicit", "auto", False)
     receipt = answer(reopened, runner.id, {request["id"]: "CSV"})
     assert receipt["data"]["status"] == "queued"
     assert (
@@ -111,6 +125,8 @@ def test_node_conversation_survives_question_restart_and_real_debugging(
     assert len(node["data"]["development_checks"]) == 2
     assert "CSV" in file_bytes(resumed.work, "README.md").decode()
     after_reply = seen[6]
+    assert bindings[:6] == [("fixture", "fixture", True)] * 6
+    assert bindings[6:] == [("alternate", "alternate-explicit", False)] * 2
     assert any(
         m["role"] == "assistant" and "Which output label" in m["content"]
         for m in after_reply

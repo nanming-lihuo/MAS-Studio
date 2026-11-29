@@ -308,6 +308,11 @@ const agentCount = computed(
 const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
+const runModelDraft = ref({ provider_id: "", model: "", reasoning_effort: "", allow_fallback: false });
+const runModelBinding = computed(() => run.value?.run.data.runtime_model_override ?? run.value?.run.data);
+function providerName(id: string) {
+  return boot.value?.providers?.find((item: RecordData) => item.id === id)?.data.name || id;
+}
 const evidence = computed(() => run.value?.evidence);
 const pendingDecisions = computed(() =>
   (run.value?.nodes ?? [])
@@ -872,6 +877,33 @@ function openBudget() {
   const data = run.value!.run.data;
   budgetDraft.value = runtimeBudgetDraft(data.budget, !active.value && !awaitingInput.value, data.project_snapshot?.execution_config, data);
   modal.value = "budget";
+}
+function useProjectModelForRun() {
+  const config = project.value?.data;
+  if (!config) return;
+  runModelDraft.value = {
+    provider_id: config.provider_id || "",
+    model: config.model || "",
+    reasoning_effort: config.reasoning_effort || "",
+    allow_fallback: false,
+  };
+}
+function openRunModel() {
+  const existing = run.value?.run.data.runtime_model_override;
+  if (existing) runModelDraft.value = { ...existing };
+  else useProjectModelForRun();
+  modal.value = "run-model";
+}
+async function saveRunModel() {
+  const runId = run.value?.run.id;
+  if (!runId) return;
+  await task("切换本次运行模型", async () => {
+    await put(`/runs/${runId}/model`, runModelDraft.value);
+    if (run.value?.run.id !== runId) return;
+    modal.value = "";
+    await refreshRun();
+    tell("模型已更新，继续运行后生效。");
+  });
 }
 async function extendBudget() {
   await task("追加预算", async () => {
@@ -1560,6 +1592,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               >
                 追加运行预算</button
               ><button
+                v-if="run && currentStatus !== 'passed'"
+                :disabled="!!busy || !run.can_switch_model"
+                :title="run.can_switch_model ? '只更新本次运行之后的模型请求' : '请暂停并等待当前阶段结束'"
+                @click="openRunModel"
+              >切换本次运行模型</button
+              ><button
                 class="quiet danger"
                 :disabled="projectActive"
                 @click="removeProject"
@@ -1621,6 +1659,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </select></label
             >
             <span v-if="run">已执行 {{ completed }} 个节点</span>
+            <span v-if="runModelBinding?.provider_id" :title="run?.run.data.runtime_model_override ? '本次后续调用统一使用此配置' : '运行启动时的默认配置，节点可单独指定'">运行模型 · {{ providerName(runModelBinding.provider_id) }} / {{ runModelBinding.model }}</span>
             <div v-if="active" class="run-live-status" aria-live="polite">
               <span v-if="currentStatus === 'queued'"
                 >已提交，等待后台调度</span
@@ -2864,6 +2903,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   assistant: "领航 · 工作区对话",
                   planning: "领航 · 拓扑规划进度",
                   budget: "追加本次运行预算",
+                  "run-model": "切换本次运行模型",
                   trash: "项目回收站",
                   purge: "永久删除回收站项目",
                   "development-versions": "开发版本管理与回退",
@@ -3006,6 +3046,20 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           </div>
           <p v-if="!trash.length" class="empty-small">回收站为空</p></template
         >
+        <template v-if="modal === 'run-model'">
+          <p v-if="runModelBinding">运行 {{ run?.run.id.slice(0, 8) }} 当前配置 · {{ providerName(runModelBinding.provider_id) }} / {{ runModelBinding.model }}</p>
+          <p class="field-hint">未完成节点的后续请求都使用所选模型，包括此前单独配置过的节点。原会话、产物和累计用量会保留。保存后可继续运行或回答节点问题。</p>
+          <div class="field-grid">
+            <label>供应商<select v-model="runModelDraft.provider_id" :disabled="!!busy" @change="runModelDraft.model = ''; runModelDraft.reasoning_effort = ''">
+              <option value="" disabled>选择供应商</option>
+              <option v-for="item in boot.providers.filter((item: RecordData) => item.data.enabled !== false)" :key="item.id" :value="item.id">{{ item.data.name }}</option>
+            </select></label>
+            <label>模型<ModelPicker v-model="runModelDraft.model" :provider-id="runModelDraft.provider_id" :disabled="!!busy" /></label>
+          </div>
+          <label>思考强度<ReasoningPicker v-model="runModelDraft.reasoning_effort" :provider-id="runModelDraft.provider_id" :model="runModelDraft.model" :disabled="!!busy" inherit-label="跟随供应商默认" /></label>
+          <label class="check-row"><input type="checkbox" v-model="runModelDraft.allow_fallback" :disabled="!!busy" />允许使用供应商配置的备用模型或备用供应商</label>
+          <button type="button" :disabled="!!busy" @click="useProjectModelForRun">采用当前项目设置</button>
+        </template>
         <template v-if="modal === 'budget'"
           ><p>
             这是平台的执行上限，不是供应商账户余额。追加后已用请求和 Token
@@ -3582,6 +3636,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         >
           开始复验
         </button>
+        <button
+          v-if="modal === 'run-model'"
+          class="primary"
+          :disabled="!!busy || !runModelDraft.provider_id || !run?.can_switch_model"
+          @click="saveRunModel"
+        >保存本次模型</button>
         <button
           v-if="modal === 'budget'"
           class="primary"
