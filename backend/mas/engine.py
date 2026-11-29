@@ -1425,6 +1425,11 @@ class Runner:
             on_document_pages=prepare_document_pages,
             on_job_log=job_log if jobs else None,
             on_budget_notice=set_budget_notice,
+            allow_unread_repair_plan=(
+                definition["kind"] == "report"
+                and record["data"].get("round", 1) > 1
+                and definition["id"] == f'replan_{record["data"]["round"]}'
+            ),
             on_web_search=(lookup_public if web_permission != "deny" else None),
         )
         if isinstance(request := value.get("decision_request"), dict):
@@ -1443,7 +1448,7 @@ class Runner:
             and isinstance(value.get("files"), dict)
         ):
             value["files"] = {**draft.files, **value["files"]}
-        if record["data"].get("required_unread"):
+        if not value.get("required_unread") and self.store.get(record["id"])["data"].get("required_unread"):
             record_unread([])
         return value
 

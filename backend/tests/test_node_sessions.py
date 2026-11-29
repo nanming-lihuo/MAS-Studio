@@ -523,6 +523,33 @@ def test_mixed_draft_edit_requests_a_local_patch_without_writing():
     assert "短小的 replace" in prompts[-1]
 
 
+@pytest.mark.parametrize("repair_only", [False, True])
+def test_unread_evidence_is_recorded_and_only_repair_planning_can_continue(repair_only):
+    result = {
+        "required_unread": ["缺少关键日志"],
+        **({"action": "repair_code"} if repair_only else {"verdict": "pass"}),
+    }
+    resources = Resources()
+    recorded = []
+
+    async def call(prompt):
+        return result
+
+    completion = resources.complete(
+        call,
+        "task",
+        lambda *_: None,
+        on_unread=recorded.append,
+        allow_unread_repair_plan=True,
+    )
+    if repair_only:
+        assert asyncio.run(completion) == result
+    else:
+        with pytest.raises(DomainError, match="必要资料尚未读取"):
+            asyncio.run(completion)
+    assert recorded == [["缺少关键日志"]]
+
+
 def test_known_platform_logs_are_read_before_asking_the_user():
     resources = Resources()
     resources.add("doc:one", "Text", lambda: "Original material")

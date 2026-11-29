@@ -26,6 +26,9 @@ from .workspaces import family
 from . import compaction
 
 NAME = "领航"
+ASSISTANT_MAX_CALLS = 32
+ASSISTANT_OUTPUT_TOKENS = 65536
+ASSISTANT_RESOURCE_CHARS = 64000
 
 
 def apply_graph_patch(original, patch):
@@ -103,9 +106,9 @@ def run_brief(project, run, nodes, secrets):
         try:
             path = safe_path(root, evidence["test_log"])
             with path.open("rb") as log:
-                log.seek(max(0, path.stat().st_size - 8000))
+                log.seek(max(0, path.stat().st_size - 24000))
                 result["test_log_excerpt"] = redact(
-                    log.read(8000).decode("utf-8", errors="replace"), secrets
+                    log.read(24000).decode("utf-8", errors="replace"), secrets
                 )
         except OSError:
             pass
@@ -295,7 +298,9 @@ class Assistant:
         self.store.patch(self.id, {"phase": text})
         self.store.event(self.id, "assistant.progress", {"message": text})
 
-    async def model(self, prompt, system=BASE, use_attachments=True, page_images=()):
+    async def model(
+        self, prompt, system=BASE, use_attachments=True, page_images=(), *, output_limit=None
+    ):
         records = attachments.resolve(
             self.store,
             self.data.get("attachment_ids", []) if use_attachments else [],
@@ -318,7 +323,7 @@ class Assistant:
                         prompt,
                         project_id=self.job["project_id"],
                         reasoning_effort=self.data.get("reasoning_effort") or "auto",
-                        max_output=self.data["budget"]["output_tokens"],
+                        max_output=output_limit or self.data["budget"]["output_tokens"],
                     )
                 )["text"]
             )
@@ -436,6 +441,8 @@ class Assistant:
                 prompt,
                 loaded,
                 self.providers.secrets(),
+                rounds=8,
+                char_budget=ASSISTANT_RESOURCE_CHARS,
                 page_images=page_images if use_attachments else None,
                 visual_skill_only=self.data.get("document_visuals_via_skill", False),
             )
@@ -449,16 +456,7 @@ class Assistant:
         history = self.data.get("conversation_snapshot") or [
             r["data"] for r in conversation(self.store, p["id"], 8)
         ]
-        recent = [
-            {"role": r.get("role"), "content": r.get("content", "")[-1500:]}
-            for r in history[-8:]
-        ]
-        checkpoints = self.store.list(
-            "conversation_compaction",
-            project_id=scope_for(self.store, p["id"]),
-            limit=1,
-        )
-        earlier = checkpoints[0]["data"]["summary"] if checkpoints else ""
+        conversation_context = await self.compact_conversation(history)
         self.phase("正在读取需求、参考资料与当前拓扑")
         prompt = json.dumps(
             {
@@ -471,8 +469,13 @@ class Assistant:
                 "reference": template(d["profile"]),
                 "current_graph": graph,
                 "question": payload.get("question", ""),
-                "recent_project_conversation": recent,
-                "earlier_project_conversation_summary": earlier,
+                "recent_project_conversation": conversation_context["conversation"],
+                "earlier_project_conversation_summary": conversation_context.get(
+                    "earlier_conversation_summary", ""
+                ),
+                "omitted_conversation_messages": conversation_context.get(
+                    "omitted_conversation_messages", 0
+                ),
             },
             ensure_ascii=False,
         )
@@ -488,7 +491,10 @@ class Assistant:
                 "task": d["task"][:1500],
                 "graph": graph,
                 "errors": inspect(graph, d["profile"])["errors"],
-                "recent_decisions": recent[-4:],
+                "recent_decisions": conversation_context["conversation"][-4:],
+                "earlier_decisions_summary": conversation_context.get(
+                    "earlier_conversation_summary", ""
+                ),
             }
             value = await ask(
                 json.dumps(compact, ensure_ascii=False)
@@ -575,10 +581,21 @@ class Assistant:
         return {"proposal": proposal}
 
     async def compact_conversation(self, history):
-        if len(history) < 18:
+        context_limit = self.data.get("context_input_tokens") or 131072
+        output_limit = self.data.get("budget", {}).get(
+            "output_tokens", ASSISTANT_OUTPUT_TOKENS
+        )
+        input_limit = max(4096, context_limit - output_limit)
+        history_limit = min(48000, max(2048, input_limit // 2))
+        pressure_prefix = compaction.select_prefix("", history, history_limit)
+        if (
+            len(history) < 18
+            and not pressure_prefix
+            and sum(map(compaction.message_tokens, history)) <= history_limit
+        ):
             return {"conversation": history}
         ids = [item.get("message_id") for item in history]
-        cutoff = ((len(history) - 10) // 8) * 8
+        cutoff = max(0, ((len(history) - 10) // 8) * 8, len(pressure_prefix))
         checkpoints = self.store.list(
             "conversation_compaction", project_id=self.data["scope"], limit=25
         )
@@ -600,7 +617,11 @@ class Assistant:
                 for item in history[start:cutoff]
             ]
             result = await compaction.summarize(
-                lambda prompt: self.model(prompt, use_attachments=False), older, summary
+                lambda prompt: self.model(
+                    prompt, use_attachments=False, output_limit=2048
+                ),
+                older,
+                summary,
             )
             if result:
                 summary = redact(result, self.providers.secrets())
@@ -622,9 +643,16 @@ class Assistant:
                     "assistant.context_compacted",
                     {"message": "已压缩较早对话", "checkpoint": checkpoint["id"]},
                 )
+        retained, used = [], 0
+        for item in reversed(history[start:]):
+            used += compaction.message_tokens(item)
+            if retained and used > history_limit:
+                break
+            retained.append(item)
         return {
-            "conversation": history[start:][-18:],
+            "conversation": list(reversed(retained)),
             "earlier_conversation_summary": summary,
+            "omitted_conversation_messages": len(history) - start - len(retained),
         }
 
     async def chat(self):
@@ -659,7 +687,7 @@ class Assistant:
             context["materials"] = retrieve(
                 latest_documents(self.store, project_id),
                 message + " " + self.project["data"]["task"],
-                16000,
+                ASSISTANT_RESOURCE_CHARS,
             )
             selected_run_id = self.data["payload"].get("run_id")
             selected_run = (
