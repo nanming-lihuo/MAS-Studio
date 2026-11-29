@@ -672,8 +672,21 @@ class Runner:
     async def model(self, record, system, prompt):
         definition = record["data"]["definition"]
         data = self.data()
-        binding = data.get("runtime_model_override") or definition
-        provider_id = binding.get("provider_id") or data["provider_id"]
+        def model_settings(current):
+            binding = current.get("runtime_model_override") or definition
+            provider_id = binding.get("provider_id") or current["provider_id"]
+            context_tokens = binding.get("context_input_tokens") or current.get(
+                "context_input_tokens"
+            )
+            if not context_tokens:
+                try:
+                    context_tokens = self.store.get(provider_id, "provider")["data"].get(
+                        "context_input_tokens"
+                    )
+                except DomainError:
+                    pass
+            return binding, provider_id, context_tokens
+
         resources = self.resources(record, data)
         owner = record["data"].get("member_of") or record["id"]
         reply_files = {}
@@ -811,8 +824,6 @@ class Runner:
                         "tool:" + step["id"], root_for(self.project), step["artifact"]
                     )
 
-        output_tokens = binding.get("output_tokens", data["budget"]["output_tokens"])
-        output_reserve = output_tokens or data["budget"]["output_tokens"]
         budget_notice = ""
 
         def set_budget_notice(notice):
@@ -820,6 +831,11 @@ class Runner:
             budget_notice = notice
 
         async def call(message, *, compress=False, page_batch=None):
+            current = self.data()
+            binding, provider_id, context_tokens = model_settings(current)
+            default_output = current["budget"]["output_tokens"]
+            output_tokens = binding.get("output_tokens", default_output)
+            output_reserve = output_tokens or default_output
             history = None
             if not compress and page_batch is None:
                 import base64
@@ -942,7 +958,7 @@ class Runner:
                 try:
                     response = await self.providers.generate(
                         provider_id,
-                        binding.get("model") or data.get("model"),
+                        binding.get("model") or current.get("model"),
                         (
                             page_batch[1]
                             if page_batch
@@ -962,7 +978,7 @@ class Runner:
                             else output_tokens
                         ),
                         reasoning_effort=binding.get("reasoning_effort")
-                        or data.get("reasoning_effort")
+                        or current.get("reasoning_effort")
                         or "auto",
                         **({"history": history} if history is not None else {}),
                         **(
@@ -1389,16 +1405,7 @@ class Runner:
             prompt += "\n平台已从本运行的原件逐页提取可核对证据，请使用下列实际结果继续，无需请求复传。\n" + json.dumps(
                 prepared, ensure_ascii=False
             )
-        context_tokens = binding.get("context_input_tokens") or data.get(
-            "context_input_tokens"
-        )
-        if not context_tokens:
-            try:
-                context_tokens = self.store.get(provider_id, "provider")["data"].get(
-                    "context_input_tokens"
-                )
-            except DomainError:
-                pass
+        _, _, context_tokens = model_settings(data)
         value = await resources.complete(
             call,
             prompt,

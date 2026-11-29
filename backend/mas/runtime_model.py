@@ -1,4 +1,4 @@
-"""An audited model override for an existing run at a safe execution boundary."""
+"""An audited model override for subsequent requests in an existing run."""
 
 import json
 
@@ -7,6 +7,8 @@ from .model_options import request_parameters, validate_effort
 from .store import now
 
 SWITCHABLE = {
+    "queued",
+    "running",
     "paused",
     "interrupted",
     "waiting_provider",
@@ -40,8 +42,8 @@ def amend(
         run = store.decode(row)
         data = run["data"]
         if data.get("archived_at") or data["status"] not in SWITCHABLE:
-            raise DomainError("请先等运行停到安全边界，再切换本次运行的模型", 409)
-        if db.execute(
+            raise DomainError("当前运行状态不允许修改后续请求的模型", 409)
+        if data["status"] not in {"queued", "running"} and db.execute(
             "SELECT 1 FROM objects WHERE parent_id=? AND kind IN ('node','call') "
             "AND json_extract(data,'$.status')='running' LIMIT 1",
             (run_id,),
