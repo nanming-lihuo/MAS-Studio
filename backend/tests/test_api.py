@@ -648,6 +648,8 @@ def run_assistant_fixture(client, monkeypatch, pid, response):
     asyncio.run(Assistant(module.store, id).run())
     job = client.get("/api/assistant/jobs/" + id).json()
     assert job["data"]["status"] == "completed", job
+    assert job["data"]["budget"]["max_calls"] == 32
+    assert job["data"]["budget"]["output_tokens"] == 65536
     return job["data"]["result"]
 
 
@@ -1624,9 +1626,10 @@ def test_planning_repair_uses_project_history_and_only_applies_graph_patch(
 
     project = make_project(client)
     pid = project["id"]
+    conversation_text = "Keep the public interface stable. " + "Detailed requirements. " * 100
     module.store.create(
         "chat",
-        {"role": "user", "content": "Keep the public interface stable."},
+        {"role": "user", "content": conversation_text},
         project_id=pid,
     )
     custom = (
@@ -1680,7 +1683,7 @@ def test_planning_repair_uses_project_history_and_only_applies_graph_patch(
     assert proposal["check"]["valid"]
     assert (
         len(requests) == 1
-        and "Keep the public interface stable." in requests[0][0]
+        and conversation_text in requests[0][0]
         and requests[0][2] is False
     )
     assert (

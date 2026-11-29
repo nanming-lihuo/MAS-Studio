@@ -184,6 +184,7 @@ class Resources:
         tool_execution=None,
         on_job_log=None,
         on_budget_notice=None,
+        allow_unread_repair_plan=False,
         session=None,
     ):
         if not self.items and not (on_unread or on_check or on_draft or on_web_search):
@@ -363,6 +364,8 @@ class Resources:
                     )
                 ):
                     on_unread(missing)
+                    if allow_unread_repair_plan and result.get("action") == "repair_code":
+                        return result
                     raise DomainError(
                         "需要用户确认：必要资料尚未读取，" + "；".join(missing), 409
                     )

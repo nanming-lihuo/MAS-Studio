@@ -56,6 +56,8 @@ from .catalog import navigation, run_evidence
 from . import telemetry, skills, purge, acceptance, runtime_model
 from .assistant import (
     Assistant,
+    ASSISTANT_MAX_CALLS,
+    ASSISTANT_OUTPUT_TOKENS,
     NAME as ASSISTANT_NAME,
     scope_for,
     conversation,
@@ -2161,12 +2163,14 @@ async def assistant_job(body: dict):
         "provider_id": provider_id,
         "model": model,
         "reasoning_effort": effort,
+        "context_input_tokens": config.get("context_input_tokens"),
         "budget": {
-            "max_calls": 8,
-            "max_tokens": max(
-                10000, min(d.get("budget", {}).get("max_tokens") or 1000000, 1000000)
+            "max_calls": ASSISTANT_MAX_CALLS,
+            "max_tokens": 1_000_000,
+            "output_tokens": min(
+                ASSISTANT_OUTPUT_TOKENS,
+                (config.get("context_input_tokens") or 131072) // 2,
             ),
-            "output_tokens": 8192,
         },
         "calls_reserved": 0,
         "tokens_charged": 0,
