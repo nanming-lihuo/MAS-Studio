@@ -703,12 +703,58 @@ class ModelOutputError(DomainError):
     pass
 
 
-def json_output(text, *, on_extra_closing_brace=None):
+def recover_chat_answer(text, start):
+    """Recover prose when a complete action array identifies the end of the answer."""
+    if not text.startswith('"', start):
+        return None
+    body_start = start + 1
+    boundaries = list(
+        re.finditer(r'(?<!\\)"\s*,\s*"actions"\s*:\s*', text[body_start:])
+    )
+    if len(boundaries) != 1:
+        return None
+    boundary = boundaries[0]
+    try:
+        tail = json.loads('{"actions":' + text[body_start + boundary.end() :])
+        if set(tail) != {"actions"} or not isinstance(tail["actions"], list):
+            return None
+        body = text[body_start : body_start + boundary.start()]
+        escaped = re.sub(
+            r'\\.|"', lambda match: r'\"' if match[0] == '"' else match[0], body
+        )
+        return json.loads('"' + escaped + '"')
+    except json.JSONDecodeError:
+        return None
+
+
+def json_output(
+    text,
+    *,
+    on_extra_closing_brace=None,
+    on_read_footer=None,
+    allow_extra_data=False,
+):
     clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
         value = json.loads(clean)
     except json.JSONDecodeError as error:
-        if on_extra_closing_brace and clean[error.pos :].strip() == "}":
+        suffix = clean[error.pos :].strip()
+        if on_read_footer and re.fullmatch(
+            r'directions\s*=\s*\{\s*"action"\s*:\s*"read"\s*\}', suffix
+        ):
+            try:
+                value = json.loads(clean[:error.pos])
+            except json.JSONDecodeError:
+                raise ModelOutputError("模型未返回完整 JSON，原始输出已保留") from None
+            if not (
+                isinstance(value, dict)
+                and set(value) == {"read"}
+                and isinstance(value["read"], list)
+                and value["read"]
+            ):
+                raise ModelOutputError("模型未返回完整 JSON，原始输出已保留") from None
+            on_read_footer()
+        elif on_extra_closing_brace and suffix == "}":
             try:
                 value = json.loads(clean[:error.pos])
             except json.JSONDecodeError:
@@ -716,8 +762,59 @@ def json_output(text, *, on_extra_closing_brace=None):
             if not isinstance(value, dict):
                 raise ModelOutputError("模型输出应为 JSON 对象") from None
             on_extra_closing_brace()
-        else:
+        elif allow_extra_data:
+            if error.msg == "Extra data":
+                try:
+                    value, end_pos = json.JSONDecoder().raw_decode(clean)
+                    if isinstance(value, dict):
+                        extra = clean[end_pos:].strip()
+                        if (
+                            "answer" in value
+                            and isinstance(value["answer"], str)
+                            and extra
+                        ):
+                            value["answer"] = (
+                                value["answer"] + "\n\n" + extra.strip("` \t\r\n}")
+                            ).strip()
+                        return value
+                except Exception:
+                    pass
+            first_brace = clean.find("{")
+            if first_brace != -1:
+                try:
+                    value, end_pos = json.JSONDecoder().raw_decode(clean[first_brace:])
+                    if isinstance(value, dict):
+                        return value
+                except json.JSONDecodeError:
+                    answer_field = re.match(r'\{\s*"answer"\s*:\s*', clean[first_brace:])
+                    if answer_field:
+                        start = first_brace + answer_field.end()
+                        try:
+                            answer, end_pos = json.JSONDecoder().raw_decode(clean, start)
+                        except json.JSONDecodeError:
+                            answer, end_pos = None, start
+                        if (
+                            isinstance(answer, str) and answer.strip()
+                            and re.match(r'\s*,\s*"actions"\s*:', clean[end_pos:])
+                        ):
+                            return {
+                                "answer": answer + "\n\n本次操作建议格式有误，未生成确认卡。",
+                                "actions": [],
+                            }
+                        recovered = recover_chat_answer(clean, start)
+                        if recovered and recovered.strip():
+                            return {
+                                "answer": recovered + "\n\n本次回复格式有误。以上为恢复的说明，配置和运行建议均未获确认。",
+                                "actions": [],
+                            }
             raise ModelOutputError("模型未返回完整 JSON，原始输出已保留") from None
+        else:
+            message = (
+                "模型在 JSON 后附加了额外内容，原始输出已保留"
+                if error.msg == "Extra data"
+                else "模型未返回完整 JSON，原始输出已保留"
+            )
+            raise ModelOutputError(message) from None
     if not isinstance(value, dict):
         raise ModelOutputError("模型输出应为 JSON 对象")
     return value

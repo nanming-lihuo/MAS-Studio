@@ -3,9 +3,40 @@
 import json
 import re
 from pathlib import Path
-from .files import root_for
+from .files import file_entries, root_for
 from .config import DomainError
 from .security import safe_path
+from .run_config import delivery_complete, delivery_required
+
+
+def test_correction_targets(project, run, nodes):
+    data = run["data"]
+    if data.get("archived_at") or data.get("status") not in {
+        "failed", "cancelled", "interrupted", "limit_reached", "waiting_provider",
+    } or not data.get("candidate_version") or not data.get("source_baseline_snapshot"):
+        return []
+    if not any(
+        n["data"].get("code_version") == data["candidate_version"]
+        and (n["data"].get("test_result") or {}).get("passed") is False
+        for n in nodes
+    ):
+        return []
+    baseline = Path(data["source_baseline_snapshot"])
+    work = root_for(project) / "runs" / run["id"] / "workspace"
+    if not baseline.is_dir() or not work.is_dir():
+        return []
+    protected = file_entries(baseline)
+    current = file_entries(work)
+    return sorted({
+        change["path"]
+        for node in nodes
+        if node["data"].get("definition", {}).get("kind") == "tests"
+        for change in node["data"].get("file_changes", [])
+        if change.get("status") == "added"
+        and change.get("path", "").startswith(("tests/", "src/test/"))
+        and change["path"] not in protected
+        and change["path"] in current
+    })
 
 
 def supplemental_checks(project, run):
@@ -131,6 +162,7 @@ def run_evidence(project, run, nodes):
         "usage": usage,
         "test_log": logs,
         "tests": tests.get("test_result"),
+        "review_count": len(reviews),
         "review_reports": [
             {"title": n["definition"]["title"], "path": path}
             for n in reviews
@@ -150,6 +182,50 @@ def run_evidence(project, run, nodes):
         ),
         "diagnostic": diagnostic,
         "supplemental_checks": supplemental_checks(project, run),
+    }
+
+
+def delivery_state(project, run, evidence):
+    data = run["data"]
+    config = {
+        **data.get("project_snapshot", project["data"]),
+        **(data.get("delivery_supplement") or {}),
+    }
+    check = data.get("delivery_check") or {}
+    graph = data.get("graph") or {}
+    tested = bool(
+        data.get("candidate_version")
+        and evidence.get("review_count", 0) >= max(1, sum(node.get("kind") == "review" for node in graph.get("nodes", [])))
+        and evidence.get("review") == "pass"
+        and (evidence.get("tests") or {}).get("passed")
+    )
+    passed = bool(
+        check.get("passed")
+        and check.get("code_version") == data.get("candidate_version")
+    )
+    required = delivery_required(config)
+    return {
+        "required": required,
+        "code_accepted": tested,
+        "delivery_passed": delivery_complete(data, project["data"]),
+        "can_run": bool(
+            tested
+            and (not passed or data.get("status") != "passed")
+            and data.get("candidate_bytes_hash")
+            and data.get("candidate_snapshot")
+            and not data.get("archived_at")
+            and data.get("status") not in {"queued", "running", "paused"}
+        ),
+        "config": {
+            key: config.get(key)
+            for key in (
+                "delivery_entry",
+                "delivery_outputs",
+                "execution_config",
+                "executor",
+                "execution_mode",
+            )
+        },
     }
 
 

@@ -8,7 +8,7 @@ BASE = """你是 MAS Studio 的软件工程角色。以用户需求和版本化�
 """
 DRAFT_EDITING = """当前节点可增量编辑。先搜索并读取目标行，再用 draft.action=edit 的 replace 精确替换旧片段。只有新文件或确需整体重构时才提交文件全文。改动分批保存，每批等平台确认后再继续。输出触顶后，从一个文件的一处短修改开始，先保存再处理下一处。编辑参数 files 或 replace 必须放在 draft 内。恢复时先核对草稿版本、当前文件和最近自检记录，沿用已有代码与已写入的改动。模型输出中尚未成功写入的文本只作为参考。自检后用 {"use_checkpoint":true,"files":{},"summary":"交接"} 提交已保存的草稿，files 只补尚未保存的产物。"""
 PLAN = """你是领航（主控协调者），依据任务特色、风险、产物依赖、共享资源和预算设计通信拓扑。
-每轮必须且只能有一个 kind=tests 的执行节点，由它生成并执行全部测试、基准或实验。独立预期结果、测试设计使用 kind=document（不能替代执行）；测试后汇总交付用 kind=report，不要再生成 tests。不要把未知 kind 命名为实验执行。
+每轮必须且只能有一个 kind=tests 的测试执行节点。项目配置了交付实跑时，平台在代码评审与回归通过后运行交付入口，验收并归档真实成果。需要用实跑结果生成的统计和报告应由入口产出。独立预期结果或专项测试设计可以使用 kind=document。不要把未知 kind 命名为实验执行。
 自定义 document 节点可位于实现前或实现后：实现前的设计/契约文档应为实现上游；依赖实现、评审或测试的文档属于后置记录（如冻结说明、执行证据），不可反向要求实现等待它。所有依赖必须保持无环。
 边意味着等待并读取上游交接，不是复制全部聊天历史。必要文档先于开发；独立工作包按精确文件归属并行；评审和测试验证同一候选版本。
 参考模板的 kind 语义与必需阶段不能丢失；可以改变依赖并增加最多32个节点。自定义实现节点必须声明互不重叠的 owned_files，所有实现完成后才能评审与测试。
@@ -24,8 +24,10 @@ def stage_instruction(node, executor, profile):
     kind = node["kind"]
     stage = node["id"]
     if kind == "implementation":
-        return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。优先局部编辑并提交已验证的草稿检查点及 summary。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
+        return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。先用草稿工具自检并根据日志修复，再提交检查点及 summary；平台会对实际提交的文件复核。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
     if kind == "review":
+        if profile == "patch":
+            return "只读评审冻结候选的局部改动和兼容性。输出 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、简短的 summary 和 files={}。阻断问题必须有代码证据和具体影响。"
         return "只读审查冻结候选的产品代码和需求/规范。初轮测试可能并发执行，未生成的新用例由测试节点验收，无需为此阻断代码评审。复审可按需读取同一候选已执行的用例与证据。返回 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、summary、files={'docs/code-review.md':完整评审报告}。阻断问题必须有原文证据和可复现后果，风格偏好仅作建议。"
     if kind == "tests":
         language = {
@@ -33,10 +35,12 @@ def stage_instruction(node, executor, profile):
             "node": "无第三方依赖时使用 node:test 与 node:assert，测试置于 tests/*.test.js；已有框架按 package.json 的 test 脚本，不启动永久监听。",
             "java": "按 pom.xml 配置编写 JUnit 测试置于 src/test/java，使用 Maven test。",
         }[executor]
-        return (
-            language
-            + "返回 files，包含 docs/test-plan.md、docs/test-cases.md 及可执行测试；这两个路径是测试角色允许提交的文档，其他测试观察并入其中。summary 标明待执行。不得修改产品代码或覆盖已有回归测试；新增不同文件名。用独立样例验证需求，而非复述实现。服务测试使用空闲端口并自动关闭。"
+        artifacts = (
+            "返还 files 中的必要可执行回归用例，若已有用例覆盖问题可返回 files={}，在 summary 指明覆盖证据。"
+            if profile == "patch"
+            else "返回 files，包含 docs/test-plan.md、docs/test-cases.md 及可执行测试；这两个路径是测试角色允许提交的文档，其他测试观察并入其中。"
         )
+        return language + artifacts + "summary 标明待执行。不得修改产品代码或覆盖已有回归测试；新增不同文件名。用独立样例验证需求。服务测试使用空闲端口并自动关闭。"
     combined = (
         "合并可行性、概要/详细设计、具体接口与必要数据设计。"
         if profile == "light" and kind == "architecture"

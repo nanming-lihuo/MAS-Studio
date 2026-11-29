@@ -88,7 +88,7 @@ import SkillManager from "./components/SkillManager.vue";
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
-import { latestRequest, projectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
+import { latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import type {
   ReplyAttachment,
   DeliveryCheck,
@@ -256,6 +256,19 @@ const project = computed(() => detail.value?.project),
 const active = computed(() =>
   ["queued", "running", "paused"].includes(run.value?.run.data.status),
 );
+const deliveryWaiting = computed(() => !!run.value?.delivery?.required && !!run.value.delivery.code_accepted && !run.value.delivery.delivery_passed);
+const canRunDelivery = computed(() => !!run.value?.delivery?.can_run && !projectActive.value);
+const canPrepareDelivery = computed(() => !projectActive.value && (!published.value || canRunDelivery.value));
+const deliveryDraft = ref<Pick<ProjectDraft, "delivery_entry" | "delivery_outputs" | "execution_config">>({});
+const deliveryDraftValid = ref(true);
+const deliveryPlanJob = ref("");
+const deliveryPlanPending = ref(false);
+const deliveryPlanError = ref("");
+const deliveryPlanSummary = ref("");
+const showDeliveryFields = ref(false);
+let deliveryPlanAction: { id: string; configuration: string } | undefined;
+let deliveryPlanGeneration = 0;
+const projectAssistant = ref<InstanceType<typeof AssistantPanel>>();
 const projectActive = computed(
   () =>
     active.value ||
@@ -285,6 +298,7 @@ const runRequest = latestRequest();
 const navigationRequest = latestRequest();
 const navigating = ref(false);
 const briefOwner = ref("");
+let briefBase: ProjectDetail["project"] | undefined;
 const nodeMembers = computed(
   () =>
     run.value?.nodes.filter((n) => n.data.member_of === stageRun.value?.id) ||
@@ -447,11 +461,7 @@ async function choose(id: string) {
     (j) => j.data.task_kind === "plan",
   );
   const remembered = planJobs.find((j) => j.id === planningJobId.value);
-  if (
-    !planningJobId.value ||
-    (remembered &&
-      !["queued", "running", "completed"].includes(remembered.data.status))
-  )
+  if (!remembered || !["queued", "running"].includes(remembered.data.status))
     planningJobId.value =
       (
         planJobs.find((j) => ["queued", "running"].includes(j.data.status)) ||
@@ -608,12 +618,14 @@ async function create() {
 function loadBrief(target: ProjectDetail["project"], restore = true) {
   briefExecutionValid.value = true;
   briefOwner.value = target.id;
+  briefBase = target;
   const cached = restore ? readDraft("brief." + target.id) : undefined;
   const scoped = cached?.projectId === target.id ? cached.value : undefined;
   const legacy = cached?.graph_id === target.data.graph_id && cached?.root === target.data.root ? cached : undefined;
   const matching = scoped ?? legacy;
   draft.value = matching?.version === target.version
     ? matching : { ...clone(target.data), version: target.version };
+  draft.value.delivery_mode ??= "auto";
 }
 function editBrief() {
   if (!project.value) return;
@@ -745,11 +757,19 @@ async function approve() {
     tell("执行版本已确认，后续需求、资料或职责变化将要求重新确认。");
   });
 }
-async function plan(action: string, repair = false) {
+const proposalFeedback = ref("");
+
+async function adjustProposalWithFeedback() {
+  const text = proposalFeedback.value.trim();
+  if (!text) return;
+  await plan("design", false, text);
+}
+
+async function plan(action: string, repair = false, feedback = "") {
   await task(
     action === "design" ? "领航正在规划" : "领航正在审查",
     async () => {
-      if (repair && proposal.value) {
+      if (repair && proposal.value && project.value?.data.profile !== "patch") {
         const checked = await post(
           "/proposals/" + proposal.value.id + "/revalidate",
         );
@@ -769,11 +789,12 @@ async function plan(action: string, repair = false) {
         payload: {
           repair,
           action,
-          graph: repair
+          graph: (repair || feedback)
             ? proposal.value?.data.value.graph ||
               proposal.value?.data.value.suggested_graph ||
               graph.value
             : graph.value,
+          ...(feedback ? { feedback, proposal_id: proposal.value?.id } : {}),
           question: repair
             ? "请修复此候选方案的结构问题，保持任务要求。校验错误：" +
               (proposal.value?.data.check?.errors || []).join("；")
@@ -786,6 +807,7 @@ async function plan(action: string, repair = false) {
       while (true) {
         const status = await api("/assistant/jobs/" + job.id);
         if (status.data.status === "completed") {
+          if (feedback === proposalFeedback.value.trim()) proposalFeedback.value = "";
           showProposal(status.data.result.proposal);
           break;
         }
@@ -810,10 +832,12 @@ async function assistantApplied(result: any) {
   projects.value = await api("/projects");
   if (result.project_id) {
     if (project.value?.id === result.project_id) {
-      const d = await api("/projects/" + result.project_id);
-      detail.value = d;
-      if (!graphDirty.value) graph.value = clone(d.graph.data.graph);
-      await refreshFiles();
+      const d = await api<ProjectDetail>("/projects/" + result.project_id);
+      if (sameOrNewer(project.value, d.project)) {
+        detail.value = d;
+        if (!graphDirty.value) graph.value = clone(d.graph.data.graph);
+        await refreshFiles();
+      }
     } else await choose(result.project_id);
   }
   if (result.run_id) {
@@ -876,7 +900,8 @@ async function restoreProject(id: string) {
 }
 function openBudget() {
   const data = run.value!.run.data;
-  budgetDraft.value = runtimeBudgetDraft(data.budget, !active.value && !awaitingInput.value, data.project_snapshot?.execution_config, data);
+  const execution = (data.delivery_supplement ?? data.project_snapshot)?.execution_config;
+  budgetDraft.value = runtimeBudgetDraft(data.budget, !active.value && !awaitingInput.value && !deliveryWaiting.value, execution, data);
   modal.value = "budget";
 }
 function useProjectModelForRun() {
@@ -951,7 +976,7 @@ const proposalBlockReason = computed(() => {
   if (published.value) return "当前交付版本已冻结，请在修改草稿中重新规划";
   return "";
 });
-async function start() {
+async function start(developmentOnly = false) {
   await task("开始运行", async () => {
     const restart = Boolean(
       detail.value?.runs.some(
@@ -979,12 +1004,126 @@ async function start() {
     const r = await post("/projects/" + project.value!.id + "/runs", {
       request_id: crypto.randomUUID(),
       confirm_restart: restart,
+      development_only: developmentOnly,
     });
     await chooseRun(r.id);
     detail.value = await api("/projects/" + project.value!.id);
     projects.value = await api("/projects");
     view.value = "graph";
     tell("后台任务已启动，关闭页面不会终止运行。");
+  });
+}
+function openDeliveryRun() {
+  const config = run.value?.delivery?.config;
+  if (!config) return;
+  deliveryDraft.value = {
+    delivery_entry: config.delivery_entry || "",
+    delivery_outputs: [...(config.delivery_outputs || [])],
+    execution_config: config.execution_config ? JSON.parse(JSON.stringify(config.execution_config)) : null,
+  };
+  deliveryDraftValid.value = true;
+  ++deliveryPlanGeneration;
+  deliveryPlanAction = undefined;
+  deliveryPlanJob.value = "";
+  deliveryPlanPending.value = false;
+  deliveryPlanError.value = "";
+  deliveryPlanSummary.value = "";
+  showDeliveryFields.value = !!config.delivery_entry && !!config.delivery_outputs?.length;
+  modal.value = "run-delivery";
+  if (!showDeliveryFields.value) void prepareDeliveryPlan();
+}
+async function prepareDeliveryPlan(regenerate = false) {
+  const record = run.value?.run;
+  if (!record || deliveryPlanPending.value) return;
+  const generation = ++deliveryPlanGeneration;
+  deliveryPlanJob.value = "";
+  deliveryPlanPending.value = true;
+  deliveryPlanError.value = "";
+  deliveryPlanSummary.value = "";
+  try {
+    const job = await post<{ id: string }>(`/runs/${record.id}/delivery-plan`, {
+      candidate_version: record.data.candidate_version,
+      regenerate,
+    });
+    if (generation === deliveryPlanGeneration && modal.value === "run-delivery" && run.value?.run.id === record.id)
+      deliveryPlanJob.value = job.id;
+  } catch (error: unknown) {
+    if (generation === deliveryPlanGeneration)
+      deliveryPlanFailed(error instanceof Error ? error.message : String(error));
+  }
+}
+function deliveryPlanFailed(message: string) {
+  deliveryPlanError.value = message;
+  deliveryPlanJob.value = "";
+  deliveryPlanPending.value = false;
+}
+async function completeDeliveryPlan(result: { message?: RecordData; actions?: RecordData[] }) {
+  const record = run.value?.run;
+  if (!record || modal.value !== "run-delivery") return;
+  const generation = deliveryPlanGeneration;
+  const action = result.actions?.find(item => item.data.kind === "run_delivery" && item.data.args?.run_id === record.id && item.data.args?.candidate_version === record.data.candidate_version);
+  deliveryPlanSummary.value = result.message?.data.content || "";
+  if (!action) {
+    deliveryPlanFailed("领航未找到可提交的完整实跑方案。请查看源码核对结果。");
+    return;
+  }
+  try {
+    const preview = await api<{ error?: string; configuration?: typeof deliveryDraft.value }>(`/assistant/actions/${action.id}/preview`);
+    if (generation !== deliveryPlanGeneration || modal.value !== "run-delivery" || run.value?.run.id !== record.id) return;
+    if (preview.error || !preview.configuration) {
+      deliveryPlanFailed(preview.error || "平台未能核对实跑配置。");
+      return;
+    }
+    const config = preview.configuration;
+    deliveryDraft.value = {
+      delivery_entry: config.delivery_entry,
+      delivery_outputs: config.delivery_outputs,
+      execution_config: config.execution_config,
+    };
+    deliveryPlanAction = { id: action.id, configuration: JSON.stringify(deliveryDraft.value) };
+    deliveryDraftValid.value = true;
+    showDeliveryFields.value = true;
+    deliveryPlanJob.value = "";
+    deliveryPlanPending.value = false;
+  } catch (error: unknown) {
+    if (generation === deliveryPlanGeneration)
+      deliveryPlanFailed(error instanceof Error ? error.message : String(error));
+  }
+}
+async function reviewProjectConfiguration() {
+  rightTab.value = "assistant";
+  await nextTick();
+  await projectAssistant.value?.reviewConfiguration();
+}
+async function openProjectDeliveryPlan() {
+  if (!canPrepareDelivery.value) return;
+  if (canRunDelivery.value) {
+    openDeliveryRun();
+    return;
+  }
+  rightTab.value = "assistant";
+  await nextTick();
+  await projectAssistant.value?.draftDeliveryConfiguration();
+}
+async function submitDeliveryRun() {
+  const record = run.value?.run;
+  if (!record) return;
+  await task("提交冻结候选实跑", async () => {
+    const proposal = deliveryPlanAction;
+    if (proposal?.configuration === JSON.stringify(deliveryDraft.value)) {
+      await post(`/assistant/actions/${proposal.id}/confirm`, { confirm: true });
+    } else {
+      const queued = await post<RecordData>(`/runs/${record.id}/run-delivery`, {
+        ...deliveryDraft.value,
+        confirm: true,
+        candidate_version: record.data.candidate_version,
+      });
+      if (run.value?.run.id === record.id) run.value = { ...run.value, run: queued };
+    }
+    if (run.value?.run.id !== record.id) return;
+    modal.value = "";
+    await refreshRun(true);
+    tell("实跑已排队，成果将归档到当前运行。");
   });
 }
 async function control(action: string) {
@@ -996,6 +1135,7 @@ async function control(action: string) {
       action,
       instruction: instruction.value,
       node_id: stageRun.value?.id,
+      ...(action === "correct_tests" ? { confirm: true } : {}),
       ...(action === "resume" && numberedDecisions.value.length ? { answers: submittedReplies.value } : {}),
       ...(humanReply && !numberedDecisions.value.length && legacyReplyFiles.value.length
         ? { attachment_ids: legacyReplyFiles.value.map((file) => file.id) }
@@ -1009,17 +1149,17 @@ async function control(action: string) {
     decisionFiles.value = {};
     legacyReplyFiles.value = [];
     retryToolSteps.value = [];
-    if (action === "resume") {
+    if (action === "resume" || action === "correct_tests") {
       if (result.version >= run.value.run.version)
         run.value = { ...run.value, run: result };
       view.value = "graph";
       runtimeMode.value = true;
       selectedRunRound.value = undefined;
       selected.value = "";
-      tell(humanReply ? "答复已提交，相关节点会继续处理。" : `已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
+      tell(action === "correct_tests" ? "测试纠正已提交，将复跑完整回归。" : humanReply ? "答复已提交，相关节点会继续处理。" : `已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
     }
-    await refreshRun(action === "resume");
-    if (action !== "resume")
+    await refreshRun(action === "resume" || action === "correct_tests");
+    if (action !== "resume" && action !== "correct_tests")
       tell(action === "pause" ? "将在当前阶段结束后暂停" : "控制指令已提交");
   });
 }
@@ -1324,6 +1464,12 @@ function warnUnsaved(e: BeforeUnloadEvent) {
     e.returnValue = "";
   }
 }
+watch(project, (saved) => {
+  if (!saved || saved.id !== briefOwner.value || briefBase?.id !== saved.id || saved.version <= briefBase.version) return;
+  const updated = rebaseProjectDraft(draft.value, briefBase.data, saved.data, saved.version);
+  briefBase = saved;
+  draft.value = updated;
+}, { flush: "sync" });
 watch(
   draft,
   (value) => {
@@ -1607,30 +1753,39 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               >
                 删除项目</button
               ><button
-                v-if="!projectActive && !awaitingInput"
+                v-if="!projectActive && !awaitingInput && !deliveryWaiting"
                 :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
-                :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
-                @click="start"
+                :disabled="!!busy || !detail?.graph.data.approved || graphDirty || !!detail?.delivery_gap"
+                :title="detail?.delivery_gap || ''"
+                @click="start()"
               >
                 <Play :size="15" />{{
                   run && currentStatus !== "passed"
                     ? "从头重新运行"
                     : "开始运行"
                 }}</button
-              ><template v-else-if="active"
+              ><button
+                v-if="detail?.delivery_gap && !projectActive && !awaitingInput && !deliveryWaiting"
+                :disabled="!!busy || !detail?.graph.data.approved || graphDirty"
+                @click="modal = 'development-only'"
+              >先开发并验收代码</button>
+              <button v-if="!projectActive && !published && !deliveryWaiting" :disabled="!!busy" @click="reviewProjectConfiguration">
+                <Sparkles :size="15" />让领航检查配置
+              </button>
+              <template v-if="active"
                 ><button
                   v-if="currentStatus === 'paused'"
                   class="primary"
                   @click="modal = 'resume'"
                 >
                   <Play :size="15" />继续</button
-                ><button v-else @click="control('pause')">
+                ><button v-else-if="!run?.run.data.delivery_supplement" @click="control('pause')">
                   <Pause :size="15" />暂停</button
                 ><button class="danger quiet" @click="modal = 'cancel'">
                   <Square :size="14" />终止
                 </button></template
               ><button
-                v-if="run && ((!projectActive && currentStatus !== 'passed') || (currentStatus === 'running' && awaitingInput))"
+                v-if="run && !deliveryWaiting && ((!projectActive && currentStatus !== 'passed') || (currentStatus === 'running' && awaitingInput))"
                 class="primary"
                 @click="modal = 'resume'"
               >
@@ -1642,6 +1797,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </button>
             </div>
           </div>
+          <p v-if="detail?.delivery_gap && !deliveryWaiting && !active" class="field-hint">{{ detail.delivery_gap }}</p>
           <div
             v-if="run || detail?.archived_runs?.length"
             class="selected-run-banner"
@@ -1724,7 +1880,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <section v-if="run && !active" class="run-outcome">
             <div class="run-outcome-heading">
               <strong>{{
-                currentStatus === "passed"
+                deliveryWaiting
+                  ? "代码验收通过 · 实跑成果待交付"
+                  : currentStatus === "passed"
                   ? "验收通过 · 已交付"
                   : (statusNames[currentStatus] || currentStatus) +
                     " · 尚未交付"
@@ -1750,6 +1908,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </span>
             </div>
             <div class="button-row">
+              <button v-if="canRunDelivery && run.delivery?.required" class="primary small" :disabled="!!busy" @click="openDeliveryRun">补跑交付成果</button>
               <button
                 v-if="
                   run.has_acceptance_entry &&
@@ -2055,7 +2214,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 </button>
               </div>
               <p v-if="published" class="risk-note">
-                该开发版本已交付，需求、资料和拓扑配置已冻结。点击“下一开发版本”即可继承配置继续完善。
+                {{ project.data.status === 'delivery_pending' ? '代码快照已冻结，待从运行记录补跑交付成果。' : '该开发版本已交付，需求、资料和拓扑配置已冻结。点击“下一开发版本”即可继承配置继续完善。' }}
               </p>
               <section class="content-card">
                 <label
@@ -2102,6 +2261,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     </select></label
                   >
                 </div>
+                <label>交付验收方式<select v-model="draft.delivery_mode" :disabled="editLocked">
+                  <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
+                </select></label>
+                <div v-if="canPrepareDelivery" class="button-row">
+                  <button class="small" :disabled="!!busy" title="使用已保存的需求和资料" @click="openProjectDeliveryPlan"><Sparkles :size="15" />让领航生成交付方案</button>
+                </div>
                 <DeliveryFields v-if="draft.executor !== 'java' || draft.delivery_entry" :key="project.id" v-model:entry="draft.delivery_entry" v-model:outputs="draft.delivery_outputs" v-model:config="draft.execution_config" @valid="briefExecutionValid = $event" :disabled="editLocked" />
                 <PublicSearchPermission v-model="draft.public_search_permission" :legacy="draft.allow_public_search" :disabled="editLocked" />
                 <details>
@@ -2121,6 +2286,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       @change="
                         draft.model = '';
                         draft.reasoning_effort = '';
+                        draft.context_input_tokens = null;
                       "
                     >
                       <option v-for="p in boot.providers" :value="p.id">
@@ -2133,6 +2299,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       :provider-id="draft.provider_id"
                       :disabled="editLocked"
                   /></label>
+                </div>
+                <div class="field-grid">
+                  <TokenAmountInput v-model="draft.context_input_tokens" label="项目上下文预算" placeholder="跟随供应商配置" :disabled="editLocked" />
+                  <TokenAmountInput :model-value="draft.budget.output_tokens" @update:model-value="draft.budget.output_tokens = $event ?? 8192" label="单次模型输出上限" :min="512" :max="262144" :disabled="editLocked" />
                 </div>
                 <label
                   >项目思考强度<ReasoningPicker
@@ -2506,13 +2676,16 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             </div>
             <template v-if="rightTab === 'assistant'"
               ><AssistantPanel
+                ref="projectAssistant"
                 :project-id="project.id"
                 :run-id="run?.run.id"
                 :node-id="stageRun?.id"
+                :delivery-plan-available="canPrepareDelivery"
                 @applied="assistantApplied"
                 @proposal="showProposal"
                 @open-file="openFile"
                 @notice="tell"
+                @delivery-plan="openProjectDeliveryPlan"
             /></template>
             <template v-else
               ><div v-if="!node" class="node-empty">
@@ -2918,6 +3091,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   "purge-run": "永久删除运行与文件",
                   "run-diagnostics": "运行诊断",
                   "verify-candidate": "复验冻结候选",
+                  "run-delivery": "补跑冻结候选的交付成果",
+                  "development-only": "先开发并验收代码",
                   document: "项目参考资料",
                   folder: "选择本地目录",
                   "project-folder": "选择本地目录",
@@ -3111,7 +3286,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               <input v-model.number="budgetDraft.delivery_max_evaluations" type="number" min="1" />
             </label>
           </div>
-          <label v-if="!awaitingInput"
+          <label v-if="!awaitingInput && !deliveryWaiting"
             ><input
               type="checkbox"
               v-model="budgetDraft.resume"
@@ -3181,6 +3356,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </select></label
             >
           </div>
+          <label>交付验收方式<select v-model="creationDraft.delivery_mode">
+            <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
+          </select></label>
           <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" v-model:config="creationDraft.execution_config" @valid="creationExecutionValid = $event" />
           <PublicSearchPermission v-model="creationDraft.public_search_permission" :legacy="creationDraft.allow_public_search" />
           <label
@@ -3189,6 +3367,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               @change="
                 creationDraft.model = '';
                 creationDraft.reasoning_effort = '';
+                creationDraft.context_input_tokens = null;
               "
             >
               <option v-for="p in boot.providers" :value="p.id">
@@ -3211,6 +3390,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           </div>
           <details>
             <summary>预设运行额度</summary>
+            <div class="field-grid">
+              <TokenAmountInput v-model="creationDraft.context_input_tokens" label="项目上下文预算" placeholder="跟随供应商配置" />
+              <TokenAmountInput :model-value="creationDraft.budget.output_tokens" @update:model-value="creationDraft.budget.output_tokens = $event ?? 8192" label="单次模型输出上限" :min="512" :max="262144" />
+            </div>
             <div class="field-grid">
               <label
                 >模型请求总上限<input
@@ -3288,6 +3471,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               )
             "
           ></article>
+          <details v-if="proposal?.data.delivery?.delivery_outputs?.length">
+            <summary>平台交付实跑 · {{ proposal.data.delivery.delivery_outputs.length }} 项必交文件</summary>
+            <p>评审与回归通过后，平台执行交付入口并归档成果。</p>
+            <p v-if="proposal.data.delivery.delivery_entry">运行入口 <code>{{ proposal.data.delivery.delivery_entry }}</code></p>
+            <ul><li v-for="path in proposal.data.delivery.delivery_outputs" :key="path"><code>{{ path }}</code></li></ul>
+          </details>
           <p v-if="!proposal?.data.check" class="field-hint">
             {{
               proposal?.data.action === "advise"
@@ -3349,6 +3538,30 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               <p>{{ n.role }}</p>
             </div>
           </div>
+          <div class="proposal-feedback-section">
+            <label class="proposal-feedback-label">
+              <strong>与领航沟通调整此方案：</strong>
+              <small>提出删减、增补或简化要求，让领航直接微调</small>
+            </label>
+            <div class="proposal-feedback-row">
+              <input
+                v-model="proposalFeedback"
+                type="text"
+                class="proposal-feedback-input"
+                placeholder="例如：太复杂了，我只要现有代码预检、实验运行出图、总结报告 3 个节点..."
+                :disabled="!!busy || active || published"
+                @keydown.enter.prevent="adjustProposalWithFeedback"
+              />
+              <button
+                type="button"
+                class="primary"
+                :disabled="!proposalFeedback.trim() || !!busy || active || published"
+                @click="adjustProposalWithFeedback"
+              >
+                发送调整要求
+              </button>
+            </div>
+          </div>
           <details>
             <summary>完整建议 JSON</summary>
             <pre>{{ JSON.stringify(proposal?.data.value, null, 2) }}</pre>
@@ -3388,6 +3601,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <p v-if="!awaitingInput" class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
           </p>
+          <div v-if="run?.test_correction_targets?.length">
+            <p>如果错误在新增测试中，填写要求后选择「退回测试节点纠正」。平台会用同一份冻结源码重新执行完整回归。</p>
+            <ul><li v-for="path in run.test_correction_targets" :key="path">{{ path }}</li></ul>
+          </div>
           <div v-if="localDocumentQuestions.length" class="button-row">
             <button v-for="[nodeId, pages] in localDocumentQuestions" :key="nodeId" type="button" :disabled="!!busy" @click="readLocalDocument(nodeId)">让节点读取已有原页（{{ pages.length }} 页）</button>
           </div>
@@ -3523,6 +3740,20 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             </button>
           </div>
         </template>
+        <template v-if="modal === 'run-delivery' && run?.delivery">
+          <p>平台会用冻结候选 <code>{{ run.run.data.candidate_version.slice(0, 12) }}</code> 实跑并校验成果，沿用已有评审和测试记录。</p>
+          <p>执行环境 {{ run.delivery.config.executor }} · {{ run.delivery.config.execution_mode === 'trusted_local' ? '可信本地执行' : '隔离环境' }}</p>
+          <OperationProgress v-if="deliveryPlanJob" :job-id="deliveryPlanJob" :show-output="false" @completed="completeDeliveryPlan" @failed="deliveryPlanFailed" />
+          <p v-else-if="deliveryPlanPending" role="status">正在请领航读取冻结候选并准备实跑配置…</p>
+          <p v-if="deliveryPlanError" class="error-text" role="alert">{{ deliveryPlanError }}</p>
+          <div v-if="deliveryPlanSummary && !deliveryPlanPending" class="assistant-markdown" v-html="renderMarkdown(deliveryPlanSummary)" />
+          <div v-if="!deliveryPlanPending" class="button-row">
+            <button class="small" :disabled="!!busy" @click="prepareDeliveryPlan(true)">让领航重新核对</button>
+            <button v-if="!showDeliveryFields" class="quiet small" @click="showDeliveryFields = true">手动调整实跑配置</button>
+          </div>
+          <DeliveryFields v-if="showDeliveryFields" open v-model:entry="deliveryDraft.delivery_entry" v-model:outputs="deliveryDraft.delivery_outputs" v-model:config="deliveryDraft.execution_config" @valid="deliveryDraftValid = $event" :disabled="!!busy || deliveryPlanPending" />
+        </template>
+        <p v-if="modal === 'development-only'">代码验收通过后，平台会冻结候选并等待确认实跑配置。生成并校验全部必交成果后才会标记交付。</p>
         <template v-if="modal === 'verify-candidate' && run">
           <p>将用本地配置的 Python 验收入口复跑原测试，结果记录在当前运行。</p>
           <p>
@@ -3637,6 +3868,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         >
       </div>
       <footer>
+        <button v-if="modal === 'run-delivery'" class="primary" :disabled="!!busy || deliveryPlanPending || !deliveryDraftValid || !deliveryDraft.delivery_entry || !deliveryDraft.delivery_outputs?.length" @click="submitDeliveryRun">确认实跑并归档成果</button>
+        <button v-if="modal === 'development-only'" class="primary" :disabled="!!busy" @click="modal = ''; start(true)">确认先执行开发和代码验收</button>
         <button
           v-if="modal === 'verify-candidate'"
           class="primary"
@@ -3765,12 +3998,19 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         >
           创建修改轮次</button
         ><button
-          v-if="modal === 'resume'"
+          v-if="modal === 'resume' && run?.test_correction_targets?.length"
           class="primary"
+          :disabled="!!busy || !instruction.trim()"
+          @click="control('correct_tests')"
+        >
+          退回测试节点纠正</button
+        ><button
+          v-if="modal === 'resume'"
+          :class="{ primary: !run?.test_correction_targets?.length }"
           :disabled="!!busy || uploadingReply || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim() && !legacyReplyFiles.length))"
           @click="control('resume')"
         >
-          {{ awaitingInput ? "提交答复" : "继续运行" }}</button
+          {{ awaitingInput ? "提交答复" : run?.test_correction_targets?.length ? "按原流程继续" : "继续运行" }}</button
         ><button
           v-if="modal === 'purge-run'"
           class="danger"

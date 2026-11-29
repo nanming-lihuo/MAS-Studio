@@ -156,9 +156,22 @@ class Store:
             )
 
     def queue_verification(self, run_id, settings):
+        return self.queue_run_job(run_id, {
+            "acceptance_profile": settings,
+            "verification_pending": True,
+            "message": "等待复验冻结候选",
+        })
+
+    def queue_run_job(
+        self, run_id, updates, expected_version=None, *, supplemental_delivery=False
+    ):
         with self.connect(transaction=True) as db:
-            run = self.check_run_removable(db, run_id)
+            run = self.check_run_removable(
+                db, run_id, allow_delivered=supplemental_delivery
+            )
             data = run["data"]
+            if expected_version is not None and run["version"] != expected_version:
+                raise DomainError("运行已变化，请刷新后重试", 409)
             if data.get("archived_at"):
                 raise DomainError("请先将该运行恢复到列表", 409)
             if db.execute(
@@ -168,13 +181,11 @@ class Store:
             ).fetchone():
                 raise DomainError("项目已有活动运行", 409)
             data.update(
-                acceptance_profile=settings,
-                verification_pending=True,
                 status="queued",
                 cancel_requested=False,
                 pause_requested=False,
-                message="等待复验冻结候选",
             )
+            data.update(updates)
             db.execute(
                 "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
                 (json.dumps(data, ensure_ascii=False), now(), run_id),
@@ -220,7 +231,7 @@ class Store:
             db.execute("INSERT INTO jobs(run_id,state) VALUES(?,'queued')", (id,))
         return self.get(id)
 
-    def check_run_removable(self, db, run_id):
+    def check_run_removable(self, db, run_id, *, allow_delivered=False):
         row = db.execute(
             "SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)
         ).fetchone()
@@ -237,7 +248,7 @@ class Store:
             "AND (parent_id=? OR json_extract(data,'$.run_id')=?)",
             (run_id, run_id),
         ).fetchone()
-        if delivered or data.get("status") == "passed":
+        if not allow_delivered and (delivered or data.get("status") == "passed"):
             raise DomainError("该运行是交付版本的依据，须保留", 409)
         return self.decode(row)
 

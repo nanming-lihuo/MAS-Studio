@@ -78,6 +78,37 @@ def template(profile="standard"):
     }
 
 
+def patch_plan(current):
+    graph = template("patch")
+    current = current if isinstance(current, dict) else {}
+    graph["uses_database"] = current.get("uses_database") is True
+    existing = current.get("nodes")
+    existing = (
+        [node for node in existing if isinstance(node, dict)]
+        if isinstance(existing, list)
+        else []
+    )
+    roles = {
+        "implementation": ("定位并修复", "沿用现有接口，从失败证据定位根因并提交最小修复和自检记录。"),
+        "review": ("独立评审", "检查冻结候选的改动、兼容性和可能的回归，记录具体验证结论。"),
+        "tests": ("回归验证", "在同一候选复跑现有测试，为问题补充可执行的回归用例并记录结果。"),
+    }
+    for node in graph["nodes"]:
+        title, role = roles[node["kind"]]
+        node.update(title=title, role=role)
+        matches = [n for n in existing if n.get("kind") == node["kind"]]
+        if len(matches) == 1:
+            node.update({
+                key: matches[0][key]
+                for key in ("provider_id", "model", "reasoning_effort")
+                if matches[0].get(key)
+            })
+    return {
+        "graph": graph,
+        "summary": "先在已有源码上定位并修复问题，再由独立评审与真实回归并行验证同一份冻结候选。已有接口与测试继续沿用，返工按项目预算执行。配置了交付实跑时，平台在验收通过后执行入口和产物校验。",
+    }
+
+
 def validate(graph, profile="standard"):
     if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
         raise DomainError("拓扑需要 nodes 数组")
@@ -266,6 +297,10 @@ def signature(project, graph):
         )
     }
     fields["graph"] = semantic(graph)
+    if project.get("context_input_tokens") is not None:
+        fields["context_input_tokens"] = project["context_input_tokens"]
+    if project.get("delivery_mode") in {"required", "code"}:
+        fields["delivery_mode"] = project["delivery_mode"]
     if project.get("delivery_entry") or project.get("delivery_outputs"):
         fields.update(
             delivery_entry=project.get("delivery_entry"),

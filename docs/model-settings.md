@@ -12,6 +12,15 @@
 
 参数映射参考官方接口：[OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning)、[Gemini thinking](https://ai.google.dev/gemini-api/docs/thinking)。Responses 使用 `reasoning.effort`，Chat 使用 `reasoning_effort`，原生 Gemini 使用 `generationConfig.thinkingConfig`；Gemini 2.5 的预设档位映射为 thinkingBudget。API 模型列表通常不声明这些能力，兼容网关是否接受仍以实际连接测试为准。
 
-运行开始时会冻结各节点最终的模型与强度。之后修改默认配置不会改变该运行的选择；新建运行时才重新解析默认值。调用记录与上下文窗口会展示所请求的强度和已发送的参数，隐藏推理仍不展示。
+## 项目预算与运行覆盖
 
-2026-11-26 实测：SharesAI 返回 18 个模型；`gpt-6.2-sol + low`、`gpt-6.1-sol + medium` 均完成真实请求。浏览器验证了搜索、切换、保存与刷新后保留；测试结束恢复原来的默认模型。记录位于 `data/qa/model-catalog.json`、`model-switch-probes.json`、`model-settings-ui.json`。Gemini 的协议映射由本地测试服务验证，尚无真实 Gemini 凭据联调记录。
+运行开始时冻结节点的有效模型、强度和上下文预算；后续修改默认设置只影响新运行。需要调整正在执行或可恢复的运行时，从运行记录打开「切换本次运行模型」。确认后的配置用于下次模型请求，已完成阶段、会话、产物和累计用量保持可追溯。
+
+| 设置 | 如何理解 |
+| --- | --- |
+| 供应商默认上下文 | 平台用于请求和压缩判断的本机配置。1K 等于 1,000 Token，1M 等于 1,000,000 Token。 |
+| 项目上下文预算 | 可覆盖当前项目所选模型使用的默认预算。节点改用其他模型时，按对应供应商的配置计算。 |
+| 本次运行上下文 | 可在「切换本次运行模型」中覆盖本次后续请求。上下文须给本次输出预留空间。 |
+| 单次输出与总 Token | 单次输出控制某一次生成的上限，总 Token 控制整个运行的累计用量。总额可设不限。运行模型覆盖可选择由供应商决定单次上限，实际限制仍以模型或网关为准。 |
+
+调用记录保留所请求的模型、强度、发送参数以及供应商返回的用量。平台预算无法确认模型的实际能力或服务商账户余额。相关回归覆盖三种供应商协议的请求参数、模型切换及会话保留。[运行与恢复流程](workflow.md)

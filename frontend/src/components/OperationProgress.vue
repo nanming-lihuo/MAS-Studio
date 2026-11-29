@@ -3,7 +3,7 @@ import { ref, watch, onBeforeUnmount, computed } from "vue";
 import { LoaderCircle, Square, CheckCircle2, Clock } from "lucide-vue-next";
 import { renderMarkdown } from "../markdown";
 import { api, post } from "../api";
-const props = defineProps<{ jobId: string }>();
+const props = withDefaults(defineProps<{ jobId: string; showOutput?: boolean }>(), { showOutput: true });
 const emit = defineEmits<{
   (e: "completed", result: any): void;
   (e: "failed", message: string): void;
@@ -98,7 +98,7 @@ onBeforeUnmount(close);
     </div>
     <p v-if="error" class="model-picker-error">{{ error }}</p>
     <article
-      v-if="job?.visible_text"
+      v-if="showOutput && job?.visible_text"
       class="assistant-markdown operation-text"
       v-html="html"
     ></article>
@@ -118,7 +118,7 @@ onBeforeUnmount(close);
         <Square :size="12" />停止生成
       </button>
     </div>
-    <details v-if="job?.raw_output">
+    <details v-if="showOutput && job?.raw_output">
       <summary>模型原始输出与请求状态（技术详情）</summary>
       <div v-for="c in job.calls" class="field-hint">
         {{ c.data.model }} · {{ c.data.status }} ·

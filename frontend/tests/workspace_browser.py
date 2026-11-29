@@ -128,6 +128,7 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     expect(page.get_by_text(sessions[1], exact=True)).to_have_count(0)
     page.get_by_role("button", name="工作区甲", exact=False).click()
     expect(page.get_by_role("heading", name="工作区甲")).to_be_visible()
+    expect(page.get_by_label("选择运行记录")).to_have_value(run["id"])
     select_node(0)
     expect(conversation.get_by_role("button", name="展开节点会话")).to_be_visible()
     expect(conversation.locator("li")).to_have_count(0)
@@ -262,6 +263,52 @@ def run_browser(url, storage):
         )
         assert not saved["delivery_entry"]
         assert saved["execution_config"] is None
+        expect(page.get_by_role("button", name="保存需求")).to_be_enabled()
+        from mas.store import Store
+
+        store = Store(Path(storage) / "studio.sqlite3")
+        before = store.get(ids[1], "project")
+        action = store.create(
+            "assistant_action",
+            {
+                "kind": "update_project",
+                "status": "pending",
+                "title": "补齐成果配置",
+                "summary": "设置入口、参数和必交文件",
+                "args": {"patch": {
+                    "delivery_mode": "required",
+                    "delivery_entry": "run_report.py",
+                    "delivery_outputs": ["results/report.csv"],
+                    "execution_config": {"args": ["--publish"]},
+                }},
+                "project_id": ids[1],
+                "project_version": before["version"],
+                "graph_version": store.get(before["data"]["graph_id"])["version"],
+            },
+            project_id=ids[1],
+        )
+        store.create(
+            "chat",
+            {"role": "assistant", "content": "已拟定成果配置。", "actions": [action["id"]]},
+            project_id=ids[1],
+        )
+        page.reload()
+        page.get_by_text("需求与资料", exact=True).click()
+        page.get_by_label("任务需求").fill("乙项目还没有保存的补充需求")
+        page.get_by_text("交付实跑与必交产物", exact=True).click()
+        expect(page.get_by_label("运行入口", exact=True)).to_have_value("")
+        card = page.locator(".assistant-action-card").filter(has_text="补齐成果配置")
+        card.get_by_role("button", name="检查并确认").click()
+        page.get_by_role("button", name="确认执行", exact=True).click()
+        expect(page.get_by_label("运行入口", exact=True)).to_have_value("run_report.py")
+        expect(page.get_by_label("必交产物（每行一个相对路径）", exact=True)).to_have_value("results/report.csv")
+        expect(page.get_by_label("正式运行参数（每行一个）", exact=True)).to_have_value("--publish")
+        expect(page.get_by_label("任务需求")).to_have_value("乙项目还没有保存的补充需求")
+        with page.expect_response(
+            lambda response: response.request.method == "PUT" and response.url.endswith(ids[1])
+        ) as saved_after_action:
+            page.get_by_role("button", name="保存需求").click()
+        assert saved_after_action.value.ok, saved_after_action.value.text()
         expect(page.get_by_role("button", name="保存需求")).to_be_enabled()
         page.get_by_role("button", name="工作区甲", exact=False).click()
         expect(page.get_by_label("任务需求")).to_have_value("甲项目尚未保存的独立需求")

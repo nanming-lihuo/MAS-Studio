@@ -55,8 +55,9 @@ def validate_delivery(root, entry, outputs, executor):
         if (
             Path(path).suffix.lower() not in TEXT_EXTS | BINARY_OUTPUTS
             or path.casefold() == entry.casefold()
+            or any(character in path for character in "*?")
         ):
-            raise DomainError("必交产物需要独立的文本文件路径")
+            raise DomainError("必交产物须逐个填写文件路径，不能使用目录或通配符")
         safe_path(root, path)
 
 

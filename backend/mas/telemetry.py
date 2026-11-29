@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 
+from .run_config import delivery_complete
+
 ACTIVE = {"queued", "running", "paused"}
 ATTEMPT_END = {"node.completed", "node.interrupted", "node.failed"}
 
@@ -221,6 +223,8 @@ def project_status(store, project):
     run = preferred_run(store, project)
     if run:
         status = run["data"].get("status", "draft")
+        if status == "passed" and not delivery_complete(run["data"], project["data"]):
+            return "delivery_pending"
         return (
             "ready"
             if status == "passed" and project["data"].get("current_version")

@@ -17,6 +17,65 @@ from mas.files import write_batch, file_bytes
 from test_core import build_runner, FixtureRunner
 
 
+def test_older_long_tool_result_is_projected_as_readable_artifact(tmp_path):
+    store = Store(tmp_path / "tool-projection.sqlite3")
+    runner = build_runner(store, tmp_path)
+    definition = runner.data()["graph"]["nodes"][0]
+    node = runner.ensure_node(definition, 1)
+    session = NodeSession(store, node)
+    session.start("Read the source")
+    path = f"runs/{runner.id}/artifacts/{node['id']}/attempt-1/tools/first.json"
+    old = "A" * 9000
+    session.tool_result([{"ref": "candidate-file:long.py", "text": old}], path)
+    for marker in ("B", "C"):
+        session.tool_result([{"text": marker * 6000}], path.replace("first", marker))
+
+    projected = json.dumps(asyncio.run(session.project()), ensure_ascii=False)
+    assert old not in projected
+    assert "artifact:" + path in projected
+    assert "candidate-file:long.py" in projected
+    assert "9000" in projected
+    assert "B" * 6000 in projected and "C" * 6000 in projected
+    assert any(old in message["content"] for message in session.messages())
+
+
+def test_nodes_share_locations_for_the_same_frozen_candidate(tmp_path, monkeypatch):
+    store = Store(tmp_path / "shared-locations.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    snapshot = tmp_path / "snapshot"
+    write_batch(snapshot, {"service.py": "DO_NOT_INLINE_SOURCE = 1\n"})
+    runner.update(candidate_version="current", candidate_snapshot=str(snapshot))
+    runner.providers.save("fixture", {
+        "base_url": "https://example.com", "protocol": "responses",
+        "model": "fixture", "api_key": "fixture",
+    })
+    nodes = runner.data()["graph"]["nodes"]
+    previous = runner.ensure_node(nodes[0], 1)
+    current = runner.ensure_node(
+        next(node for node in nodes if node["kind"] == "implementation"), 1
+    )
+    store.patch(previous["id"], {"context_documents": [
+        {"ref": "candidate-file:service.py", "candidate_version": "current", "lines": [8, 12]},
+        {"ref": "candidate-file:service.py", "candidate_version": "current", "offset": 10, "characters": 15},
+        {"ref": "candidate-file:service.py", "candidate_version": "stale", "lines": [35, 40]},
+        {"ref": "candidate-file:outside.py", "candidate_version": "current", "lines": [60, 72]},
+    ]})
+    requests = []
+
+    async def generate(*args, **kwargs):
+        requests.append(args[2])
+        return {"text": '{"summary":"done"}', "call_id": "locations"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.model(current, "system", "task"))
+    system = requests[0]
+    assert '"ref": "candidate-file:service.py", "lines": [8, 12]' in system
+    assert '"offset": 10, "characters": 15' in system
+    assert "[35, 40]" not in system
+    assert "outside.py" not in system
+    assert "DO_NOT_INLINE_SOURCE" not in system
+
+
 def test_active_model_switch_applies_to_next_call_in_same_node(tmp_path, monkeypatch):
     store = Store(tmp_path / "active-model.sqlite3")
     runner = build_runner(store, tmp_path, Runner)
@@ -874,6 +933,8 @@ def test_rework_stage_inherits_implementation_session_and_receives_feedback_turn
     assert impl_state["status"] == "completed"
     session_id = impl_state["session_id"]
     assert session_id
+    original_checks = [{"attempt": 1, "action": "regression", "passed": False}] * 6
+    store.patch(impl_node["id"], {"development_checks": original_checks})
 
     # 2. Simulate QA rejection and create Round 2 rework node
     rework_def = {
@@ -899,6 +960,9 @@ def test_rework_stage_inherits_implementation_session_and_receives_feedback_turn
     fix_state = store.get(fix_node["id"])["data"]
     assert fix_state["status"] == "completed"
     assert fix_state["session_id"] == session_id
+    assert not fix_state.get("development_checks")
+    assert fix_state["draft_checkpoint"]["revision"] == 1
+    assert store.get(impl_node["id"])["data"]["development_checks"] == original_checks
 
     # 4. Verify continuity: Round 2 session contains Round 1 messages + Round 2 feedback
     session = NodeSession(store, fix_node)

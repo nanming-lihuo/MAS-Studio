@@ -9,6 +9,55 @@ from mas.providers import Providers, ProviderFailure, json_output
 from mas import database
 
 
+def test_chat_can_keep_complete_answer_without_unparseable_actions():
+    from mas.providers import ModelOutputError, json_output
+
+    raw = '{"answer":"先核对测试签名。","actions":[{"args": Justin}]}'
+    value = json_output(raw, allow_extra_data=True)
+    assert value["answer"].startswith("先核对测试签名。")
+    assert value["actions"] == []
+    with pytest.raises(ModelOutputError):
+        json_output(raw)
+    with pytest.raises(ModelOutputError):
+        json_output('{"answer":"不完整', allow_extra_data=True)
+
+
+def test_chat_recovers_answer_with_unescaped_quotes_without_creating_actions():
+    from mas.providers import ModelOutputError
+
+    raw = (
+        r'{"answer":"将模式改成 `delivery_mode: "required"`。\n保留已有的 \"引号\"。",'
+        r'"actions":[{"kind":"start_run","args":{}}]}'
+    )
+    value = json_output(raw, allow_extra_data=True)
+    assert value["answer"].startswith('将模式改成 `delivery_mode: "required"`。\n保留已有的 "引号"。')
+    assert value["actions"] == []
+    with pytest.raises(ModelOutputError):
+        json_output(raw)
+    with pytest.raises(ModelOutputError):
+        json_output(raw[:-3], allow_extra_data=True)
+
+
+def test_tool_json_repair_only_accepts_matching_read_footer():
+    output = '{"read":[{"ref":"file:service.py","offset":0}]}'
+    footer = ' directions={"action": "read"}'
+    repaired = []
+    assert json_output(
+        output + footer, on_read_footer=lambda: repaired.append(True)
+    ) == json.loads(output)
+    assert repaired == [True]
+    with pytest.raises(DomainError, match="JSON 后附加了额外内容"):
+        json_output(output + footer)
+    for invalid in (
+        output + footer + '{"draft":{}}',
+        output + ' directions={"action":"check"}',
+        '{"draft":{"action":"edit"}}' + footer,
+        '{"read":[]}' + footer,
+    ):
+        with pytest.raises(DomainError):
+            json_output(invalid, on_read_footer=pytest.fail)
+
+
 def test_review_json_repair_accepts_only_one_extra_closing_brace():
     repaired = []
     review = '{"verdict":"changes_requested","files":{"docs/review.md":"Review"}}'

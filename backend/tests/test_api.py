@@ -395,6 +395,175 @@ def make_project(client, name="Control fixture"):
     return response.json()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_missing_delivery_plan_and_frozen_supplement(
+    client, monkeypatch, tmp_path, legacy
+):
+    import asyncio
+    from mas.engine import Runner
+
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    p = (
+        client.post(
+            "/api/projects",
+            json={
+                "name": "Frozen experiment",
+                "task": "平台应执行测试和全量实验，交付实际实验数据及收敛曲线。",
+                "profile": "light",
+                "provider_id": "fixture",
+                "context_input_tokens": 32000,
+                "execution_mode": "trusted_local",
+                "output_directory": str(tmp_path / "experiment"),
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    pid = p["id"]
+    graph = client.get(f"/api/projects/{pid}/graph").raise_for_status().json()
+    client.post(
+        f"/api/projects/{pid}/graph/approve", json={"version": graph["version"]}
+    ).raise_for_status()
+    route = f"/api/projects/{pid}/runs"
+    blocked = client.post(route, json={"request_id": "blocked-experiment"})
+    assert blocked.status_code == 409 and "必交产物" in blocked.text
+    r = (
+        client.post(
+            route, json={"request_id": "develop-experiment", "development_only": True}
+        )
+        .raise_for_status()
+        .json()
+    )
+    rid = r["id"]
+    assert r["data"]["context_input_tokens"] == 32000
+    assert all(
+        node["context_input_tokens"] == 32000 for node in r["data"]["graph"]["nodes"]
+    )
+    assert module.store.claim("fixture", kind="run") == rid
+    runner = Runner(module.store, rid, "fixture")
+    (runner.work / "run_experiment.py").write_text(
+        "from pathlib import Path\n"
+        'Path("results.csv").write_text("trial,value\\n1,2.5\\n")\n'
+        'Path("curve.svg").write_text(\'<svg xmlns="http://www.w3.org/2000/svg"/>\')\n',
+        encoding="utf-8",
+    )
+    version = runner.seal("experiment")
+    review = runner.new_node({"id": "review", "kind": "review", "title": "Review"})
+    tests = runner.new_node({"id": "tests", "kind": "tests", "title": "Tests"})
+    module.store.patch(
+        review["id"],
+        {"status": "completed", "code_version": version, "verdict": "pass"},
+    )
+    module.store.patch(
+        tests["id"],
+        {
+            "status": "completed",
+            "code_version": version,
+            "test_result": {"passed": True},
+        },
+    )
+    assert not asyncio.run(runner.deliver())
+    assert runner.data()["status"] == "delivery_pending"
+    workspace = Path(p["data"]["root"]) / "workspace"
+    if legacy:
+        module.store.patch(
+            pid, {"current_version": version, "current_delivery_id": f"run-{rid}"}
+        )
+        runner.update(status="passed", delivery_snapshot_id=f"run-{rid}")
+        (workspace / "user-work.txt").write_text("keep", encoding="utf-8")
+    module.store.finish(rid, "fixture")
+    detail = client.get(f"/api/runs/{rid}").raise_for_status().json()
+    assert detail["delivery"]["can_run"] and not detail["delivery"]["delivery_passed"]
+    assert (
+        client.get(f"/api/projects/{pid}").json()["project"]["data"]["status"]
+        == "delivery_pending"
+    )
+    body = {
+        "confirm": True,
+        "candidate_version": version,
+        "delivery_entry": "run_experiment.py",
+        "delivery_outputs": ["results.csv", "curve.svg"],
+        "execution_config": {
+            "output_checks": {"results.csv": {"min_rows": 1, "finite": ["value"]}}
+        },
+    }
+    supplement_route = f"/api/runs/{rid}/run-delivery"
+    assert (
+        client.post(
+            supplement_route, json={**body, "delivery_entry": "missing.py"}
+        ).status_code
+        == 409
+    )
+    if legacy:
+        import json
+        from mas.assistant import Assistant
+
+        async def model(self, prompt):
+            context = json.JSONDecoder().raw_decode(prompt)[0]
+            assert context["current_run_evidence"]["candidate_version"] == version
+            assert any(
+                file["path"] == "run_experiment.py" and "results.csv" in file["excerpt"]
+                for file in context["frozen_candidate_sources"]["excerpts"]
+            )
+            return {
+                "answer": "使用冻结候选中的脚本。",
+                "actions": [
+                    {"kind": "start_run", "args": {}},
+                    {"kind": "run_delivery", "args": {**body, "run_id": rid}},
+                ],
+            }
+
+        monkeypatch.setattr(Assistant, "model", model)
+        plan_route = f"/api/runs/{rid}/delivery-plan"
+        assert (
+            client.post(plan_route, json={"candidate_version": "stale"}).status_code
+            == 409
+        )
+        plan = (
+            client.post(plan_route, json={"candidate_version": version})
+            .raise_for_status()
+            .json()
+        )
+        assert (
+            client.post(plan_route, json={"candidate_version": version}).json()["id"]
+            == plan["id"]
+        )
+        asyncio.run(Assistant(module.store, plan["id"]).run())
+        (action,) = module.store.get(plan["id"])["data"]["result"]["actions"]
+        assert action["data"]["kind"] == "run_delivery"
+        action_route = f"/api/assistant/actions/{action['id']}"
+        assert module.store.get(rid)["data"]["status"] == "passed"
+        module.store.patch(
+            action["id"],
+            {"args": {**action["data"]["args"], "delivery_entry": "missing.py"}},
+        )
+        assert "缺少运行文件" in client.get(action_route + "/preview").json()["error"]
+        module.store.patch(action["id"], {"args": action["data"]["args"]})
+        preview = client.get(action_route + "/preview").raise_for_status().json()
+        assert preview["configuration"]["delivery_outputs"] == body["delivery_outputs"]
+        client.post(
+            action_route + "/confirm", json={"confirm": True}
+        ).raise_for_status()
+        queued = module.store.get(rid)
+    else:
+        queued = client.post(supplement_route, json=body).raise_for_status().json()
+    assert queued["data"]["project_snapshot"] == r["data"]["project_snapshot"]
+    assert module.store.claim("supplement", kind="run") == rid
+    asyncio.run(Runner(module.store, rid, "supplement").run_job())
+    module.store.finish(rid, "supplement")
+    detail = client.get(f"/api/runs/{rid}").raise_for_status().json()
+    assert detail["delivery"]["delivery_passed"], detail["run"]["data"].get(
+        "delivery_check"
+    )
+    assert detail["run"]["data"]["candidate_version"] == version
+    outputs = detail["run"]["data"]["delivery_check"]["outputs"]
+    assert {item["path"] for item in outputs} == {"results.csv", "curve.svg"}
+    assert not detail["calls"]
+    assert client.post(supplement_route, json=body).status_code == 409
+    if legacy:
+        assert (workspace / "user-work.txt").read_text(encoding="utf-8") == "keep"
+
+
 def test_delete_provider_requires_confirmation_erases_key_and_keeps_history(client):
     client.put(
         "/api/providers/unused",
@@ -736,6 +905,42 @@ def test_assistant_config_updates_current_version_and_context_is_isolated(
     assert "other-project-private-marker" not in str(
         client.get("/api/assistant/history", params={"project_id": p["id"]}).json()
     )
+
+
+def test_assistant_previews_complete_project_configuration(client, monkeypatch):
+    p = make_project(client)
+    patch = {
+        "profile": "standard",
+        "context_input_tokens": 48000,
+        "budget": {"output_tokens": 12000},
+        "public_search_permission": "ask",
+        "delivery_mode": "required",
+        "delivery_entry": "experiment.py",
+        "delivery_outputs": ["results.csv"],
+        "execution_config": {"args": ["--formal"], "short_args": ["--smoke"]},
+    }
+    response = run_assistant_fixture(client, monkeypatch, p["id"], {
+        "answer": "补齐运行配置后确认启动。",
+        "actions": [
+            {"kind": "update_project", "title": "确认配置", "args": {"patch": patch}},
+            {"kind": "start_run", "title": "开始运行", "args": {}},
+        ],
+    })
+    (action,) = response["actions"]
+    assert action["data"]["kind"] == "update_project"
+    route = f"/api/assistant/actions/{action['id']}"
+    preview = client.get(route + "/preview").raise_for_status().json()
+    assert not preview["delivery_gap"]
+    effective = preview["configuration"]
+    assert effective["context_input_tokens"] == 48000
+    assert effective["budget"]["concurrency"] == 2
+    assert effective["budget"]["output_tokens"] == 12000
+    assert effective["profile"] == "standard"
+    assert effective["execution_config"]["short_args"] == ["--smoke"]
+    assert effective["public_search_permission"] == "ask"
+    assert module.store.get(p["id"])["data"]["delivery_outputs"] == []
+    client.post(route + "/confirm", json={"confirm": True}).raise_for_status()
+    assert module.store.get(p["id"])["data"]["delivery_outputs"] == ["results.csv"]
 
 
 def test_confirmed_planning_rebases_following_start_action(client, monkeypatch):

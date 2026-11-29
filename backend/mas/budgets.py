@@ -45,15 +45,16 @@ def amend(store, id, values):
         d["budget"] = new
         limits_before = {}
         limits_after = {}
+        execution = (
+            d.get("delivery_supplement") or d.get("project_snapshot") or {}
+        ).get("execution_config") or {}
         for suffix, ceiling in (("max_seconds", 604800), ("max_evaluations", 10**15)):
             key = "delivery_" + suffix
             if key not in values:
                 continue
             previous = d.get(
                 key,
-                ((d.get("project_snapshot") or {}).get("execution_config") or {}).get(
-                    suffix
-                ),
+                execution.get(suffix),
             )
             proposed = values[key]
             used = d.get("delivery_batches", {}).get(suffix.removeprefix("max_"), 0)
