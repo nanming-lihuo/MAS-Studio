@@ -14,6 +14,7 @@ import { api, put, post } from "../api";
 import type { RecordData } from "../types";
 import ModelPicker from "./ModelPicker.vue";
 import ReasoningPicker from "./ReasoningPicker.vue";
+import TokenAmountInput from "./TokenAmountInput.vue";
 const modelPicker = ref<any>();
 const emit = defineEmits<{
   (e: "notice", text: string): void;
@@ -249,7 +250,8 @@ onMounted(() => load().catch((e: any) => emit("notice", e.message)));
         优先级：节点单独配置 → 项目配置 →
         供应商默认。已单独指定模型的项目不会随默认模型切换；正在执行的运行保留开始时的配置。
       </p>
-      <label>上下文输入预算（Token）<input v-model.number="form.context_input_tokens" type="number" min="4096" max="2000000" placeholder="默认 16000" :disabled="busy" /></label>
+      <TokenAmountInput :key="form.id" v-model="form.context_input_tokens" label="默认上下文窗口" placeholder="默认 16K" :disabled="busy" />
+      <p class="field-hint">K 为一千 Token，M 为一百万 Token。窗口包含输入和预留输出，请按模型和中转服务支持的大小设置。</p>
       <div class="check-row">
         <label><input v-model="form.enabled" type="checkbox" />启用此配置</label
         ><label
