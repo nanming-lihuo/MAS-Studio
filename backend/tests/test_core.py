@@ -1709,6 +1709,38 @@ def test_failed_assertion_repairs_code_without_changing_tests(store, tmp_path):
     assert len([r for r in runner.records() if r["data"]["stage_id"] == "fix_2"]) == 1
 
 
+def test_same_candidate_runtime_error_skips_model_replan_and_retests(store, tmp_path):
+    class ConcreteFailure(FixtureRunner):
+        async def model(self, record, system, prompt):
+            stage = record["data"]["stage_id"]
+            assert stage != "replan_2"
+            value = await super().model(record, system, prompt)
+            if stage == "implementation":
+                value["files"]["service.py"] = "def add(a,b): return a+None\n"
+            if stage == "fix_2":
+                assert "TypeError:" in record["data"]["definition"]["fix_evidence"]
+                assert record["data"]["definition"]["draft_from_frozen_candidate"]
+            return value
+
+    runner = build_runner(store, tmp_path, ConcreteFailure)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    latest = runner.latest()
+    plan = latest["replan_2"]["data"]["decision"]
+    assert plan["strategy"] == "direct_regression_repair"
+    assert latest["fix_2"]["data"]["rework_of"] == latest["implementation"]["id"]
+    assert latest["retest_2"]["data"]["test_result"]["passed"]
+    assert latest["tests"]["data"]["tests_hash"] == latest["retest_2"]["data"]["tests_hash"]
+    assert runner.direct_repair_plan(
+        3,
+        latest["review"]["data"]["code_version"],
+        [latest["review"]],
+        latest["tests"]["data"]["test_result"],
+        plan["test_log"],
+        "TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'\n",
+    ) is None
+
+
 def test_replan_reads_test_log_and_reevaluates_after_clarification(store, tmp_path):
     class AwaitAnswer(FixtureRunner):
         def operator(self, stage):

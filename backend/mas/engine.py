@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from .node_draft import NodeDraft
@@ -672,6 +673,11 @@ class Runner:
     async def model(self, record, system, prompt):
         definition = record["data"]["definition"]
         data = self.data()
+        replan = (
+            definition["kind"] == "report"
+            and record["data"].get("round", 1) > 1
+            and definition["id"] == f'replan_{record["data"]["round"]}'
+        )
         def model_settings(current):
             binding = current.get("runtime_model_override") or definition
             provider_id = binding.get("provider_id") or current["provider_id"]
@@ -835,6 +841,8 @@ class Runner:
             binding, provider_id, context_tokens = model_settings(current)
             default_output = current["budget"]["output_tokens"]
             output_tokens = binding.get("output_tokens", default_output)
+            if replan:
+                output_tokens = min(output_tokens or 8192, 8192)
             output_reserve = output_tokens or default_output
             history = None
             if not compress and page_batch is None:
@@ -1413,7 +1421,9 @@ class Runner:
             self.providers.secrets(),
             char_budget=data["budget"].get("max_resource_chars", 48000),
             rounds=(
-                data["budget"].get("max_node_steps", 10)
+                min(data["budget"].get("max_resource_rounds", 4), 2)
+                if replan
+                else data["budget"].get("max_node_steps", 10)
                 if draft
                 else data["budget"].get("max_resource_rounds", 4)
             ),
@@ -1432,11 +1442,7 @@ class Runner:
             on_document_pages=prepare_document_pages,
             on_job_log=job_log if jobs else None,
             on_budget_notice=set_budget_notice,
-            allow_unread_repair_plan=(
-                definition["kind"] == "report"
-                and record["data"].get("round", 1) > 1
-                and definition["id"] == f'replan_{record["data"]["round"]}'
-            ),
+            allow_unread_repair_plan=replan,
             on_web_search=(lookup_public if web_permission != "deny" else None),
         )
         if isinstance(request := value.get("decision_request"), dict):
@@ -2323,6 +2329,46 @@ class Runner:
             raise DomainError("仅允许修复节点显式删除已授权的同名成果文件")
         return deletions
 
+    def direct_repair_plan(self, round, candidate, reviews, test_result, log_path, log):
+        if (
+            not candidate
+            or not reviews
+            or not all(
+                item["data"].get("verdict") == "pass"
+                and item["data"].get("code_version") == candidate
+                and not item["data"].get("required_unread")
+                for item in reviews
+            )
+            or not test_result
+            or test_result.get("passed") is not False
+            or test_result.get("exit_codes") != [1]
+            or not test_result.get("total")
+            or test_result.get("integrity_changes")
+            or not log_path
+        ):
+            return None
+        failures = sorted(set(re.findall(
+            r"^(?:(?:ModuleNotFound|Import|Name|Attribute|Type|Indentation|Syntax)Error): .{1,500}$",
+            log, flags=re.MULTILINE,
+        )))
+        if not failures:
+            return None
+        signature = digest(json.dumps(failures, ensure_ascii=False))
+        if any(
+            item["data"]["round"] < round
+            and (item["data"].get("decision") or {}).get("failure_signature") == signature
+            for item in self.records()
+        ):
+            return None
+        return {
+            "action": "repair_code",
+            "mode": "single",
+            "strategy": "direct_regression_repair",
+            "reason": "同一冻结候选已通过评审，回归日志有明确的导入或运行异常，直接交给实现节点定位并局部修复。",
+            "test_log": log_path,
+            "failure_signature": signature,
+        }
+
     async def repair(self):
         data = self.data()
         graph = data["graph"]
@@ -2388,6 +2434,8 @@ class Runner:
                 )
                 observed = run_evidence(self.project, self.store.get(self.id), tests)
                 test_log = observed["test_log"]
+                delivery_check = self.data().get("delivery_check") or {}
+                regression_log = ""
                 if observed["supplemental_checks"]:
                     evidence += "\n同一冻结候选的独立补测记录：\n" + json.dumps(
                         observed["supplemental_checks"], ensure_ascii=False
@@ -2396,7 +2444,7 @@ class Runner:
                     reviews
                     and observed["tests"]
                     and observed["tests"].get("passed")
-                    and self.data().get("delivery_check", {}).get("passed", True)
+                    and delivery_check.get("passed", True)
                 )
                 for label, path in (
                     ("真实测试日志", test_log),
@@ -2405,7 +2453,7 @@ class Runner:
                         (
                             None
                             if data.get("experiment_jobs")
-                            else self.data().get("delivery_check", {}).get("log")
+                            else delivery_check.get("log")
                         ),
                     ),
                 ):
@@ -2419,9 +2467,10 @@ class Runner:
                             excerpt = (
                                 excerpt[:4000] + "\n[中间日志省略]\n" + excerpt[-8000:]
                             )
-                        evidence += f"\n{label}（证据数据）：\n" + redact(
-                            excerpt, self.providers.secrets()
-                        )
+                        excerpt = redact(excerpt, self.providers.secrets())
+                        if label == "真实测试日志":
+                            regression_log = excerpt
+                        evidence += f"\n{label}（证据数据）：\n" + excerpt
                     except OSError:
                         pass
                 definition = {
@@ -2455,19 +2504,37 @@ class Runner:
                     prompt = "根据真实证据决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
                     if can_review_candidate:
                         prompt += "当前冻结候选已有通过的测试。如果新增证据足以复审，且没有需要先改代码的缺陷，选择 action=review_candidate。在原候选上复审和沿用同版通过的测试。用户已经明确允许暂缓的独立范围按约定记录。\n"
-                    if self.data().get("delivery_check", {}).get("candidate_conflicts"):
+                    if delivery_check.get("candidate_conflicts"):
                         prompt += "若冲突仅来自候选副本中的同名成果，选择 repair_code，修复节点可显式删除这些结果文件并重新验收。\n"
                     if guidance:
                         prompt += "\n用户追加的说明：\n" + guidance + "\n"
-                    try:
-                        decision = await self.guarded(
-                            plan_node,
-                            self.model(
-                                plan_node,
-                                BASE,
-                                prompt + evidence,
-                            ),
+                    decision = None
+                    if (
+                        not clarified
+                        and not plan.get("decision")
+                        and not plan.get("interrupted_tool_step")
+                        and not plan.get("pending_tool_step")
+                        and not delivery_check
+                        and round == data.get("sealed_round", 1) + 1
+                    ):
+                        decision = self.direct_repair_plan(
+                            round, data.get("candidate_version"), reviews,
+                            observed["tests"], test_log, regression_log,
                         )
+                    try:
+                        if decision:
+                            self.event(
+                                "repair.routed_directly", decision["reason"], plan_node["id"],
+                                test_log=test_log,
+                            )
+                        else:
+                            decision = await self.guarded(
+                                plan_node,
+                                asyncio.wait_for(
+                                    self.model(plan_node, BASE, prompt + evidence),
+                                    timeout=300,
+                                ),
+                            )
                     except asyncio.CancelledError:
                         self.store.patch(
                             plan_node["id"],
@@ -2475,6 +2542,10 @@ class Runner:
                         )
                         raise
                     except Exception as error:
+                        if isinstance(error, asyncio.TimeoutError):
+                            error = ProviderFailure(
+                                "返工规划已达到 5 分钟时限，可切换模型后恢复；已完成产物和日志保留。"
+                            )
                         self.store.patch(
                             plan_node["id"],
                             {
@@ -2483,7 +2554,7 @@ class Runner:
                                 "ended_at": now(),
                             },
                         )
-                        raise
+                        raise error
                     self.store.patch(
                         plan_node["id"],
                         {
@@ -2538,11 +2609,9 @@ class Runner:
                     if original_impl
                     else []
                 )
-                original_checkpoint = (
-                    original_impl["data"].get("draft_checkpoint")
-                    if original_impl
-                    else None
-                )
+                fix_evidence = evidence
+                if guidance := data.get("instruction"):
+                    fix_evidence += "\n用户本次追加指令：\n" + guidance
                 fix = {
                     "id": f"fix_{round}",
                     "kind": "implementation",
@@ -2554,19 +2623,15 @@ class Runner:
                         "challenge"
                         if decision.get("mode") == "challenge"
                         and graph.get("complexity") == "complex"
-                        and not self.data()
-                        .get("delivery_check", {})
-                        .get("candidate_conflicts")
+                        and not delivery_check.get("candidate_conflicts")
                         else "single"
                     ),
-                    "fix_evidence": evidence,
+                    "fix_evidence": fix_evidence,
                     "rework_of": original_impl["id"] if original_impl else None,
                     "session_id": original_session_id,
-                    "draft_checkpoint": original_checkpoint,
+                    "draft_from_frozen_candidate": True,
                     "owned_files": original_owned,
-                    "removable_outputs": self.data()
-                    .get("delivery_check", {})
-                    .get("candidate_conflicts", []),
+                    "removable_outputs": delivery_check.get("candidate_conflicts", []),
                 }
                 if not review_only:
                     f = self.ensure_node(fix, round)
