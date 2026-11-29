@@ -8,7 +8,7 @@ from mas.config import DomainError
 from mas.decisions import answer
 from mas.engine import Runner
 from mas.node_session import NodeSession
-from mas.providers import ProviderFailure, Providers
+from mas.providers import ProviderFailure, Providers, json_output
 from mas.runtime_model import amend as switch_model
 from mas.resources import Resources
 from mas.store import Store
@@ -592,6 +592,29 @@ def test_unread_evidence_is_recorded_and_only_repair_planning_can_continue(repai
         with pytest.raises(DomainError, match="必要资料尚未读取"):
             asyncio.run(completion)
     assert recorded == [["缺少关键日志"]]
+
+
+@pytest.mark.parametrize("malformed", [
+    '下面是计划：{"action":"repair_code"}',
+    '{"action":"repair_code","files":{"tests/__init__.py":"生成内容"}}',
+])
+def test_replan_corrects_invalid_output_in_same_node(tmp_path, malformed):
+    class ReplanRunner(Runner):
+        requests = []
+
+        async def model(self, record, system, prompt):
+            self.requests.append((record["id"], prompt))
+            text = malformed if len(self.requests) == 1 else '{"action":"repair_code"}'
+            return json_output(text)
+
+    store = Store(tmp_path / "replan-output.sqlite3")
+    runner = build_runner(store, tmp_path, ReplanRunner)
+    node = runner.new_node({"id": "replan_2", "kind": "report"}, 2)
+    assert asyncio.run(runner.plan_repair(node, "task")) == {"action": "repair_code"}
+    assert len(runner.requests) == 2
+    assert all(node_id == node["id"] for node_id, _ in runner.requests)
+    assert "只返回一个合法 JSON 对象" in runner.requests[-1][1]
+    assert store.events(runner.id)[0]["type"] == "output.retry"
 
 
 def test_known_platform_logs_are_read_before_asking_the_user():

@@ -699,6 +699,10 @@ class Providers:
             raise ProviderFailure(message, 502) from None
 
 
+class ModelOutputError(DomainError):
+    pass
+
+
 def json_output(text, *, on_extra_closing_brace=None):
     clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
@@ -708,12 +712,12 @@ def json_output(text, *, on_extra_closing_brace=None):
             try:
                 value = json.loads(clean[:error.pos])
             except json.JSONDecodeError:
-                raise DomainError("模型未返回完整 JSON，原始输出已保留") from None
+                raise ModelOutputError("模型未返回完整 JSON，原始输出已保留") from None
             if not isinstance(value, dict):
-                raise DomainError("模型输出应为 JSON 对象") from None
+                raise ModelOutputError("模型输出应为 JSON 对象") from None
             on_extra_closing_brace()
         else:
-            raise DomainError("模型未返回完整 JSON，原始输出已保留") from None
+            raise ModelOutputError("模型未返回完整 JSON，原始输出已保留") from None
     if not isinstance(value, dict):
-        raise DomainError("模型输出应为 JSON 对象")
+        raise ModelOutputError("模型输出应为 JSON 对象")
     return value

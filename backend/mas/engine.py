@@ -29,7 +29,7 @@ from .files import (
     candidate_version,
 )
 from .graph import validate, inspect
-from .providers import Providers, ProviderFailure, image_context, json_output
+from .providers import ModelOutputError, Providers, ProviderFailure, image_context, json_output
 from .prompts import BASE, DRAFT_EDITING, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
@@ -748,6 +748,13 @@ class Runner:
             self.store, self.store.get(record["id"]), self.providers.secrets()
         )
         system = session.configure(system)
+        if replan:
+            system += (
+                "\n返工规划是只读决策。可以调用资料工具；最终只返回"
+                "一个 JSON 对象，字段限 action、reason、focus、mode，"
+                "需要用户决定时可返回 status=needs_input 和 decision_request。"
+                "不要在 JSON 前后加说明，不要提交 files 或补丁，不要声称已执行测试。"
+            )
         if draft:
             system += "\n" + DRAFT_EDITING
             if draft.files:
@@ -2329,6 +2336,40 @@ class Runner:
             raise DomainError("仅允许修复节点显式删除已授权的同名成果文件")
         return deletions
 
+    async def plan_repair(self, record, prompt):
+        for attempt in range(2):
+            try:
+                value = await self.model(record, BASE, prompt)
+                if value.get("status") == "needs_input" and not (
+                    set(value) - {"status", "decision_request", "reason", "required_unread"}
+                ):
+                    return value
+                extra = set(value) - {
+                    "action", "reason", "focus", "mode", "required_unread",
+                }
+                if extra or value.get("action") not in (
+                    "repair_code", "review_candidate", "needs_input",
+                ):
+                    raise ModelOutputError("返工规划须提交受支持的决策字段，不应提交源码")
+                return value
+            except ModelOutputError as error:
+                if attempt:
+                    raise ModelOutputError(
+                        "返工规划连续两次未返回有效决策 JSON，原始输出和证据已保留"
+                    ) from error
+                notice = (
+                    "上一答复未被平台接纳。只返回一个合法 JSON 对象，"
+                    "例如 {\"action\":\"repair_code\",\"reason\":\"从日志可定位\","
+                    "\"focus\":\"最小修复范围\",\"mode\":\"single\"}。"
+                    "省略正文说明、文件和执行声明。"
+                )
+                self.event("output.retry", str(error), record["id"])
+                if self.store.get(record["id"])["data"].get("session_id"):
+                    NodeSession(self.store, record, self.providers.secrets()).append(
+                        "user", notice, kind="validation_error"
+                    )
+                prompt += "\n" + notice
+
     def direct_repair_plan(self, round, candidate, reviews, test_result, log_path, log):
         if (
             not candidate
@@ -2531,7 +2572,7 @@ class Runner:
                             decision = await self.guarded(
                                 plan_node,
                                 asyncio.wait_for(
-                                    self.model(plan_node, BASE, prompt + evidence),
+                                    self.plan_repair(plan_node, prompt + evidence),
                                     timeout=300,
                                 ),
                             )
