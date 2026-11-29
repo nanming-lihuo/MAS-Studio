@@ -19,7 +19,15 @@ SWITCHABLE = {
 }
 
 
-def amend(store, run_id, provider_id, model, reasoning_effort, allow_fallback):
+def amend(
+    store,
+    run_id,
+    provider_id,
+    model,
+    reasoning_effort,
+    allow_fallback,
+    context_input_tokens=None,
+):
     with store.connect(transaction=True) as db:
         row = db.execute(
             "SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)
@@ -49,14 +57,24 @@ def amend(store, run_id, provider_id, model, reasoning_effort, allow_fallback):
         model = model.strip() or provider.get("model", "")
         if not model:
             raise DomainError("请选择或填写模型")
-        effort = validate_effort(reasoning_effort or provider.get("reasoning_effort") or "auto")
+        effort = validate_effort(
+            reasoning_effort or provider.get("reasoning_effort") or "auto"
+        )
         request_parameters(provider["protocol"], model, effort)
+        context_limit = (
+            context_input_tokens or provider.get("context_input_tokens") or 16000
+        )
+        reserved_output = data.get("budget", {}).get("output_tokens", 0)
+        if context_limit <= reserved_output:
+            raise DomainError(
+                f"上下文窗口须大于该运行预留的 {reserved_output:,} Token 输出"
+            )
         config = {
             "provider_id": provider_id,
             "model": model,
             "reasoning_effort": effort,
             "allow_fallback": allow_fallback,
-            "context_input_tokens": provider.get("context_input_tokens") or 16000,
+            "context_input_tokens": context_limit,
         }
         previous = data.get("runtime_model_override") or {
             key: data[key]

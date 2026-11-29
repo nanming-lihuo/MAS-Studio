@@ -108,6 +108,7 @@ import AssistantPanel from "./components/AssistantPanel.vue";
 import OperationProgress from "./components/OperationProgress.vue";
 import ModelPicker from "./components/ModelPicker.vue";
 import ReasoningPicker from "./components/ReasoningPicker.vue";
+import TokenAmountInput from "./components/TokenAmountInput.vue";
 import { readDraft, writeDraft, clearDraft } from "./drafts";
 const projects = ref<RecordData[]>([]),
   detail = ref<ProjectDetail>(),
@@ -308,7 +309,7 @@ const agentCount = computed(
 const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
-const runModelDraft = ref({ provider_id: "", model: "", reasoning_effort: "", allow_fallback: false });
+const runModelDraft = ref({ provider_id: "", model: "", reasoning_effort: "", allow_fallback: false, context_input_tokens: null as number | null });
 const runModelBinding = computed(() => run.value?.run.data.runtime_model_override ?? run.value?.run.data);
 function providerName(id: string) {
   return boot.value?.providers?.find((item: RecordData) => item.id === id)?.data.name || id;
@@ -886,6 +887,7 @@ function useProjectModelForRun() {
     model: config.model || "",
     reasoning_effort: config.reasoning_effort || "",
     allow_fallback: false,
+    context_input_tokens: null,
   };
 }
 function openRunModel() {
@@ -3050,13 +3052,14 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <p v-if="runModelBinding">运行 {{ run?.run.id.slice(0, 8) }} 当前配置 · {{ providerName(runModelBinding.provider_id) }} / {{ runModelBinding.model }}</p>
           <p class="field-hint">未完成节点的后续请求都使用所选模型，包括此前单独配置过的节点。原会话、产物和累计用量会保留。保存后可继续运行或回答节点问题。</p>
           <div class="field-grid">
-            <label>供应商<select v-model="runModelDraft.provider_id" :disabled="!!busy" @change="runModelDraft.model = ''; runModelDraft.reasoning_effort = ''">
+            <label>供应商<select v-model="runModelDraft.provider_id" :disabled="!!busy" @change="runModelDraft.model = ''; runModelDraft.reasoning_effort = ''; runModelDraft.context_input_tokens = null">
               <option value="" disabled>选择供应商</option>
               <option v-for="item in boot.providers.filter((item: RecordData) => item.data.enabled !== false)" :key="item.id" :value="item.id">{{ item.data.name }}</option>
             </select></label>
             <label>模型<ModelPicker v-model="runModelDraft.model" :provider-id="runModelDraft.provider_id" :disabled="!!busy" /></label>
           </div>
           <label>思考强度<ReasoningPicker v-model="runModelDraft.reasoning_effort" :provider-id="runModelDraft.provider_id" :model="runModelDraft.model" :disabled="!!busy" inherit-label="跟随供应商默认" /></label>
+          <TokenAmountInput :key="runModelDraft.provider_id" v-model="runModelDraft.context_input_tokens" label="本次运行的上下文窗口" placeholder="留空跟随供应商" :disabled="!!busy" />
           <label class="check-row"><input type="checkbox" v-model="runModelDraft.allow_fallback" :disabled="!!busy" />允许使用供应商配置的备用模型或备用供应商</label>
           <button type="button" :disabled="!!busy" @click="useProjectModelForRun">采用当前项目设置</button>
         </template>

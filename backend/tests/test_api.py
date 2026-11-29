@@ -174,6 +174,30 @@ def test_switch_run_model_requires_safe_boundary_and_preserves_run_state(client)
     assert [item["type"] for item in module.store.events(run["id"])] == [
         "run.model_changed"
     ]
+    module.store.patch(run["id"], {"budget": {"output_tokens": 8192}})
+    assert (
+        client.put(route, json={**body, "context_input_tokens": 8000}).status_code
+        == 422
+    )
+    assert (
+        client.put(route, json={**body, "context_input_tokens": 2_000_001}).status_code
+        == 422
+    )
+    overridden = (
+        client.put(route, json={**body, "context_input_tokens": 1_000_000})
+        .raise_for_status()
+        .json()
+    )
+    assert (
+        overridden["data"]["runtime_model_override"]["context_input_tokens"]
+        == 1_000_000
+    )
+    inherited = (
+        client.put(route, json={**body, "context_input_tokens": None})
+        .raise_for_status()
+        .json()
+    )
+    assert inherited["data"]["runtime_model_override"]["context_input_tokens"] == 16_000
 
 
 def test_document_revision_invalidates_confirmation_and_old_version_is_retained(client):

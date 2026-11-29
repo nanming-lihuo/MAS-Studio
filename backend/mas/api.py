@@ -794,6 +794,9 @@ class RuntimeModelInput(BaseModel):
     model: str = Field(default="", max_length=250)
     reasoning_effort: str = Field(default="", max_length=16)
     allow_fallback: bool = False
+    context_input_tokens: int | None = Field(
+        default=None, strict=True, ge=4096, le=2_000_000
+    )
 
 
 @app.put("/api/runs/{id}/model")
