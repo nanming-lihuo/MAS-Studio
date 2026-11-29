@@ -18,7 +18,7 @@ class NodeDraft:
             if data.get("member_of")
             else None
         )
-        if rework_of:
+        if rework_of and not data["definition"].get("draft_from_frozen_candidate"):
             original = runner.store.get(rework_of)
             key = (
                 (original["data"].get("session_id") if original else None)
