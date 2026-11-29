@@ -53,7 +53,7 @@ from . import workspaces
 from . import attachments, document_evidence, experiment_jobs, pdf_pages
 from .resources import Resources
 from .catalog import navigation, run_evidence
-from . import telemetry, skills, purge, acceptance
+from . import telemetry, skills, purge, acceptance, runtime_model
 from .assistant import (
     Assistant,
     NAME as ASSISTANT_NAME,
@@ -774,6 +774,8 @@ async def run_detail(id: str):
         "run": run,
         "nodes": nodes,
         "telemetry": totals,
+        "can_switch_model": not run["data"].get("archived_at")
+        and run["data"]["status"] in runtime_model.SWITCHABLE,
         "local_document_questions": local_pages,
         "has_acceptance_entry": bool(acceptance.profile(run)),
         "evidence": (
@@ -785,6 +787,20 @@ async def run_detail(id: str):
         "calls": [call_summary(c) for c in store.list("call", parent_id=id, limit=300)],
         "artifacts": store.list("artifact", parent_id=id, limit=1000),
     }
+
+
+class RuntimeModelInput(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=64)
+    model: str = Field(default="", max_length=250)
+    reasoning_effort: str = Field(default="", max_length=16)
+    allow_fallback: bool = False
+
+
+@app.put("/api/runs/{id}/model")
+async def change_run_model(id: str, body: RuntimeModelInput):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    return runtime_model.amend(store, id, **body.model_dump())
 
 
 @app.post("/api/runs/{id}/verify-candidate")

@@ -225,6 +225,7 @@ class Providers:
         reasoning_effort=None,
         *,
         history=None,
+        allow_fallback=True,
     ):
         """Generate with optional normalized turns preceding the current user prompt."""
         visited = set()
@@ -257,7 +258,8 @@ class Providers:
                     except ProviderFailure as e:
                         last_error = e
                         if (
-                            "输出达到上限" in e.message
+                            allow_fallback
+                            and "输出达到上限" in e.message
                             and p.get("fallback_model")
                             and p["model"] != p["fallback_model"]
                         ):
@@ -280,7 +282,7 @@ class Providers:
                     {"provider": provider_id, "message": str(last_error)},
                     node_id,
                 )
-            provider_id = p.get("fallback_id")
+            provider_id = p.get("fallback_id") if allow_fallback else None
             model = None
         raise last_error or ProviderFailure("没有可用的模型配置", 502)
 
