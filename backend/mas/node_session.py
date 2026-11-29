@@ -46,17 +46,27 @@ class NodeSession:
         self.store, self.record, self.secrets = store, record, secrets
         self.run_id = record["parent_id"]
         data = record["data"]
-        identity = [
-            self.run_id,
-            data.get("member_of") or record["id"],
-            data.get("team_slot", ""),
-        ]
-        self.id = "session-" + digest(json.dumps(identity))[:24]
+        rework_of = data.get("rework_of")
+        rework_node = store.get(rework_of) if rework_of else None
+        inherited_session_id = data.get("session_id") or (
+            rework_node["data"].get("session_id") if rework_node else None
+        )
+        if inherited_session_id:
+            self.id = inherited_session_id
+            identity = [self.run_id, inherited_session_id, data.get("team_slot", "")]
+        else:
+            anchor = rework_of or data.get("member_of") or record["id"]
+            identity = [
+                self.run_id,
+                anchor,
+                data.get("team_slot", ""),
+            ]
+            self.id = "session-" + digest(json.dumps(identity))[:24]
         with store.connect(transaction=True) as db:
             row = db.execute(
                 "SELECT id,data FROM objects WHERE id=?", (self.id,)
             ).fetchone()
-            if row and data.get("member_of"):
+            if row and (data.get("member_of") or data.get("rework_of") or data.get("session_id")):
                 previous = json.loads(row["data"])
                 if previous.get("node_id") != record["id"]:
                     old = db.execute(
@@ -77,8 +87,9 @@ class NodeSession:
                                     "interrupted_tool_step",
                                     "tool_steps",
                                     "development_checks",
+                                    "draft_checkpoint",
                                 )
-                                if key in saved
+                                if key in saved and key not in current
                             }
                         )
                         db.execute(
@@ -243,6 +254,15 @@ class NodeSession:
                 kind="image",
                 images=[image],
             )
+
+    def qa_feedback(self, content, *, round_number=None, key=None):
+        self.append(
+            "user",
+            content,
+            key=key or f"feedback:round_{round_number or 0}",
+            kind="qa_feedback",
+            round=round_number,
+        )
 
     def tool_result(self, observations, ref=None):
         self.append(

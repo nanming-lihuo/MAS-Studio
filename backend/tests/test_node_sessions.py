@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 
 import pytest
@@ -7,13 +8,67 @@ from mas.config import DomainError
 from mas.decisions import answer
 from mas.engine import Runner
 from mas.node_session import NodeSession
-from mas.providers import Providers
+from mas.providers import ProviderFailure, Providers
 from mas.runtime_model import amend as switch_model
 from mas.resources import Resources
 from mas.store import Store
 from mas.tool_runtime import ToolRuntime
 from mas.files import write_batch, file_bytes
 from test_core import build_runner, FixtureRunner
+
+
+def test_resume_submits_saved_edit_after_output_limit(tmp_path, monkeypatch):
+    class IncrementalRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return await Runner.model(self, record, system, prompt)
+            return await super().model(record, system, prompt)
+
+    store = Store(tmp_path / "resume-edit.sqlite3")
+    runner = build_runner(store, tmp_path, IncrementalRunner)
+    runner.update(budget={**runner.data()["budget"], "max_node_steps": 2})
+    write_batch(
+        runner.root.parent.parent / "workspace",
+        {"service.py": "# Keep this comment\ndef add(a,b): return a-b\n"},
+    )
+    messages = []
+
+    async def generate(self, *args, **kwargs):
+        messages.append((args[2], kwargs["history"], args[3]))
+        if len(messages) == 2:
+            raise ProviderFailure("模型报告达到输出上限")
+        value = (
+            {
+                "draft": {
+                    "action": "edit",
+                    "replace": [{"path": "service.py", "old": "a-b", "new": "a+b"}],
+                }
+            }
+            if len(messages) == 1
+            else {"use_checkpoint": True, "files": {}, "summary": "Retained edit"}
+        )
+        return {"text": json.dumps(value), "call_id": f"edit-{len(messages)}"}
+
+    monkeypatch.setattr(Providers, "generate", generate)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "waiting_provider"
+    node = runner.latest()["implementation"]
+    assert node["data"]["draft_checkpoint"]["revision"] == 1
+    assert b"a-b" in file_bytes(runner.work, "service.py")
+
+    reopened = Store(store.path)
+    reopened.patch(node["id"], {"status": "pending"})
+    reopened.patch(runner.id, {"status": "queued"})
+    resumed = IncrementalRunner(reopened, runner.id, "resumed-worker")
+    asyncio.run(resumed.run_job())
+    assert resumed.data()["status"] == "passed", resumed.data()
+    assert file_bytes(resumed.work, "service.py").replace(b"\r\n", b"\n") == (
+        b"# Keep this comment\ndef add(a,b): return a+b\n"
+    )
+    assert len(messages) == 3
+    assert "还剩一轮工具请求" in messages[1][0]
+    assert "先搜索并读取目标行" in messages[2][0]
+    assert "当前草稿检查点，请从该版本继续" in messages[2][0]
 
 
 def test_node_conversation_survives_question_restart_and_real_debugging(
@@ -353,7 +408,7 @@ def test_rejected_final_output_is_not_replayed_after_error_is_cleared(
         seen.append([*kwargs.get("history", []), {"content": args[3]}])
         value = (
             {"files": {"tests/test_forbidden.py": "forbidden"}}
-            if len(seen) == 1
+            if len(seen) <= 2
             else {"files": {"service.py": "VALUE = 1\n"}}
         )
         return {"text": json.dumps(value), "call_id": "fixture"}
@@ -364,8 +419,8 @@ def test_rejected_final_output_is_not_replayed_after_error_is_cleared(
     store.patch(record["id"], {"status": "pending", "error": ""})
     asyncio.run(runner.stage(store.get(record["id"])))
     assert store.get(record["id"])["data"]["status"] == "completed"
-    assert len(seen) == 2
-    assert "平台未接纳" in json.dumps(seen[1], ensure_ascii=False)
+    assert len(seen) == 3
+    assert "平台未接纳" in json.dumps(seen[2], ensure_ascii=False)
 
 
 def test_cancelled_started_effect_is_unknown_and_journaled_atomically(tmp_path):
@@ -447,6 +502,25 @@ def test_pdf_image_replays_after_reopen_without_storing_base64(tmp_path, monkeyp
     source.write_bytes(source.read_bytes() + b"\n% source revision changed")
     with pytest.raises(DomainError, match="原件版本已变化"):
         asyncio.run(resumed.model(store.get(record["id"]), "fixture", "Read image"))
+
+
+def test_mixed_draft_edit_requests_a_local_patch_without_writing():
+    responses = iter([
+        {"draft": {"action": "edit", "replace": []}, "files": {"a.py": "a=1"}},
+        {"use_checkpoint": True, "files": {}},
+    ])
+    prompts = []
+
+    async def call(prompt):
+        prompts.append(prompt)
+        return next(responses)
+
+    async def unexpected_write(request):
+        pytest.fail(f"Malformed draft reached the edit tool: {request}")
+
+    asyncio.run(Resources().complete(call, "task", lambda *_: None, on_draft=unexpected_write))
+    assert "须位于 draft 内" in prompts[-1]
+    assert "短小的 replace" in prompts[-1]
 
 
 def test_known_platform_logs_are_read_before_asking_the_user():
@@ -640,3 +714,131 @@ def test_role_tools_cannot_modify_other_roles_files(tmp_path):
         with pytest.raises(DomainError):
             runner.validate_draft_files({"kind": kind}, files)
     runner.validate_draft_files({"kind": "tests"}, {"tests/test_new.py": "new test"})
+
+
+def test_rework_stage_inherits_implementation_session_and_receives_feedback_turn(
+    tmp_path, monkeypatch
+):
+    store = Store(tmp_path / "rework-continuity.sqlite3")
+
+    class FeedbackRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return await Runner.model(self, record, system, prompt)
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, FeedbackRunner)
+    runner.update(
+        context_input_tokens=100000,
+        budget={**runner.data()["budget"], "max_node_steps": 10},
+    )
+    write_batch(
+        runner.work,
+        {"service.py": "def add(a,b): return 0\n"},
+    )
+    messages_received = []
+
+    async def generate(self, *args, **kwargs):
+        history = kwargs.get("history") or []
+        prompt_text = args[3]
+        messages_received.append((args[2], history, prompt_text))
+        turn = len(messages_received)
+        if turn == 1:
+            # Round 1 implementation: write initial draft
+            val = {
+                "draft": {
+                    "action": "edit",
+                    "replace": [{"path": "service.py", "old": "return 0", "new": "return a-b"}],
+                }
+            }
+        elif turn == 2:
+            # Round 1 checkpoint submission
+            val = {"use_checkpoint": True, "files": {}, "summary": "Initial draft with minus"}
+        elif turn == 3:
+            # Round 2 rework: received QA feedback, do surgical replacement
+            assert any("质检打回反馈" in m.get("content", "") or "评审" in m.get("content", "") for m in [*history, {"content": prompt_text}])
+            val = {
+                "draft": {
+                    "action": "edit",
+                    "replace": [{"path": "service.py", "old": "return a-b", "new": "return a+b"}],
+                }
+            }
+        elif turn == 4:
+            # Round 2 final submission
+            val = {"use_checkpoint": True, "files": {}, "summary": "Fixed addition operator"}
+        else:
+            raise AssertionError(f"Unexpected turn {turn}")
+        return {"text": json.dumps(val), "call_id": f"turn-{turn}"}
+
+    monkeypatch.setattr(Providers, "generate", generate)
+
+    # 1. Execute Round 1 implementation
+    impl_def = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    impl_node = runner.new_node(impl_def, round=1)
+    asyncio.run(runner.stage(impl_node))
+    impl_state = store.get(impl_node["id"])["data"]
+    assert impl_state["status"] == "completed"
+    session_id = impl_state["session_id"]
+    assert session_id
+
+    # 2. Simulate QA rejection and create Round 2 rework node
+    rework_def = {
+        "id": "fix_2",
+        "kind": "implementation",
+        "title": "缺陷修复",
+        "role": "只修复产品代码，保留全部测试和公共接口",
+        "agent_id": impl_def["agent_id"],
+        "depends_on": ["review", "tests"],
+        "mode": "single",
+        "fix_evidence": "Reviewer rejected: Evaluator requires add(2,3) to return 5, but got -1.",
+        "rework_of": impl_node["id"],
+        "session_id": session_id,
+        "draft_checkpoint": impl_state.get("draft_checkpoint"),
+        "owned_files": impl_state.get("owned_files", []),
+    }
+    fix_node = runner.new_node(rework_def, round=2)
+    assert fix_node["data"]["session_id"] == session_id
+    assert fix_node["data"]["rework_of"] == impl_node["id"]
+
+    # 3. Execute Round 2 rework
+    asyncio.run(runner.stage(fix_node))
+    fix_state = store.get(fix_node["id"])["data"]
+    assert fix_state["status"] == "completed"
+    assert fix_state["session_id"] == session_id
+
+    # 4. Verify continuity: Round 2 session contains Round 1 messages + Round 2 feedback
+    session = NodeSession(store, fix_node)
+    msgs = session.messages()
+    assert any(m.get("kind") == "qa_feedback" for m in msgs)
+    assert any("Evaluator requires add(2,3)" in m.get("content", "") for m in msgs)
+    assert any("Initial draft with minus" in m.get("content", "") for m in msgs)
+
+    # 5. Verify workspace has the final fixed file
+    content = (runner.work / "service.py").read_text(encoding="utf-8")
+    assert "return a+b" in content
+
+
+def test_bounded_feedback_loop_graph_specification():
+    from mas.graph import template, validate
+
+    g = template("standard")
+    assert "feedback_loop" in g
+    assert g["feedback_loop"]["target"] == "implementation"
+    assert "tests" in g["feedback_loop"]["sources"]
+    assert g["feedback_loop"]["max_rounds"] == 3
+
+    # Valid graph passes
+    ordered = validate(g, "standard")
+    assert len(ordered) == len(g["nodes"])
+
+    # Invalid max_rounds is rejected
+    g_bad = copy.deepcopy(g)
+    g_bad["feedback_loop"]["max_rounds"] = 0
+    with pytest.raises(DomainError, match="max_rounds"):
+        validate(g_bad, "standard")
+
+    # Invalid target is rejected
+    g_bad2 = copy.deepcopy(g)
+    g_bad2["feedback_loop"]["target"] = "nonexistent"
+    with pytest.raises(DomainError, match="目标节点不存在"):
+        validate(g_bad2, "standard")

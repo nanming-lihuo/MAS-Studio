@@ -184,7 +184,10 @@ def test_switch_run_model_requires_safe_boundary_and_preserves_run_state(client)
         == 422
     )
     overridden = (
-        client.put(route, json={**body, "context_input_tokens": 1_000_000})
+        client.put(
+            route,
+            json={**body, "context_input_tokens": 1_000_000, "output_tokens": 16384},
+        )
         .raise_for_status()
         .json()
     )
@@ -192,12 +195,29 @@ def test_switch_run_model_requires_safe_boundary_and_preserves_run_state(client)
         overridden["data"]["runtime_model_override"]["context_input_tokens"]
         == 1_000_000
     )
+    assert overridden["data"]["runtime_model_override"]["output_tokens"] == 16384
+    assert overridden["data"]["budget"]["output_tokens"] == 8192
+    assert client.put(route, json={**body, "output_tokens": 16384}).status_code == 422
+    assert client.put(route, json={**body, "output_tokens": 262145}).status_code == 422
+    assert (
+        client.put(
+            route,
+            json={**body, "context_input_tokens": 1_000_000, "output_tokens": 64000},
+        )
+        .raise_for_status()
+        .json()["data"]["runtime_model_override"]["output_tokens"]
+        == 64000
+    )
+    assert client.put(route, json={**body, "output_tokens": 1}).status_code == 422
+    unlimited = client.put(route, json={**body, "output_tokens": 0}).raise_for_status().json()
+    assert unlimited["data"]["runtime_model_override"]["output_tokens"] == 0
     inherited = (
-        client.put(route, json={**body, "context_input_tokens": None})
+        client.put(route, json={**body, "context_input_tokens": None, "output_tokens": None})
         .raise_for_status()
         .json()
     )
     assert inherited["data"]["runtime_model_override"]["context_input_tokens"] == 16_000
+    assert "output_tokens" not in inherited["data"]["runtime_model_override"]
 
 
 def test_document_revision_invalidates_confirmation_and_old_version_is_retained(client):

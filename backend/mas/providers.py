@@ -319,7 +319,7 @@ class Providers:
         # UTF-8 bytes bound ordinary byte-level tokenization more conservatively than chars/3,
         # especially for Chinese requirements. Actual supplier usage replaces the reservation.
         reservation = (
-            max_output
+            (max_output or 32768)
             + len(system.encode("utf-8"))
             + sum(len(turn["content"].encode("utf-8")) for turn in turns)
             + 128
@@ -370,6 +370,7 @@ class Providers:
                 "node_attempt": node_attempt,
                 "reasoning_effort": p.get("reasoning_effort", "auto"),
                 "request_parameters": parameters,
+                "output_token_limit": max_output,
                 "image_attachments": [
                     {"id": redact(i["id"], secrets), "mime": redact(i["mime"], secrets)}
                     for i in images
@@ -427,8 +428,9 @@ class Providers:
                 ],
                 "stream": stream,
                 "store": False,
-                "max_output_tokens": max_output,
             }
+            if max_output:
+                body["max_output_tokens"] = max_output
         elif protocol == "gemini":
             body = {
                 "systemInstruction": {"parts": [{"text": system}]},
@@ -443,7 +445,7 @@ class Providers:
                     }
                     for turn in turns
                 ],
-                "generationConfig": {"maxOutputTokens": max_output},
+                "generationConfig": {"maxOutputTokens": max_output} if max_output else {},
             }
             stream = True
         else:
@@ -474,8 +476,9 @@ class Providers:
                     for turn in turns
                 ],
                 "stream": stream,
-                "max_tokens": max_output,
             }
+            if max_output:
+                body["max_tokens"] = max_output
             if stream:
                 body["stream_options"] = {"include_usage": True}
         if protocol == "gemini":
@@ -506,15 +509,42 @@ class Providers:
                     )
                 last_flush = time.monotonic()
 
+        output_limit_message = (
+            f"模型报告达到输出上限（请求上限 {max_output:,} Token）"
+            if max_output
+            else "模型报告达到供应商的输出上限（平台未指定单次上限）"
+        )
+
         def consume(value):
             nonlocal text, usage, finished
             if protocol == "responses":
                 kind = value.get("type", "")
+                response = value.get("response") or value
+                status = response.get("status")
                 if kind == "response.output_text.delta":
                     text += value.get("delta", "")
-                if kind in {"response.failed", "response.incomplete", "error"}:
-                    raise ProviderFailure("模型输出达到上限或服务未完成响应", 502)
-                response = value.get("response", value)
+                if kind == "response.incomplete" or status == "incomplete":
+                    reason = (response.get("incomplete_details") or {}).get("reason")
+                    if reason == "max_output_tokens":
+                        raise ProviderFailure(output_limit_message, 502)
+                    if reason == "content_filter":
+                        raise ProviderFailure("模型服务因内容过滤停止生成", 502)
+                    raise ProviderFailure("模型服务将响应标记为未完成，原因未识别", 502)
+                if kind in {"response.failed", "error"} or status == "failed":
+                    error = response.get("error") or {}
+                    code = error.get("code") if isinstance(error, dict) else None
+                    messages = {
+                        "rate_limit_exceeded": "模型服务触发限流",
+                        "insufficient_quota": "模型服务报告供应商额度不足",
+                        "context_length_exceeded": "模型服务报告上下文超出实际支持范围",
+                        "server_error": "模型服务报告内部错误",
+                    }
+                    raise ProviderFailure(
+                        messages.get(code, "模型服务报告请求失败，原因未识别")
+                        if isinstance(code, str)
+                        else "模型服务报告请求失败，原因未识别",
+                        502,
+                    )
                 if kind == "response.completed" or (not kind and "output" in value):
                     if not text:
                         text = "".join(
@@ -534,7 +564,7 @@ class Providers:
                         if not part.get("thought")
                     )
                     if candidate.get("finishReason") == "MAX_TOKENS":
-                        raise ProviderFailure("模型输出达到上限", 502)
+                        raise ProviderFailure(output_limit_message, 502)
                     if candidate.get("finishReason"):
                         finished = True
                 usage = value.get("usageMetadata", usage)
@@ -547,7 +577,7 @@ class Providers:
                     if isinstance(content, str):
                         text += content
                     if choice.get("finish_reason") == "length":
-                        raise ProviderFailure("模型输出达到上限", 502)
+                        raise ProviderFailure(output_limit_message, 502)
                     if choice.get("finish_reason"):
                         finished = True
             if len(text) > 1_500_000:
@@ -669,12 +699,21 @@ class Providers:
             raise ProviderFailure(message, 502) from None
 
 
-def json_output(text):
+def json_output(text, *, on_extra_closing_brace=None):
     clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
         value = json.loads(clean)
-    except json.JSONDecodeError:
-        raise DomainError("模型未返回完整 JSON，原始输出已保留") from None
+    except json.JSONDecodeError as error:
+        if on_extra_closing_brace and clean[error.pos :].strip() == "}":
+            try:
+                value = json.loads(clean[:error.pos])
+            except json.JSONDecodeError:
+                raise DomainError("模型未返回完整 JSON，原始输出已保留") from None
+            if not isinstance(value, dict):
+                raise DomainError("模型输出应为 JSON 对象") from None
+            on_extra_closing_brace()
+        else:
+            raise DomainError("模型未返回完整 JSON，原始输出已保留") from None
     if not isinstance(value, dict):
         raise DomainError("模型输出应为 JSON 对象")
     return value

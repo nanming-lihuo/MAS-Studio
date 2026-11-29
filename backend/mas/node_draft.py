@@ -12,14 +12,23 @@ class NodeDraft:
         self.record = record
         self.resources = resources
         data = record["data"]
+        rework_of = data.get("rework_of")
         identity = (
             [record["parent_id"], data["member_of"], data.get("team_slot", "")]
             if data.get("member_of")
             else None
         )
-        key = (
-            "session-" + digest(json.dumps(identity))[:24] if identity else record["id"]
-        )
+        if rework_of:
+            original = runner.store.get(rework_of)
+            key = (
+                (original["data"].get("session_id") if original else None)
+                or data.get("session_id")
+                or rework_of
+            )
+        elif identity:
+            key = "session-" + digest(json.dumps(identity))[:24]
+        else:
+            key = record["id"]
         self.path = runner.root / ".node-drafts" / (key + ".json")
         self.state = (
             json.loads(self.path.read_text(encoding="utf-8"))

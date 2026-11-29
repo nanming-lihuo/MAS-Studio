@@ -50,6 +50,12 @@ def template(profile="standard"):
         ),
         "uses_database": False,
         "engineering_standards": "清晰命名、明确接口、必要注释；凭证来自环境；以真实构建/测试结果验收。",
+        "feedback_loop": {
+            "target": "implementation",
+            "sources": ["review", "tests"],
+            "max_rounds": 3,
+            "exit_condition": "review_and_test_pass",
+        },
         "nodes": [
             {
                 "id": k,
@@ -177,6 +183,19 @@ def validate(graph, profile="standard"):
         if n["kind"] in {"review", "tests"}
     ):
         raise DomainError("实现与独立评审/测试必须使用不同智能体标识")
+    feedback_loop = graph.get("feedback_loop")
+    if feedback_loop is not None:
+        if not isinstance(feedback_loop, dict):
+            raise DomainError("feedback_loop 必须是对象")
+        target = feedback_loop.get("target")
+        sources = feedback_loop.get("sources", [])
+        if target not in by:
+            raise DomainError("feedback_loop 目标节点不存在")
+        if not isinstance(sources, list) or any(s not in by for s in sources):
+            raise DomainError("feedback_loop 包含无效的反馈源节点")
+        max_rounds = feedback_loop.get("max_rounds", 3)
+        if not (isinstance(max_rounds, int) and 1 <= max_rounds <= 20):
+            raise DomainError("feedback_loop 的 max_rounds 须在 1–20 之间")
     done = set()
     ordered = []
     while len(done) < len(nodes):

@@ -1869,6 +1869,43 @@ def test_invalid_empty_response_retries_once_without_skipping_stage(store, tmp_p
     assert runner.data()["status"] == "passed" and runner.attempts == 2
 
 
+def test_test_stage_corrects_misplaced_target_and_retries_unauthorized_document(
+    store, tmp_path
+):
+    class TestSubmissionRetry(FixtureRunner):
+        attempts = 0
+
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] != "tests":
+                return value
+            self.attempts += 1
+            if self.attempts == 1:
+                path = "tests/test_service.py"
+                check = await self.check_development_draft(
+                    record,
+                    {
+                        "action": "syntax",
+                        "files": {path: value["files"][path], "target": path},
+                    },
+                )
+                assert check["passed"], check
+                value["files"]["docs/compatibility-review.md"] = "# Unauthorized"
+            else:
+                assert "测试者只能写测试与测试文档" in prompt
+                assert "docs/test-plan.md" in prompt
+            return value
+
+    runner = build_runner(store, tmp_path, TestSubmissionRetry)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    assert runner.attempts == 2
+    assert "docs/compatibility-review.md" not in file_entries(runner.work)
+    events = store.events(runner.id)
+    assert sum(event["type"] == "tool.input_repaired" for event in events) == 1
+    assert sum(event["type"] == "output.retry" for event in events) == 1
+
+
 def test_unresolved_requirements_stop_instead_of_hanging_scheduler(store, tmp_path):
     class NeedsInput(FixtureRunner):
         async def model(self, record, system, prompt):
