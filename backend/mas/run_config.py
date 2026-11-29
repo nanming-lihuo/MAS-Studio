@@ -5,6 +5,61 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .config import DomainError
 from .security import safe_path
 import os
+import re
+from typing import Literal
+
+# Directly stated runtime outcomes can be caught even when no assistant was used.
+# Requirements that live in imported material are made explicit by the confirmed plan.
+RUN_DELIVERY = re.compile(
+    r"(?:正式|全量|完整|实际)\s*(?:运行|执行|跑完|跑出|跑一遍).{0,24}(?:实验|基准|评测)"
+    r"|(?:提供|生成|输出|提交|交付|给出|拿到|保存|导出|绘制).{0,14}"
+    r"(?:实验结果|实验数据|收敛(?:曲线|图)|统计表|统计图|结果图|对比图|CSV\s*(?:文件|数据|表格))"
+    r"|(?:执行|运行|完成).{0,12}(?:全量|正式)\s*(?:对比)?实验|实际实验数据"
+    r"|(?:run|execute)\s+(?:the\s+)?(?:full|formal)\s+(?:experiments?|benchmarks?)",
+    re.I,
+)
+DELIVERY_NEGATION = re.compile(r"暂不|无需|不需要|不用|不必|不要|不要求|不(?:执行|运行|跑|生成|交付)|\b(?:do not|no need to)\b", re.I)
+
+
+def delivery_required(project):
+    mode = project.get("delivery_mode", "auto")
+    return bool(
+        project.get("delivery_entry")
+        or mode == "required"
+        or (
+            mode == "auto"
+            and any(
+                RUN_DELIVERY.search(clause) and not DELIVERY_NEGATION.search(clause)
+                for key in ("task", "standards")
+                for clause in re.split(r"[，。；;\n]+|\.\s+", project.get(key) or "")
+            )
+        )
+    )
+
+
+def delivery_gap(project):
+    if delivery_required(project) and not (
+        project.get("delivery_entry") and project.get("delivery_outputs")
+    ):
+        return (
+            "需求要求实跑成果。请确认运行入口和必交产物，或明确选择先开发并验收代码。"
+        )
+    return ""
+
+
+def delivery_complete(run, project):
+    config = {
+        **run.get("project_snapshot", project),
+        **(run.get("delivery_supplement") or {}),
+    }
+    check = run.get("delivery_check") or {}
+    return run.get("status") == "passed" and (
+        not delivery_required(config)
+        or bool(
+            check.get("passed")
+            and check.get("code_version") == run.get("candidate_version")
+        )
+    )
 
 
 class OutputCheck(BaseModel):
@@ -54,6 +109,46 @@ class ExecutionConfig(BaseModel):
             if any(len(arg) > 4000 or "\x00" in arg for arg in args):
                 raise ValueError("执行参数无效")
         return self
+
+
+class Budget(BaseModel):
+    max_node_steps: int = Field(default=10, ge=2, le=30)
+    max_node_checks: int = Field(default=6, ge=1, le=20)
+    max_resource_chars: int = Field(default=48000, ge=4000, le=160000)
+    max_resource_rounds: int = Field(default=4, ge=1, le=12)
+    concurrency: int = Field(default=2, ge=1, le=16)
+    max_rounds: int = Field(default=2, ge=1, le=20)
+    max_calls: int | None = Field(default=60, ge=1, le=10000)
+    max_tokens: int | None = Field(default=300000, ge=5000, le=50000000)
+    output_tokens: int = Field(default=8192, ge=512, le=262144)
+    test_timeout: int = Field(default=120, ge=10, le=300)
+
+
+class ProjectInput(BaseModel):
+    builtin_skills: bool = True
+    skill_ids: list[str] = Field(default_factory=list, max_length=30)
+    name: str = Field(min_length=1, max_length=100)
+    task: str = Field(min_length=5, max_length=30000)
+    standards: str = Field(default="", max_length=100000)
+    executor: str = Field(default="python", pattern="^(python|node|java)$")
+    profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
+    delivery_mode: Literal["auto", "required", "code"] = "auto"
+    delivery_entry: str = Field(default="", max_length=500)
+    allow_public_search: bool = False
+    public_search_permission: Literal["deny", "ask", "allow"] | None = None
+    delivery_outputs: list[str] = Field(default_factory=list, max_length=30)
+    execution_config: ExecutionConfig | None = None
+    provider_id: str = ""
+    model: str = ""
+    context_input_tokens: int | None = Field(default=None, ge=4096, le=2_000_000)
+    reasoning_effort: str = Field(
+        default="", pattern="^(|auto|none|minimal|low|medium|high|xhigh|max)$"
+    )
+    execution_mode: str = Field(default="sandbox", pattern="^(sandbox|trusted_local)$")
+    budget: Budget = Field(default_factory=Budget)
+    source_directory: str = ""
+    output_directory: str = ""
+    version: int | None = None
 
 
 def config_for(project):

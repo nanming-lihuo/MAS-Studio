@@ -19,6 +19,7 @@ const props = withDefaults(
     runId?: string;
     nodeId?: string;
     conversationId?: string;
+    deliveryPlanAvailable?: boolean;
   }>(),
   { projectId: "", runId: "", nodeId: "", conversationId: "" },
 );
@@ -28,6 +29,7 @@ const emit = defineEmits<{
   (e: "open-file", path: string): void;
   (e: "notice", message: string): void;
   (e: "new-conversation"): void;
+  (e: "delivery-plan"): void;
 }>();
 const messages = ref<any[]>([]),
   text = ref(""),
@@ -94,7 +96,37 @@ const labels: Record<string, string> = {
   provider_id: "模型供应商",
   model: "模型",
   reasoning_effort: "思考强度",
+  context_input_tokens: "上下文预算",
+  context_source: "上下文预算来源",
+  output_tokens: "单次输出上限",
   execution_mode: "执行方式",
+  delivery_required: "要求实跑成果",
+  delivery_mode: "交付验收方式",
+  delivery_entry: "交付运行入口",
+  delivery_outputs: "必交产物",
+  execution_config: "交付执行配置",
+  development_only: "先开发并验收代码",
+  public_search_permission: "联网权限",
+  builtin_skills: "内置技能",
+  skill_ids: "项目技能",
+  budget: "运行预算",
+  test_timeout: "测试超时（秒）",
+  max_resource_chars: "单节点资料字符数",
+  max_resource_rounds: "单节点资料检索轮数",
+  max_node_steps: "单节点工具轮数",
+  max_node_checks: "单节点草稿自检次数",
+  cwd: "工作目录",
+  args: "正式运行参数",
+  dependencies: "依赖文件",
+  short_args: "短测参数",
+  batch_timeout: "单批超时（秒）",
+  max_seconds: "实验总时限（秒）",
+  max_evaluations: "实验求值上限",
+  batches: "实验批次",
+  output_checks: "成果校验",
+  after: "建议设为",
+  before: "当前",
+  questions: "需要决定",
   concurrency: "并发角色数",
   max_calls: "请求总上限",
   max_tokens: "Token 总上限",
@@ -116,20 +148,26 @@ function html(value: string) {
 function fields(args: any, prefix = ""): any[] {
   const output: any[] = [];
   for (const [key, value] of Object.entries(args || {})) {
-    if (value && typeof value === "object" && !Array.isArray(value))
+    if (Array.isArray(value) && value.some(item => item && typeof item === "object"))
+      value.forEach((item, index) => output.push(...fields(item, `${prefix}${labels[key] || key} ${index + 1} · `)));
+    else if (value && typeof value === "object" && !Array.isArray(value))
       output.push(...fields(value, prefix + (labels[key] || key) + " · "));
     else
       output.push({
         label: prefix + (labels[key] || key),
         value: Array.isArray(value)
-          ? value.join("\n")
+          ? value.join("\n") || "未设置"
           : value === true
             ? "是"
             : value === false
               ? "否"
               : value === ""
                 ? "沿用默认"
-                : String(value ?? ""),
+                : key === "delivery_mode" ? ({ auto: "按需求判断", code: "仅验收代码", required: "必须实跑" } as Record<string, string>)[String(value)]
+                : key === "profile" ? ({ light: "轻量", standard: "完整工程文档", patch: "小修复" } as Record<string, string>)[String(value)]
+                : key === "execution_mode" ? (value === "trusted_local" ? "可信本地" : "隔离环境")
+                : key === "public_search_permission" ? ({ allow: "允许", deny: "禁止", ask: "每次询问" } as Record<string, string>)[String(value)]
+                : String(value ?? "未设置"),
       });
   }
   return output;
@@ -165,16 +203,17 @@ watch(
   },
   { immediate: true },
 );
-async function send() {
+async function send(input?: string | Event) {
+  const preset = typeof input === "string" ? input : "";
   if (
     busy.value ||
     uploading.value ||
     jobId.value ||
-    (!text.value.trim() && !attached.value.length)
+    (!preset && !text.value.trim() && !attached.value.length)
   )
     return;
   const message =
-    text.value.trim() || "请阅读本条消息的附件，分析需求并给出建议。";
+    preset || text.value.trim() || "请阅读本条消息的附件，分析需求并给出建议。";
   busy.value = true;
   error.value = "";
   try {
@@ -186,11 +225,13 @@ async function send() {
         message,
         run_id: props.runId || null,
         node_id: props.nodeId || null,
-        attachment_ids: attached.value.map((a) => a.id),
+        attachment_ids: preset ? [] : attached.value.map((a) => a.id),
       },
     });
-    text.value = "";
-    attached.value = [];
+    if (!preset) {
+      text.value = "";
+      attached.value = [];
+    }
     jobId.value = job.id;
     await load();
   } catch (e: any) {
@@ -199,6 +240,10 @@ async function send() {
     busy.value = false;
   }
 }
+defineExpose({
+  reviewConfiguration: () => send("请根据当前需求、资料、源码和拓扑，检查所有项目运行设置，说明有效值、建议调整和需要我决定的事项。把能确定的调整汇总成一张项目配置确认卡。"),
+  draftDeliveryConfiguration: () => send("请根据已保存的需求、资料和源码，生成启动前的交付配置确认卡。明确是否需要实跑，并拟定入口、正式和短测参数、预算、必交文件与验收规则。若脚本尚待实现，把它和输出契约写进方案。只提配置供我确认。"),
+});
 async function completed(result: any) {
   jobId.value = "";
   await load();
@@ -223,8 +268,8 @@ async function confirmAction() {
       { confirm: true, continue_analysis: continueAnalysis.value },
     );
     preview.value = null;
-    await load();
     emit("applied", result);
+    await load();
     if (result.job_id || result.follow_up_job_id)
       jobId.value = result.job_id || result.follow_up_job_id;
     if (result.warning) emit("notice", result.warning);
@@ -393,6 +438,7 @@ onBeforeUnmount(() => ++generation);
         >
       </div>
       <p v-if="uploading" class="field-hint">正在上传并解析附件…</p>
+      <button v-if="deliveryPlanAvailable" class="quiet small" :disabled="busy || uploading || !!jobId" @click="emit('delivery-plan')">生成交付方案</button>
       <small v-if="nodeId">附带当前选中节点的真实上下文</small
       ><textarea
         v-model="text"
@@ -450,8 +496,8 @@ onBeforeUnmount(() => ++generation);
         </header>
         <div class="modal-body">
           <p>{{ preview.summary }}</p>
-          <dl class="action-fields">
-            <template v-for="field in fields(preview.args)"
+          <dl v-if="preview.changes || preview.kind !== 'start_run'" class="action-fields">
+            <template v-for="field in fields(preview.changes ? { ...preview.changes, ...(preview.args?.questions?.length ? { questions: preview.args.questions } : {}) } : preview.args)"
               ><dt>{{ field.label }}</dt>
               <dd>{{ field.value }}</dd></template
             >
@@ -469,8 +515,11 @@ onBeforeUnmount(() => ++generation);
             <h3>当前执行拓扑 · {{ preview.graph.nodes.length }} 个阶段</h3>
             <p v-for="n in preview.graph.nodes">
               {{ n.title }} · {{ n.role }} · 依赖
-              {{ n.depends_on.join("、") || "无" }}
+              {{ n.depends_on.join("、") || "无" }} · {{ n.model }} · {{ n.context_input_tokens?.toLocaleString() }} Token
             </p>
+          </div>
+          <details v-if="preview.configuration" :open="preview.kind === 'start_run' || undefined">
+            <summary>完整运行配置</summary>
             <dl class="action-fields">
               <template v-for="f in fields(preview.configuration)"
                 ><dt>{{ f.label }}</dt>
@@ -478,12 +527,15 @@ onBeforeUnmount(() => ++generation);
               >
             </dl>
             <p
-              v-if="preview.configuration.execution_mode === 'trusted_local'"
+              v-if="['start_run', 'run_delivery'].includes(preview.kind) && preview.configuration.execution_mode === 'trusted_local'"
               class="risk-note"
             >
               确认后将以当前用户权限在本机执行生成项目。
             </p>
-          </div>
+          </details>
+          <p v-if="preview.kind === 'start_run' && preview.args?.development_only" class="field-hint">本次验收代码，必交成果等待后续实跑。</p>
+          <p v-if="preview.delivery_gap && !preview.error" class="field-hint">{{ preview.delivery_gap }}</p>
+          <p v-if="preview.readiness_error && !preview.error" class="field-hint">{{ preview.readiness_error }}</p>
           <p v-if="preview.error" class="error-text">{{ preview.error }}</p>
         </div>
         <footer>

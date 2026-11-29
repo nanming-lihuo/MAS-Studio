@@ -7,10 +7,12 @@ export function projectDraft(providerId = ""): ProjectDraft {
     standards: "代码应清晰、可读，提供必要注释；接口与数据库设计保持一致；保留测试计划、用例、执行记录和各阶段报告。敏感配置从环境读取。",
     executor: "python",
     profile: "standard",
+    delivery_mode: "auto",
     delivery_entry: "",
     delivery_outputs: [],
     provider_id: providerId,
     model: "",
+    context_input_tokens: null,
     reasoning_effort: "",
     execution_mode: "sandbox",
     source_directory: "",
@@ -26,6 +28,24 @@ export function projectDraft(providerId = ""): ProjectDraft {
       max_resource_rounds: 4,
     },
   };
+}
+
+export function rebaseProjectDraft(
+  current: ProjectDraft,
+  previous: Project,
+  next: Project,
+  version: number,
+): ProjectDraft {
+  const draft = { ...current, version };
+  const saved = JSON.parse(JSON.stringify(next)) as Project;
+  const fields = new Set([...Object.keys(previous), ...Object.keys(next)]) as Set<keyof Project>;
+  for (const key of fields) {
+    if (JSON.stringify(previous[key]) === JSON.stringify(next[key])) continue;
+    if (key in saved) Object.assign(draft, { [key]: saved[key] });
+    else Reflect.deleteProperty(draft, key);
+  }
+  draft.delivery_mode ??= "auto";
+  return draft;
 }
 
 export function latestRequest() {

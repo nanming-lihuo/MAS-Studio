@@ -1,6 +1,7 @@
 """Append-only node conversations, replayable independently of execution attempts."""
 
 import json
+from pathlib import PurePosixPath
 
 from . import compaction
 from .config import DomainError
@@ -72,7 +73,10 @@ class NodeSession:
                     old = db.execute(
                         "SELECT data FROM objects WHERE id=?", (previous["node_id"],)
                     ).fetchone()
-                    if old:
+                    if old and not rework_of:
+                        # Recreating an execution within a team may need to recover
+                        # its in-flight state. A repair round starts from a new
+                        # frozen candidate and only shares the conversation.
                         saved = json.loads(old["data"])
                         current = json.loads(
                             db.execute(
@@ -328,11 +332,60 @@ class NodeSession:
                 attachment_ids=reply.get("attachment_ids", []),
             )
 
+    def archived_tool_result(self, message):
+        if message.get("kind") != "tool_result" or message.get("images"):
+            return None
+        try:
+            payload = json.loads(message["content"].split("\n", 1)[1])
+        except (IndexError, ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict) or not isinstance(payload.get("ref"), str):
+            return None
+        path = PurePosixPath(payload["ref"])
+        if path.parts[:3] != ("runs", self.run_id, "artifacts") or ".." in path.parts:
+            return None
+        return path.as_posix(), payload
+
+    def project_tool_results(self, messages):
+        projected = []
+        recent_tools = {
+            m["seq"] for m in [m for m in messages if m.get("kind") == "tool_result"][-2:]
+        }
+        for message in messages:
+            if message["seq"] not in recent_tools and (
+                archived := self.archived_tool_result(message)
+            ):
+                path, payload = archived
+                entries = payload.get("result")
+                if len(message["content"]) > 4000 and isinstance(entries, list):
+                    entries = [
+                        {
+                            **item,
+                            **{
+                                key: {"omitted_characters": len(item[key])}
+                                for key in ("text", "excerpt")
+                                if isinstance(item.get(key), str) and len(item[key]) > 500
+                            },
+                        }
+                        if isinstance(item, dict)
+                        else item
+                        for item in entries
+                    ]
+                    content = "历史工具结果（原文可用 read 回读）：\n" + json.dumps(
+                        {"ref": "artifact:" + path, "result": entries}, ensure_ascii=False
+                    )
+                    if len(content) < len(message["content"]):
+                        message = {**message, "content": content}
+            projected.append(message)
+        return projected
+
     async def project(self, summarize=None, input_limit=None):
         messages = self.messages()
         state = self.store.get(self.id)["data"]
         cutoff = state.get("compacted_through", 0)
-        recent = [m for m in messages if m["seq"] > cutoff and m.get("kind") != "task"]
+        recent = self.project_tool_results(
+            [m for m in messages if m["seq"] > cutoff and m.get("kind") != "task"]
+        )
         initial = next((m for m in messages if m.get("kind") == "task"), None)
         summary = state.get("summary", "")
         base = (initial or {}).get("content", "") + summary

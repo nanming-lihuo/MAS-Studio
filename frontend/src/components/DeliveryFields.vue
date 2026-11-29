@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import type { ExecutionConfig } from "../types";
-defineProps<{ disabled?: boolean }>();
+defineProps<{ disabled?: boolean; open?: boolean }>();
 const entry = defineModel<string>("entry", { default: "" });
 const outputs = defineModel<string[]>("outputs", { default: () => [] });
 const config = defineModel<ExecutionConfig | null>("config");
@@ -54,7 +54,7 @@ function changeLimit(key: "batch_timeout" | "max_seconds" | "max_evaluations", e
 </script>
 
 <template>
-  <details>
+  <details :open="open || undefined">
     <summary>交付实跑与必交产物</summary>
     <p>适用于需要实际生成数据、图表或报告的任务。填写两个字段后，平台会在评审和测试通过后运行冻结候选的入口，归档本次生成的文件。</p>
     <label>运行入口

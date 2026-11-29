@@ -56,6 +56,7 @@ export interface Project {
   standards: string;
   executor: string;
   profile: string;
+  delivery_mode?: "auto" | "required" | "code";
   delivery_entry?: string;
   allow_public_search?: boolean;
   public_search_permission?: "deny" | "ask" | "allow" | null;
@@ -63,6 +64,7 @@ export interface Project {
   execution_config?: ExecutionConfig | null;
   provider_id: string;
   model: string;
+  context_input_tokens?: number | null;
   reasoning_effort?: string;
   execution_mode: string;
   root: string;
@@ -123,6 +125,7 @@ export interface DeliveryCheck {
   blocking?: string;
 }
 export interface ProjectDetail {
+  delivery_gap?: string;
   recommended_run_id?: string;
   project_telemetry?: any;
   assistant_jobs?: RecordData[];
@@ -144,7 +147,21 @@ export interface ProjectDetail {
   versions: RecordData[];
 }
 export interface RunDetail {
+  delivery?: {
+    required: boolean;
+    code_accepted: boolean;
+    delivery_passed: boolean;
+    can_run: boolean;
+    config: {
+      delivery_entry?: string;
+      delivery_outputs?: string[];
+      execution_config?: ExecutionConfig | null;
+      executor: string;
+      execution_mode: string;
+    };
+  };
   can_switch_model?: boolean;
+  test_correction_targets?: string[];
   local_document_questions?: Record<string, number[]>;
   has_acceptance_entry?: boolean;
   telemetry?: any;
@@ -215,6 +232,7 @@ export const statusNames: Record<string, string> = {
   environment_required: "环境待配置",
   budget_exhausted: "预算已达上限",
   needs_input: "待确认",
+  delivery_pending: "代码已验收 · 实跑待交付",
   limit_reached: "达到轮次上限",
 };
 export interface NodeSessionMessage {

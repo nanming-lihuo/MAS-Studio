@@ -237,7 +237,7 @@ class FixtureRunner(Runner):
         return "+"
 
 
-def build_runner(store, tmp_path, cls=FixtureRunner):
+def build_runner(store, tmp_path, cls=FixtureRunner, *, profile="light"):
     root = tmp_path / "project"
     (root / "workspace").mkdir(parents=True)
     data = {
@@ -245,11 +245,11 @@ def build_runner(store, tmp_path, cls=FixtureRunner):
         "root": str(root),
         "task": "Add two numbers",
         "standards": "clear",
-        "profile": "light",
+        "profile": profile,
         "executor": "python",
     }
     p = store.create("project", data)
-    g = template("light")
+    g = template(profile)
     r = store.create_run(
         p["id"],
         {
@@ -275,6 +275,30 @@ def build_runner(store, tmp_path, cls=FixtureRunner):
     )
     store.claim("test-worker")
     return cls(store, r["id"], "test-worker")
+
+
+def test_patch_runs_real_regression_without_extra_documents(store, tmp_path):
+    class PatchRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] in {"review", "tests"}:
+                value["files"] = {}
+            return value
+
+    runner = build_runner(store, tmp_path, PatchRunner, profile="patch")
+    workspace = tmp_path / "project" / "workspace"
+    write_batch(workspace, {
+        "service.py": "def add(a, b): return a + b\n",
+        "tests/test_service.py": "import unittest\nfrom service import add\nclass AdditionTest(unittest.TestCase):\n    def test_sum(self): self.assertEqual(add(2, 3), 5)\n",
+    })
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    assert {node["kind"] for node in runner.data()["graph"]["nodes"]} == {"implementation", "review", "tests"}
+    nodes = {node["data"]["stage_id"]: node["data"] for node in runner.records()}
+    assert nodes["source_baseline"]["test_result"]["passed"]
+    assert nodes["review"]["verdict"] == "pass"
+    assert nodes["tests"]["test_result"]["total"] == 1
+    assert nodes["tests"]["test_result"]["exit_codes"] == [0]
 
 
 @pytest.mark.parametrize(
@@ -1741,6 +1765,45 @@ def test_same_candidate_runtime_error_skips_model_replan_and_retests(store, tmp_
     ) is None
 
 
+@pytest.mark.parametrize("can_fix", [True, False])
+def test_repair_runs_regression_before_publishing_and_retries_same_node(
+    store, tmp_path, can_fix
+):
+    class FailsFirstPatch(FixtureRunner):
+        attempts = 0
+
+        async def model(self, record, system, prompt):
+            stage = record["data"]["stage_id"]
+            if stage in {"implementation", "fix_2"}:
+                if stage == "fix_2":
+                    self.attempts += 1
+                    assert b"return a-b" in file_bytes(self.work, "service.py")
+                    if self.attempts > 1:
+                        assert "提交前原回归未通过" in prompt
+                        assert "AssertionError" in prompt
+                        if can_fix:
+                            return await super().model(record, system, prompt)
+                return {"files": {"service.py": "def add(a,b): return a-b\n"}}
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, FailsFirstPatch)
+    asyncio.run(runner.run_job())
+    latest = runner.latest()
+    checks = latest["fix_2"]["data"]["submission_checks"]
+    if can_fix:
+        assert runner.data()["status"] == "passed", runner.data()
+        assert [check["passed"] for check in checks] == [False, True]
+        assert latest["retest_2"]["data"]["test_result"]["passed"]
+        assert runner.attempts == 2
+    else:
+        assert runner.data()["status"] == "failed", runner.data()
+        assert [check["passed"] for check in checks] == [False, False, False]
+        assert b"return a-b" in file_bytes(runner.work, "service.py")
+        assert latest["fix_2"]["data"]["draft_checkpoint"]["revision"] == 3
+        assert "review_r2" not in latest
+    assert "fix_3" not in latest
+
+
 def test_replan_reads_test_log_and_reevaluates_after_clarification(store, tmp_path):
     class AwaitAnswer(FixtureRunner):
         def operator(self, stage):
@@ -1961,6 +2024,9 @@ def test_existing_regression_is_executed_before_modification(store, tmp_path):
     assert runner.data()["status"] == "passed", runner.data()
     assert runner.data()["baseline_validation"]["total"] == 1
     assert runner.data()["baseline_validation"]["passed"]
+    implementation = runner.latest()["implementation"]["data"]
+    assert implementation["submission_checks"][0]["action"] == "regression"
+    assert implementation["submission_checks"][0]["passed"]
     final = next(
         r for r in runner.records() if r["data"]["definition"]["kind"] == "tests"
     )
@@ -1971,6 +2037,82 @@ def test_existing_regression_is_executed_before_modification(store, tmp_path):
         .replace("\r\n", "\n")
         .endswith("3)\n")
     )
+
+
+def test_correct_new_test_reuses_product_and_preserves_baseline(store, tmp_path):
+    from mas.catalog import test_correction_targets
+
+    class IncorrectNewTest(FixtureRunner):
+        async def model(self, record, system, prompt):
+            result = await super().model(record, system, prompt)
+            stage = record["data"]["stage_id"]
+            if stage.startswith("test_correction_"):
+                result["files"] = {"tests/test_service.py": result["files"]["tests/test_service.py"]}
+            elif record["data"]["definition"]["kind"] == "tests":
+                result["files"]["tests/test_service.py"] = result["files"]["tests/test_service.py"].replace(",5)", ",6)")
+            return result
+
+        async def repair(self):
+            self.update(status="failed", message="Tests failed")
+
+    runner = build_runner(store, tmp_path, IncorrectNewTest)
+    original = "import unittest\nfrom service import add\nclass TestExisting(unittest.TestCase):\n def test_existing(self):self.assertEqual(add(1,2),3)\n"
+    write_batch(
+        Path(runner.project["data"]["root"]) / "workspace",
+        {"service.py": "def add(a,b):return a+b\n", "tests/test_existing.py": original},
+    )
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "failed", runner.data()
+    record = store.get(runner.id)
+    version = record["data"]["candidate_version"]
+    targets = test_correction_targets(runner.project, record, runner.records())
+    assert targets == ["tests/test_service.py"]
+    before = file_bytes(runner.work, "service.py")
+    baseline_test = file_bytes(runner.work, "tests/test_existing.py")
+    failures = [
+        n["id"] for n in runner.records()
+        if n["data"].get("test_result", {}).get("passed") is False
+    ]
+    assert failures
+    store.finish(runner.id, "test-worker")
+    store.queue_run_job(runner.id, {"test_correction": {
+        "id": "fixture", "paths": targets, "instruction": "Fix the invalid test",
+        "candidate_version": version,
+    }}, expected_version=record["version"])
+    store.claim("test-worker")
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    assert runner.data()["candidate_version"] == version
+    assert file_bytes(runner.work, "service.py") == before
+    assert file_bytes(runner.work, "tests/test_existing.py") == baseline_test
+    assert all(not store.get(node_id)["data"]["test_result"]["passed"] for node_id in failures)
+    correction = runner.latest()["test_correction_fixture"]["data"]
+    assert correction["test_result"]["total"] == 2
+    assert correction["test_result"]["passed"]
+
+
+def test_new_implementation_corrects_syntax_before_independent_review(store, tmp_path):
+    class InvalidThenCorrect(FixtureRunner):
+        attempts = 0
+
+        async def model(self, record, system, prompt):
+            if record["data"]["stage_id"] == "implementation":
+                self.attempts += 1
+                if self.attempts == 1:
+                    return {"files": {"service.py": "def add(a,b)\n    return a+b\n"}}
+                assert "提交前语法检查未通过" in prompt
+                assert "SyntaxError:" in prompt
+                assert "service.py" not in file_entries(self.work)
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, InvalidThenCorrect)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data()
+    checks = runner.latest()["implementation"]["data"]["submission_checks"]
+    assert [(check["action"], check["passed"]) for check in checks] == [
+        ("syntax", False), ("syntax", True)
+    ]
+    assert runner.latest()["tests"]["data"]["test_result"]["passed"]
 
 
 @pytest.mark.skipif(

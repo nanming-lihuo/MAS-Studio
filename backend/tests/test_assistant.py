@@ -64,6 +64,65 @@ def test_planner_accepts_top_level_nodes_without_unnecessary_retry(tmp_path):
     assert isinstance(result["result"]["proposal"]["data"]["value"]["summary"], str)
 
 
+def test_patch_planner_replaces_inherited_lifecycle_without_model_call(tmp_path, monkeypatch):
+    store = Store(tmp_path / "patch.sqlite3")
+    inherited = template("standard")
+    inherited["nodes"][-1]["model"] = "reviewed-test-model"
+    current = store.create("graph", {"graph": inherited})
+    project = store.create("project", {"profile": "patch", "graph_id": current["id"]})
+    job = store.create("assistant_job", {
+        "task_kind": "plan", "payload": {"repair": True, "question": "只需要修复和实际回归"},
+    }, project_id=project["id"])
+
+    async def model(*args, **kwargs):
+        pytest.fail("小修复拓扑不应再次调用模型生成生命周期")
+
+    monkeypatch.setattr(Assistant, "model", model)
+    asyncio.run(Assistant(store, job["id"]).run())
+    result = store.get(job["id"])["data"]["result"]["proposal"]["data"]
+    assert result["check"]["valid"] and result["check"]["metrics"]["depth"] == 2
+    assert [node["kind"] for node in result["value"]["graph"]["nodes"]] == ["implementation", "review", "tests"]
+    assert result["value"]["graph"]["nodes"][-1]["model"] == "reviewed-test-model"
+    assert store.get(current["id"])["data"]["graph"] == inherited
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_patch_planner_responds_to_delivery_feedback_on_a_valid_graph(tmp_path, monkeypatch, legacy):
+    store = Store(tmp_path / "feedback.sqlite3")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "run.py").write_text("def experiment():\n    return []\n", encoding="utf-8")
+    current = template("patch")
+    graph = store.create("graph", {"graph": current})
+    project = store.create("project", {
+        "name": "交付微调", "root": str(tmp_path), "task": "修复实验并交付真实成果", "profile": "patch", "graph_id": graph["id"],
+        "executor": "python", "budget": {}, "delivery_entry": "run.py",
+        "delivery_outputs": ["results/stats.csv", "results/curve.svg", "results/report.md"],
+    })
+    feedback = "最后还得有图片、数据和报告"
+    payload = {"repair": True, "question": "请根据我的修改意见微调拓扑方案：" + feedback} if legacy else {"feedback": feedback}
+    job = store.create("assistant_job", {"task_kind": "plan", "payload": payload, "scope": project["id"]}, project_id=project["id"])
+    calls = []
+
+    async def model(self, prompt, *_args, **_kwargs):
+        calls.append(prompt)
+        assert feedback in prompt and "results/report.md" in prompt
+        evidence = json.JSONDecoder().raw_decode(prompt)[0]["configured_entry_source"]
+        assert evidence["readable"] and not evidence["top_level_executable_statements"]
+        return {"summary": "代码验收后由平台调用 run.py，归档图片、数据和报告。", "graph_patch": {
+            "update_nodes": [{"id": "implementation", "role": "修复并验证运行入口能生成交付成果"}],
+        }}
+
+    monkeypatch.setattr(Assistant, "model", model)
+    asyncio.run(Assistant(store, job["id"]).run())
+    result = store.get(job["id"])["data"]["result"]["proposal"]["data"]
+    assert len(calls) == 1 and result["check"]["valid"]
+    assert len(result["value"]["graph"]["nodes"]) == 3
+    assert result["value"]["graph"]["nodes"][0]["role"].endswith("能生成交付成果")
+    assert result["delivery"]["delivery_outputs"][-1] == "results/report.md"
+    assert "归档图片、数据和报告" in result["value"]["summary"]
+
+
 def test_import_preview_filters_hidden_secrets_and_unsupported_files(tmp_path):
     (tmp_path / "requirements.md").write_text("# 需求\n保留输入校验", encoding="utf-8")
     (tmp_path / ".env").write_text("DO_NOT_IMPORT=secret")
@@ -174,3 +233,75 @@ def test_chat_uses_selected_run_and_latest_same_candidate_evidence(
         "run_id": run["id"],
         "candidate_version": "frozen",
     }
+
+
+def test_assistant_chat_receives_pending_proposal_for_interactive_refinement(
+    tmp_path, monkeypatch
+):
+    from mas import assistant
+
+    store = Store(tmp_path / "interactive-proposal.sqlite3")
+    project = store.create(
+        "project",
+        {
+            "name": "Fixture",
+            "root": str(tmp_path),
+            "task": "Build lightweight pipeline",
+            "profile": "light",
+            "provider_id": "gemini",
+            "model": "gemini-3.8-flash-high",
+        },
+    )
+    graph = store.create(
+        "graph", {"graph": template("light")}, project_id=project["id"]
+    )
+    store.patch(project["id"], {"graph_id": graph["id"]})
+    store.create("provider", {"name": "Gemini", "model": "gemini-3.8-flash-high", "secret": "k", "enabled": True}, id="gemini")
+
+    # Store has an existing proposal that user wants to negotiate/refine
+    proposal = store.create(
+        "proposal",
+        {
+            "status": "pending",
+            "action": "design",
+            "value": {
+                "summary": "初版12节点重型方案",
+                "graph": template("standard"),
+            },
+        },
+        project_id=project["id"],
+    )
+
+    job = store.create(
+        "assistant_job",
+        {
+            "task_kind": "chat",
+            "payload": {"message": "太繁琐了，请精简为3个核心节点"},
+            "scope": project["id"],
+            "budget": {"output_tokens": 4096},
+            "provider_id": "gemini",
+            "model": "gemini-3.8-flash-high",
+        },
+        project_id=project["id"],
+    )
+
+    class RefineAssistant(Assistant):
+        async def model(self, prompt, **kwargs):
+            context = json.JSONDecoder().raw_decode(prompt)[0]
+            assert "pending_proposal" in context
+            assert context["pending_proposal"]["proposal_id"] == proposal["id"]
+            assert "初版12节点重型方案" in context["pending_proposal"]["summary"]
+            # Return answer + design_topology action with an extra closing brace to test tolerance
+            raw = (
+                '{"answer": "已根据你的意见精简为3节点链路。", "actions": ['
+                '{"kind": "design_topology", "title": "精简3节点拓扑", "summary": "3节点链路", "args": {"action": "design", "question": "精简为3节点"}}'
+                ']}}\n模型附加说明'
+            )
+            from mas.providers import json_output
+            return json_output(raw, allow_extra_data=True)
+
+    asyncio.run(RefineAssistant(store, job["id"]).run())
+    data = store.get(job["id"])["data"]
+    assert data["status"] == "completed"
+    assert "精简为3节点链路" in data["result"]["message"]["data"]["content"]
+    assert data["result"]["actions"][0]["data"]["title"] == "精简3节点拓扑"

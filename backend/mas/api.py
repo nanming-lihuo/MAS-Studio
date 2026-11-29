@@ -21,15 +21,23 @@ from fastapi import FastAPI, Request, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .config import ROOT, DATA, PORT, VERSION, DomainError
 from .delivery import validate_delivery
-from .run_config import ExecutionConfig, validate_config
+from .run_config import (
+    Budget,
+    ExecutionConfig,
+    ProjectInput,
+    config_for,
+    delivery_gap,
+    delivery_required,
+    validate_config,
+)
 from .store import Store, uid, now
 from .security import safe_path, digest, redact
 from .providers import Providers, public, image_context, json_output
-from .graph import template, inspect, signature, validate
+from .graph import template, inspect, patch_plan, signature, validate
 from .prompts import BASE, PLAN
 from .files import (
     root_for,
@@ -52,7 +60,7 @@ from . import database
 from . import workspaces
 from . import attachments, document_evidence, experiment_jobs, pdf_pages
 from .resources import Resources
-from .catalog import navigation, run_evidence
+from .catalog import delivery_state, navigation, run_evidence, test_correction_targets
 from . import telemetry, skills, purge, acceptance, runtime_model
 from .assistant import (
     Assistant,
@@ -225,42 +233,130 @@ async def bootstrap():
     return result
 
 
-class Budget(BaseModel):
-    max_node_steps: int = Field(default=10, ge=2, le=30)
-    max_node_checks: int = Field(default=6, ge=1, le=20)
-    max_resource_chars: int = Field(default=48000, ge=4000, le=160000)
-    max_resource_rounds: int = Field(default=4, ge=1, le=12)
-    concurrency: int = Field(default=2, ge=1, le=16)
-    max_rounds: int = Field(default=2, ge=1, le=20)
-    max_calls: int | None = Field(default=60, ge=1, le=10000)
-    max_tokens: int | None = Field(default=300000, ge=5000, le=50000000)
-    output_tokens: int = Field(default=8192, ge=512, le=262144)
-    test_timeout: int = Field(default=120, ge=10, le=300)
-
-
-class ProjectInput(BaseModel):
-    builtin_skills: bool = True
-    skill_ids: list[str] = Field(default_factory=list, max_length=30)
-    name: str = Field(min_length=1, max_length=100)
-    task: str = Field(min_length=5, max_length=30000)
-    standards: str = Field(default="", max_length=100000)
-    executor: str = Field(default="python", pattern="^(python|node|java)$")
-    profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
-    delivery_entry: str = Field(default="", max_length=500)
-    allow_public_search: bool = False
-    public_search_permission: Literal["deny", "ask", "allow"] | None = None
-    delivery_outputs: list[str] = Field(default_factory=list, max_length=30)
-    execution_config: ExecutionConfig | None = None
-    provider_id: str = ""
-    model: str = ""
-    reasoning_effort: str = Field(
-        default="", pattern="^(|auto|none|minimal|low|medium|high|xhigh|max)$"
+def proposed_project_patch(p, patch):
+    if not isinstance(patch, dict):
+        raise DomainError("配置修改格式错误")
+    editable = ProjectInput.model_fields.keys() - {
+        "source_directory",
+        "output_directory",
+        "version",
+    }
+    if patch.keys() - editable:
+        raise DomainError(
+            "存在未支持的项目设置：" + "、".join(sorted(patch.keys() - editable))
+        )
+    values = {k: v for k, v in p["data"].items() if k in editable}
+    values.update(patch)
+    for key in ("budget", "execution_config"):
+        if isinstance(patch.get(key), dict):
+            values[key] = {**(p["data"].get(key) or {}), **patch[key]}
+    try:
+        candidate = ProjectInput(**values, version=p["version"])
+    except ValidationError as error:
+        path = ".".join(map(str, error.errors()[0]["loc"]))
+        raise DomainError("项目设置不符合要求：" + path) from error
+    validate_delivery(
+        root_for(p),
+        candidate.delivery_entry,
+        candidate.delivery_outputs,
+        candidate.executor,
     )
-    execution_mode: str = Field(default="sandbox", pattern="^(sandbox|trusted_local)$")
-    budget: Budget = Field(default_factory=Budget)
-    source_directory: str = ""
-    output_directory: str = ""
-    version: int | None = None
+    validate_config(root_for(p), candidate.model_dump())
+    return candidate
+
+
+def run_bindings(data, graph):
+    def resolve(target):
+        provider = store.get(target, "provider")["data"]
+        if (
+            provider.get("deleted")
+            or not provider.get("secret")
+            or not provider.get("enabled", True)
+        ):
+            raise DomainError("请先配置可用的模型供应商：" + target)
+        return provider
+
+    target = data["provider_id"]
+    provider = resolve(target)
+    model = data.get("model") or provider.get("model", "")
+    effort = data.get("reasoning_effort") or provider.get("reasoning_effort") or "auto"
+    if not model:
+        raise DomainError("请先选择项目模型")
+    request_parameters(provider["protocol"], model, effort)
+    context = (
+        data.get("context_input_tokens")
+        or provider.get("context_input_tokens")
+        or 16000
+    )
+    binding = {
+        "provider_id": target,
+        "model": model,
+        "reasoning_effort": effort,
+        "context_input_tokens": context,
+    }
+    result = copy.deepcopy(graph)
+    for node in result["nodes"]:
+        node_target = node.get("provider_id") or target
+        specific = provider if node_target == target else resolve(node_target)
+        node_model = node.get("model") or (
+            model if node_target == target else specific.get("model", "")
+        )
+        node_effort = node.get("reasoning_effort") or (
+            effort
+            if node_target == target
+            else specific.get("reasoning_effort") or "auto"
+        )
+        if not node_model:
+            raise DomainError("节点未选择模型：" + node["title"])
+        request_parameters(specific["protocol"], node_model, node_effort)
+        node_context = (
+            context
+            if node_target == target and node_model == model
+            else specific.get("context_input_tokens") or 16000
+        )
+        node.update(
+            provider_id=node_target,
+            model=node_model,
+            reasoning_effort=node_effort,
+            context_input_tokens=node_context,
+        )
+    output = data["budget"]["output_tokens"]
+    if context <= output or any(
+        node["context_input_tokens"] <= output for node in result["nodes"]
+    ):
+        raise DomainError("项目及各阶段的上下文预算须大于单次输出上限")
+    return binding, result
+
+
+def configuration_preview(data, graph):
+    config = {
+        k: data.get(k)
+        for k in ProjectInput.model_fields
+        if k
+        not in {"source_directory", "output_directory", "version", "task", "standards"}
+    }
+    config["delivery_mode"] = data.get("delivery_mode") or "auto"
+    config["delivery_required"] = delivery_required(data)
+    if data.get("delivery_entry"):
+        config["execution_config"] = config_for(data).model_dump()
+    config["public_search_permission"] = data.get("public_search_permission") or (
+        "allow" if data.get("allow_public_search") else "deny"
+    )
+    config.pop("allow_public_search", None)
+    binding, effective_graph = run_bindings(data, graph)
+    config.update(binding)
+    config["context_source"] = (
+        "项目设置"
+        if data.get("context_input_tokens")
+        else (
+            "供应商配置"
+            if store.get(binding["provider_id"], "provider")["data"].get(
+                "context_input_tokens"
+            )
+            else "平台默认预算（模型实际限制未知）"
+        )
+    )
+    return config, effective_graph
 
 
 @app.get("/api/projects")
@@ -408,6 +504,7 @@ async def project_detail(id: str):
     runs = store.list("run", project_id=id, limit=1000)
     return {
         "project": p,
+        "delivery_gap": delivery_gap(p["data"]),
         "family": {
             "id": f["id"],
             "name": f["name"],
@@ -602,6 +699,18 @@ async def plan(id: str, body: dict):
     graph = body.get("graph") or graph_for(p)["data"]["graph"]
     action = body.get("action", "design")
     question = str(body.get("question", ""))[:4000]
+    if data["profile"] == "patch" and action == "design" and not question.strip():
+        value = patch_plan(graph)
+        return store.create(
+            "proposal",
+            {
+                "action": action,
+                "value": value,
+                "check": inspect(value["graph"], "patch"),
+                "source_signature": signature(data, graph),
+            },
+            project_id=id,
+        )
     prompt = json.dumps(
         {
             "task": data["task"],
@@ -611,6 +720,7 @@ async def plan(id: str, body: dict):
             "reference": template(data["profile"]),
             "delivery_entry": data.get("delivery_entry", ""),
             "delivery_outputs": data.get("delivery_outputs", []),
+            "execution_config": data.get("execution_config"),
             "current_graph": graph,
             "check": inspect(graph, data["profile"]),
             "question": question,
@@ -655,6 +765,7 @@ async def plan(id: str, body: dict):
 class RunInput(BaseModel):
     request_id: str = Field(min_length=8, max_length=100)
     confirm_restart: bool = False
+    development_only: bool = False
 
 
 @app.post("/api/projects/{id}/runs")
@@ -689,35 +800,13 @@ async def start_run(id: str, body: RunInput):
         root, d.get("delivery_entry", ""), d.get("delivery_outputs", []), d["executor"]
     )
     validate_config(root, d)
+    if (gap := delivery_gap(d)) and not body.development_only:
+        raise DomainError(gap, 409)
+    if body.development_only and not delivery_required(d):
+        raise DomainError("只有需要实跑成果的项目才可以单独验收代码")
     if d["profile"] == "patch" and not file_entries(root / "workspace"):
         raise DomainError("小修复流程需要先导入已有源码或继承已交付版本")
-    provider = store.get(d["provider_id"], "provider")["data"]
-    if not provider.get("secret") or not provider.get("enabled", True):
-        raise DomainError("请先配置可用的模型供应商")
-    effective_model = d.get("model") or provider.get("model", "")
-    effective_effort = (
-        d.get("reasoning_effort") or provider.get("reasoning_effort") or "auto"
-    )
-    request_parameters(provider["protocol"], effective_model, effective_effort)
-    run_graph = copy.deepcopy(g["graph"])
-    for n in run_graph["nodes"]:
-        target = n.get("provider_id") or d["provider_id"]
-        specific = store.get(target, "provider")["data"]
-        if not specific.get("secret") or not specific.get("enabled", True):
-            raise DomainError("节点供应商不可用：" + n["title"])
-        n["provider_id"] = target
-        n["context_input_tokens"] = specific.get("context_input_tokens") or 16000
-        n["model"] = n.get("model") or (
-            effective_model if target == d["provider_id"] else specific.get("model", "")
-        )
-        n["reasoning_effort"] = n.get("reasoning_effort") or (
-            effective_effort
-            if target == d["provider_id"]
-            else specific.get("reasoning_effort") or "auto"
-        )
-        if not n["model"]:
-            raise DomainError("节点未选择模型：" + n["title"])
-        request_parameters(specific["protocol"], n["model"], n["reasoning_effort"])
+    binding, run_graph = run_bindings(d, g["graph"])
     await preflight(d["executor"], d["execution_mode"])
     if g["graph"].get("uses_database"):
         if d["execution_mode"] != "trusted_local":
@@ -732,10 +821,8 @@ async def start_run(id: str, body: RunInput):
             "message": "等待后台工作进程",
             "graph": run_graph,
             "graph_signature": g["signature"],
-            "provider_id": d["provider_id"],
-            "model": effective_model,
-            "reasoning_effort": effective_effort,
-            "context_input_tokens": provider.get("context_input_tokens") or 16000,
+            **binding,
+            "development_only": body.development_only,
             "budget": d["budget"],
             "execution_mode": d["execution_mode"],
             "project_snapshot": d,
@@ -754,6 +841,8 @@ async def start_run(id: str, body: RunInput):
 async def run_detail(id: str):
     run = store.get(id, "run")
     totals, nodes = telemetry.run_metrics(store, run)
+    p = store.get(run["project_id"], "project") if run["project_id"] else None
+    evidence = run_evidence(p, run, nodes) if p else {}
     local_pages = {}
     waiting = [
         node
@@ -780,11 +869,12 @@ async def run_detail(id: str):
         and run["data"]["status"] in runtime_model.SWITCHABLE,
         "local_document_questions": local_pages,
         "has_acceptance_entry": bool(acceptance.profile(run)),
-        "evidence": (
-            run_evidence(store.get(run["project_id"], "project"), run, nodes)
-            if run["project_id"]
-            else {}
+        "test_correction_targets": (
+            test_correction_targets(store.get(run["project_id"], "project"), run, nodes)
+            if run["project_id"] else []
         ),
+        "evidence": evidence,
+        "delivery": delivery_state(p, run, evidence) if p else None,
         "timeline": store.events(id, limit=10000),
         "calls": [call_summary(c) for c in store.list("call", parent_id=id, limit=300)],
         "artifacts": store.list("artifact", parent_id=id, limit=1000),
@@ -823,6 +913,124 @@ async def verify_candidate(id: str, body: dict):
     return result
 
 
+class DeliveryRunInput(BaseModel):
+    confirm: bool = False
+    candidate_version: str
+    delivery_entry: str = Field(min_length=1, max_length=500)
+    delivery_outputs: list[str] = Field(min_length=1, max_length=30)
+    execution_config: ExecutionConfig | None = None
+
+
+async def validate_frozen_delivery(p, run, body):
+    d = run["data"]
+    if body.candidate_version != d.get("candidate_version"):
+        raise DomainError("冻结候选已变更，请重新生成实跑方案", 409)
+    nodes = list(reversed(store.list("node", parent_id=run["id"], limit=1000)))
+    state = delivery_state(p, run, run_evidence(p, run, nodes))
+    if not state["can_run"]:
+        raise DomainError("该冻结候选需要先通过评审和真实测试，且实跑不能重复提交", 409)
+    original = d.get("project_snapshot", p["data"])
+    supplement = {
+        **body.model_dump(exclude={"confirm", "candidate_version"}),
+        "delivery_mode": "required",
+    }
+    effective = {**original, **supplement}
+    root = root_for(p)
+    validate_delivery(
+        root, body.delivery_entry, body.delivery_outputs, original["executor"]
+    )
+    config = validate_config(root, effective)
+    frozen = Path(d["candidate_snapshot"]).resolve()
+    if frozen.parent != root / "runs" / run["id"] / "snapshots" or not frozen.is_dir():
+        raise DomainError("冻结候选快照不可用", 409)
+    if (
+        await asyncio.to_thread(workspace_hash, frozen, verify=True)
+        != d["candidate_bytes_hash"]
+    ):
+        raise DomainError("冻结候选文件已变化，无法实跑", 409)
+    files = file_entries(frozen)
+    required = [body.delivery_entry, *config.dependencies]
+    if missing := [path for path in required if path not in files]:
+        raise DomainError("冻结候选缺少运行文件：" + "、".join(missing), 409)
+    if config.cwd and not any(
+        path.startswith(config.cwd.rstrip("/") + "/") for path in files
+    ):
+        raise DomainError("冻结候选缺少执行工作目录", 409)
+    if conflicts := [path for path in body.delivery_outputs if path in files]:
+        raise DomainError(
+            "产物路径已被冻结候选中的文件占用：" + "、".join(conflicts), 409
+        )
+    return effective, supplement
+
+
+@app.post("/api/runs/{id}/run-delivery")
+async def run_delivery(id: str, body: DeliveryRunInput):
+    run = store.get(id, "run")
+    p = project(run["project_id"])
+    d = run["data"]
+    if not body.confirm:
+        raise DomainError("请确认当前冻结候选及实跑配置", 409)
+    effective, supplement = await validate_frozen_delivery(p, run, body)
+    await preflight(effective["executor"], d["execution_mode"])
+    result = store.queue_run_job(
+        id,
+        {
+            "delivery_supplement": supplement,
+            "delivery_reuse_published": bool(
+                d.get("delivery_reuse_published")
+                or d.get("delivery_snapshot_id")
+                or d["status"] == "passed"
+            ),
+            "message": "等待平台执行冻结候选的交付入口",
+        },
+        expected_version=run["version"],
+        supplemental_delivery=True,
+    )
+    store.event(
+        id,
+        "run.delivery_queued",
+        {
+            "message": "已确认在冻结候选上实跑交付成果",
+            "code_version": body.candidate_version,
+            "configuration": supplement,
+        },
+    )
+    startup_worker()
+    return result
+
+
+@app.post("/api/runs/{id}/delivery-plan")
+async def delivery_plan(id: str, body: dict):
+    run = store.get(id, "run")
+    p = project(run["project_id"])
+    nodes = list(reversed(store.list("node", parent_id=id, limit=1000)))
+    state = delivery_state(p, run, run_evidence(p, run, nodes))
+    version = run["data"].get("candidate_version")
+    if not state["can_run"] or body.get("candidate_version") != version:
+        raise DomainError("该冻结候选当前无法补跑，请刷新运行记录", 409)
+    for job in store.list("assistant_job", project_id=p["id"], limit=100):
+        data = job["data"]
+        payload = data.get("payload") or {}
+        if payload.get("delivery_setup") != version or payload.get("run_id") != id:
+            continue
+        if data["status"] in {"queued", "running"} or (
+            data["status"] == "completed" and body.get("regenerate") is not True
+        ):
+            return {"id": job["id"], "status": data["status"]}
+        break
+    return await assistant_job(
+        {
+            "kind": "chat",
+            "project_id": p["id"],
+            "payload": {
+                "run_id": id,
+                "delivery_setup": version,
+                "message": "请从这个冻结候选生成可供确认的交付实跑方案。",
+            },
+        }
+    )
+
+
 @app.post("/api/runs/{id}/control")
 async def control(id: str, body: dict):
     run = store.get(id, "run")
@@ -830,6 +1038,27 @@ async def control(id: str, body: dict):
     if run["data"].get("archived_at"):
         raise DomainError("请先将此运行恢复到运行列表", 409)
     action = body.get("action")
+    if action == "correct_tests":
+        instruction = str(body.get("instruction") or "").strip()
+        if body.get("confirm") is not True or not 1 <= len(instruction) <= 10000:
+            raise DomainError("请明确填写并确认测试纠正要求")
+        targets = test_correction_targets(
+            project(run["project_id"]), run, store.list("node", parent_id=id, limit=1000)
+        )
+        if not targets:
+            raise DomainError("当前候选没有可纠正的本次新增测试", 409)
+        result = store.queue_run_job(
+            id,
+            {
+                "test_correction": {"id": uid(), "paths": targets, "instruction": instruction,
+                                    "candidate_version": run["data"]["candidate_version"]},
+                "message": "等待测试节点纠正新增用例",
+            },
+            expected_version=run["version"],
+        )
+        store.event(id, "run.test_correction_queued", {"paths": targets})
+        startup_worker()
+        return result
     if action == "pause":
         if run["data"]["status"] not in ACTIVE:
             raise DomainError("当前运行不可暂停", 409)
@@ -846,6 +1075,8 @@ async def control(id: str, body: dict):
             raise DomainError("节点不属于该运行或未在执行", 409)
         return store.patch(node["id"], {"interrupt_requested": True})
     if action == "resume":
+        if run["data"]["status"] == "delivery_pending" or run["data"].get("delivery_supplement"):
+            raise DomainError("请在运行记录中确认交付实跑配置并从冻结候选继续", 409)
         retry_steps = body.get("retry_unknown_tools", [])
         if (
             not isinstance(retry_steps, list)
@@ -1415,6 +1646,8 @@ async def revise(id: str, body: dict):
         },
     )
     inherited = graph_for(p)["data"]["graph"]
+    if early_patch.get("profile") == "patch" and p["data"]["profile"] != "patch":
+        inherited = patch_plan(inherited)["graph"]
     store.patch(
         child["data"]["graph_id"],
         {"graph": copy.deepcopy(inherited), "approved": False, "signature": ""},
@@ -2136,7 +2369,12 @@ async def assistant_job(body: dict):
     attachment_ids = payload.get("attachment_ids", [])
     attachments.resolve(store, attachment_ids, scope)
     attachment_ids = list(attachment_ids)
-    for entry in reversed(conversation(store, pid, 10, workspace_scope=scope)):
+    recent = (
+        []
+        if payload.get("delivery_setup")
+        else conversation(store, pid, 10, workspace_scope=scope)
+    )
+    for entry in reversed(recent):
         for a in entry["data"].get("attachments", []):
             if a["id"] not in attachment_ids and len(attachment_ids) < 6:
                 candidate = store.get(a["id"], "attachment")
@@ -2359,21 +2597,50 @@ async def assistant_action_preview(id: str):
             preview["documents"] = await asyncio.to_thread(import_candidates, paths)
         except DomainError as e:
             preview["error"] = str(e)
-    if d["kind"] == "start_run" and d.get("project_id"):
+    if d["kind"] == "create_project":
+        try:
+            proposed = ProjectInput(**args).model_dump()
+            proposed["provider_id"] = proposed["provider_id"] or providers.default()
+            preview["delivery_gap"] = delivery_gap(proposed)
+            preview["configuration"], _ = configuration_preview(proposed, template(proposed["profile"]))
+        except ValidationError:
+            preview["error"] = "请先补齐项目名称、任务和有效的项目设置"
+        except DomainError as error:
+            preview["readiness_error"] = str(error)
+    if d["kind"] in {"start_run", "update_project"} and d.get("project_id"):
         p = project(d["project_id"])
-        preview["configuration"] = {
-            k: p["data"].get(k)
-            for k in (
-                "name",
-                "executor",
-                "execution_mode",
-                "provider_id",
-                "model",
-                "reasoning_effort",
-                "budget",
+        config = p["data"]
+        graph = graph_for(p)["data"]["graph"]
+        if d["kind"] == "update_project":
+            try:
+                if p["data"].get("current_version") or active(p["id"]):
+                    raise DomainError("当前开发版本的工程配置已冻结或正在执行", 409)
+                config = proposed_project_patch(p, args.get("patch", {})).model_dump()
+            except DomainError as error:
+                preview["error"] = str(error)
+                return preview
+            preview["changes"] = {
+                key: {"before": p["data"].get(key), "after": config[key]}
+                for key in args.get("patch", {})
+                if config[key] != p["data"].get(key)
+            }
+        preview["delivery_gap"] = delivery_gap(config)
+        if (
+            d["kind"] == "start_run"
+            and args.get("development_only") is not True
+            and preview["delivery_gap"]
+        ):
+            preview["error"] = preview["delivery_gap"]
+        try:
+            preview["configuration"], effective_graph = configuration_preview(
+                config, graph
             )
-        }
-        preview["graph"] = graph_for(p)["data"]["graph"]
+            if d["kind"] == "start_run":
+                preview["graph"] = effective_graph
+        except DomainError as error:
+            preview["readiness_error"] = str(error)
+            if d["kind"] == "start_run":
+                preview["error"] = str(error)
     if d["kind"] == "verify_candidate":
         run = store.get(args.get("run_id", ""), "run")
         if run["project_id"] != d.get("project_id") or run["data"].get("archived_at"):
@@ -2384,6 +2651,28 @@ async def assistant_action_preview(id: str):
             "data"
         ].get("candidate_version"):
             preview["error"] = "候选版本或验收配置已变化，请重新向领航确认"
+    if d["kind"] == "run_delivery":
+        run = store.get(args.get("run_id", ""), "run")
+        if run["project_id"] != d.get("project_id"):
+            preview["error"] = "该运行属于其他开发版本"
+        else:
+            p = project(run["project_id"])
+            try:
+                candidate = DeliveryRunInput(**args)
+                effective, supplement = await validate_frozen_delivery(
+                    p, run, candidate
+                )
+                preview["configuration"] = {
+                    **supplement,
+                    "executor": effective["executor"],
+                    "execution_mode": run["data"]["execution_mode"],
+                }
+            except (DomainError, ValidationError) as error:
+                preview["error"] = (
+                    str(error)
+                    if isinstance(error, DomainError)
+                    else "实跑配置不符合要求"
+                )
     return preview
 
 
@@ -2481,35 +2770,27 @@ async def confirm_assistant_action(id: str, body: dict):
         elif not pid:
             raise DomainError("请先选择或创建项目")
         elif kind == "update_project":
-            patch = args.get("patch", {})
-            if not isinstance(patch, dict):
-                raise DomainError("配置修改格式错误")
-            allowed = {
-                k: v
-                for k, v in patch.items()
-                if k in ProjectInput.model_fields
-                and k not in {"source_directory", "output_directory", "version"}
-            }
-            if "budget" in allowed:
-                allowed["budget"] = {**p["data"]["budget"], **allowed["budget"]}
             updated = await update_project(
-                pid,
-                ProjectInput(
-                    **{
-                        **{
-                            k: v
-                            for k, v in p["data"].items()
-                            if k in ProjectInput.model_fields
-                        },
-                        **allowed,
-                        "version": p["version"],
-                    }
-                ),
+                pid, proposed_project_patch(p, args.get("patch", {}))
             )
             result = {
                 "project_id": pid,
                 "message": "当前开发版本的配置已更新",
                 "version": updated["version"],
+            }
+        elif kind == "run_delivery":
+            run = store.get(args.get("run_id", ""), "run")
+            if run["project_id"] != pid:
+                raise DomainError("该运行属于其他开发版本", 409)
+            try:
+                delivery_request = DeliveryRunInput(**{**args, "confirm": True})
+            except ValidationError as error:
+                raise DomainError("实跑配置不符合要求") from error
+            await run_delivery(run["id"], delivery_request)
+            result = {
+                "project_id": pid,
+                "run_id": run["id"],
+                "message": "平台已排队实跑冻结候选",
             }
         elif kind == "import_documents":
             result = await import_local_documents(pid, args.get("paths", []))
@@ -2527,6 +2808,11 @@ async def confirm_assistant_action(id: str, body: dict):
                 "message": "正在设计拓扑，完成后请确认是否应用",
             }
         elif kind == "start_run":
+            development_only = args.get("development_only") is True
+            if (gap := delivery_gap(p["data"])) and not development_only:
+                raise DomainError(gap, 409)
+            if development_only and not delivery_required(p["data"]):
+                raise DomainError("该项目只需验收代码，可直接开始运行")
             pending = next(
                 (
                     q
@@ -2542,8 +2828,15 @@ async def confirm_assistant_action(id: str, body: dict):
                     "存在尚未确认的新拓扑，请先在规划结果中应用或放弃，再开始运行", 409
                 )
             g = graph_for(project(pid))
+            run_bindings(p["data"], g["data"]["graph"])
             await approve_graph(pid, {"version": g["version"]})
-            r = await start_run(pid, RunInput(request_id="assistant-action-" + id))
+            r = await start_run(
+                pid,
+                RunInput(
+                    request_id="assistant-action-" + id,
+                    development_only=development_only,
+                ),
+            )
             result = {
                 "project_id": pid,
                 "run_id": r["id"],
@@ -2688,6 +2981,8 @@ async def increase_run_budget(id: str, body: dict):
     run = store.get(id, "run")
     if run["data"].get("archived_at"):
         raise DomainError("请先将此运行恢复到运行列表", 409)
+    if body.get("resume") and (run["data"]["status"] == "delivery_pending" or run["data"].get("delivery_supplement")):
+        raise DomainError("请先保存额度，再从冻结候选的交付实跑入口继续", 409)
     if (
         body.get("resume")
         and needs_resume_instruction(run["data"])
