@@ -17,6 +17,50 @@ from mas.files import write_batch, file_bytes
 from test_core import build_runner, FixtureRunner
 
 
+def test_active_model_switch_applies_to_next_call_in_same_node(tmp_path, monkeypatch):
+    store = Store(tmp_path / "active-model.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    runner.providers.save(
+        "fixture",
+        {
+            "base_url": "https://example.com",
+            "protocol": "responses",
+            "model": "fixture",
+            "api_key": "test-model-switch-key",
+        },
+    )
+    runner.update(status="running")
+    definition = next(
+        node for node in runner.data()["graph"]["nodes"] if node["kind"] == "implementation"
+    )
+    node = runner.ensure_node(definition, 1)
+    seen = []
+
+    async def generate(*args, **kwargs):
+        seen.append((args[1], kwargs["max_output"]))
+        if len(seen) == 1:
+            switch_model(
+                store,
+                runner.id,
+                "fixture",
+                "replacement-model",
+                "auto",
+                False,
+                32000,
+                4096,
+            )
+            response = {"draft": {"action": "status"}}
+        else:
+            response = {"files": {"service.py": "VALUE = 1\n"}, "summary": "done"}
+        return {"text": json.dumps(response), "call_id": f"active-switch-{len(seen)}"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    value = asyncio.run(runner.model(node, "system", "task"))
+    assert value["summary"] == "done"
+    assert seen == [("fixture", 2048), ("replacement-model", 4096)]
+    assert runner.data()["status"] == "running"
+
+
 def test_resume_submits_saved_edit_after_output_limit(tmp_path, monkeypatch):
     class IncrementalRunner(FixtureRunner):
         async def model(self, record, system, prompt):

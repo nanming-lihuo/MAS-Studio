@@ -133,7 +133,7 @@ def test_authentication_and_host_binding(client):
     assert raw.get("/api/projects").status_code == 401
 
 
-def test_switch_run_model_requires_safe_boundary_and_preserves_run_state(client):
+def test_switch_run_model_while_active_and_preserves_run_state(client):
     owner = module.store.create(
         "project", {"name": "Fixture", "provider_id": "other", "model": "project-model"}
     )
@@ -156,7 +156,11 @@ def test_switch_run_model_requires_safe_boundary_and_preserves_run_state(client)
     )
     route = f"/api/runs/{run['id']}/model"
     body = {"provider_id": "fixture", "model": "new-model", "reasoning_effort": "auto"}
-    assert client.put(route, json=body).status_code == 409
+    active_call = module.store.create("call", {"status": "running"}, parent_id=run["id"])
+    active_update = client.put(route, json=body).raise_for_status().json()
+    assert active_update["data"]["status"] == "running"
+    assert module.store.get(active_call["id"]) == active_call
+    module.store.patch(active_call["id"], {"status": "completed"})
     module.store.patch(run["id"], {"status": "waiting_provider"})
     assert client.put(route, json={**body, "provider_id": "missing"}).status_code == 422
     updated = client.put(route, json=body).raise_for_status().json()

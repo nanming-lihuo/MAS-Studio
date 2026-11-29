@@ -905,7 +905,7 @@ async function saveRunModel() {
     if (run.value?.run.id !== runId) return;
     modal.value = "";
     await refreshRun();
-    tell("模型已更新，继续运行后生效。");
+    tell("模型设置已保存，从下一次模型请求生效。");
   });
 }
 async function extendBudget() {
@@ -1597,7 +1597,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               ><button
                 v-if="run && currentStatus !== 'passed'"
                 :disabled="!!busy || !run.can_switch_model"
-                :title="run.can_switch_model ? '只更新本次运行之后的模型请求' : '请暂停并等待当前阶段结束'"
+                :title="run.can_switch_model ? '从下一次模型请求生效' : '当前运行状态不允许修改模型'"
                 @click="openRunModel"
               >切换本次运行模型</button
               ><button
@@ -3051,9 +3051,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         >
         <template v-if="modal === 'run-model'">
           <p v-if="runModelBinding">运行 {{ run?.run.id.slice(0, 8) }} 当前配置 · {{ providerName(runModelBinding.provider_id) }} / {{ runModelBinding.model }}</p>
-          <p class="field-hint">未完成节点的后续请求都使用所选模型，包括此前单独配置过的节点。原会话、产物和累计用量会保留。保存后可继续运行或回答节点问题。</p>
+          <p class="field-hint">从下一次模型请求开始使用新配置。已发出的请求继续使用原模型，原会话、产物和累计用量会保留。</p>
           <div class="field-grid">
-            <label>供应商<select v-model="runModelDraft.provider_id" :disabled="!!busy" @change="runModelDraft.model = ''; runModelDraft.reasoning_effort = ''; runModelDraft.context_input_tokens = null">
+            <label>供应商<select v-model="runModelDraft.provider_id" :disabled="!!busy" @change="runModelDraft.model = ''; runModelDraft.reasoning_effort = ''; runModelDraft.context_input_tokens = null; runModelDraft.output_tokens = null">
               <option value="" disabled>选择供应商</option>
               <option v-for="item in boot.providers.filter((item: RecordData) => item.data.enabled !== false)" :key="item.id" :value="item.id">{{ item.data.name }}</option>
             </select></label>
