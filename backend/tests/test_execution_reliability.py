@@ -158,7 +158,7 @@ def test_scoped_search_and_line_reads_have_a_budget():
             call, "task", lambda *values: audit.append(values), char_budget=6, rounds=2
         )
     )
-    assert json.loads(prompts[1].rsplit("（资料数据）：\n", 1)[-1]) == [
+    assert json.loads(prompts[1].rsplit("（资料数据）：\n", 1)[-1].splitlines()[0]) == [
         {"matches": [{"ref": "file:contract.md", "line": 2}], "limited": False}
     ]
     assert audit[0][0]["lines"] == [2, 2] and audit[0][2:] == (6, True)

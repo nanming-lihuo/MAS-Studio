@@ -232,7 +232,7 @@ class Budget(BaseModel):
     max_rounds: int = Field(default=2, ge=1, le=20)
     max_calls: int | None = Field(default=60, ge=1, le=10000)
     max_tokens: int | None = Field(default=300000, ge=5000, le=50000000)
-    output_tokens: int = Field(default=8192, ge=512, le=32768)
+    output_tokens: int = Field(default=8192, ge=512, le=262144)
     test_timeout: int = Field(default=120, ge=10, le=300)
 
 
@@ -794,6 +794,7 @@ class RuntimeModelInput(BaseModel):
     model: str = Field(default="", max_length=250)
     reasoning_effort: str = Field(default="", max_length=16)
     allow_fallback: bool = False
+    output_tokens: int | None = Field(default=None, strict=True, ge=0, le=262144)
     context_input_tokens: int | None = Field(
         default=None, strict=True, ge=4096, le=2_000_000
     )

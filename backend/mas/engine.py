@@ -29,7 +29,7 @@ from .files import (
 )
 from .graph import validate, inspect
 from .providers import Providers, ProviderFailure, image_context, json_output
-from .prompts import BASE, stage_instruction
+from .prompts import BASE, DRAFT_EDITING, stage_instruction
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import ExecutionLog, LogLimitExceeded, execute
@@ -136,16 +136,26 @@ class Runner:
         return result
 
     def new_node(self, definition, round=1):
+        data = {
+            "stage_id": definition["id"],
+            "definition": definition,
+            "round": round,
+            "status": "pending",
+            "calls": [],
+            "artifacts": [],
+        }
+        for key in (
+            "rework_of",
+            "session_id",
+            "draft_checkpoint",
+            "owned_files",
+            "code_version",
+        ):
+            if key in definition:
+                data[key] = definition[key]
         return self.store.create(
             "node",
-            {
-                "stage_id": definition["id"],
-                "definition": definition,
-                "round": round,
-                "status": "pending",
-                "calls": [],
-                "artifacts": [],
-            },
+            data,
             project_id=self.project["id"],
             parent_id=self.id,
         )
@@ -715,14 +725,19 @@ class Runner:
         can_edit = definition["kind"] in {"implementation", "tests"}
         can_check = definition["kind"] in {"implementation", "tests", "review"}
         draft = NodeDraft(self, record, resources) if can_edit else None
-        if draft and draft.files:
-            prompt += "\n本节点保留的草稿检查点：\n" + json.dumps(
-                draft.status(), ensure_ascii=False
-            )
         session = NodeSession(
             self.store, self.store.get(record["id"]), self.providers.secrets()
         )
         system = session.configure(system)
+        if draft:
+            system += "\n" + DRAFT_EDITING
+            if draft.files:
+                revision = draft.status()["revision"]
+                system += (
+                    f'\n当前草稿检查点，请从该版本继续。版本 {revision}，'
+                    f'已保存 {len(draft.files)} 个文件。'
+                    '用 {"draft":{"action":"status"}} 核对路径和自检状态。'
+                )
         session.bind_context(
             {
                 "source_baseline_hash": data.get("source_baseline_hash"),
@@ -740,6 +755,16 @@ class Runner:
             }
         )
         state = self.store.get(record["id"])["data"]
+        rework_evidence = definition.get("fix_evidence")
+        if rework_evidence and (state.get("rework_of") or record["data"].get("round", 1) > 1):
+            session.qa_feedback(
+                f"【第 {record['data'].get('round', 2)} 轮质检打回反馈】\n"
+                "上一轮交付的代码在代码评审与回归测试中未通过，具体缺陷与失败证据如下：\n"
+                + rework_evidence
+                + "\n\n请结合你编写代码的既有上下文与已保存的代码草稿，定位问题原因并针对性修复。"
+                "原则：优先使用 draft.action=edit 的 replace 进行局部精准打补丁，不要全量重写现有文件；保持既有公共接口与测试通过；自检通过后提交。",
+                round_number=record["data"].get("round", 2),
+            )
         if session.messages(limit=1):
             if state.get("error"):
                 session.append(
@@ -786,6 +811,14 @@ class Runner:
                         "tool:" + step["id"], root_for(self.project), step["artifact"]
                     )
 
+        output_tokens = binding.get("output_tokens", data["budget"]["output_tokens"])
+        output_reserve = output_tokens or data["budget"]["output_tokens"]
+        budget_notice = ""
+
+        def set_budget_notice(notice):
+            nonlocal budget_notice
+            budget_notice = notice
+
         async def call(message, *, compress=False, page_batch=None):
             history = None
             if not compress and page_batch is None:
@@ -818,9 +851,9 @@ class Runner:
                 projection = await session.project(
                     compact_history,
                     (
-                        context_tokens - data["budget"]["output_tokens"]
+                        context_tokens - output_reserve
                         if context_tokens
-                        and context_tokens > data["budget"]["output_tokens"]
+                        and context_tokens > output_reserve
                         else context_tokens
                     ),
                 )
@@ -916,7 +949,7 @@ class Runner:
                             else (
                                 "你只负责忠实压缩历史资料，返回 JSON。"
                                 if compress
-                                else system
+                                else system + ("\n" + budget_notice if budget_notice else "")
                             )
                         ),
                         message,
@@ -924,9 +957,9 @@ class Runner:
                         self.id,
                         record["id"],
                         max_output=(
-                            min(1800, data["budget"]["output_tokens"])
+                            min(1800, output_reserve)
                             if compress
-                            else data["budget"]["output_tokens"]
+                            else output_tokens
                         ),
                         reasoning_effort=binding.get("reasoning_effort")
                         or data.get("reasoning_effort")
@@ -944,8 +977,28 @@ class Runner:
             self.store.patch(record["id"], {"calls": [*calls, response["call_id"]]})
             if not compress and page_batch is None:
                 session.last_call_id = response["call_id"]
+
+            def record_review_format_repair():
+                self.event(
+                    "output.format_repaired",
+                    "评审输出末尾多余的一个右花括号已移除，原始输出已保留",
+                    record["id"],
+                    call_id=response["call_id"],
+                )
+
             try:
-                return json_output(response["text"])
+                return json_output(
+                    response["text"],
+                    on_extra_closing_brace=(
+                        record_review_format_repair
+                        if (
+                            definition["kind"] == "review"
+                            and not compress
+                            and page_batch is None
+                        )
+                        else None
+                    ),
+                )
             except DomainError as error:
                 if not compress and page_batch is None:
                     session.append(
@@ -1371,6 +1424,7 @@ class Runner:
             visual_skill_only=data.get("document_visuals_via_skill", False),
             on_document_pages=prepare_document_pages,
             on_job_log=job_log if jobs else None,
+            on_budget_notice=set_budget_notice,
             on_web_search=(lookup_public if web_permission != "deny" else None),
         )
         if isinstance(request := value.get("decision_request"), dict):
@@ -1457,6 +1511,22 @@ class Runner:
             return {"error": "自检只接受 syntax、regression 或已配置的 short"}
         action = request["action"]
         files = request.get("files")
+        target = request.get("target")
+        if (
+            action == "syntax"
+            and "target" not in request
+            and isinstance(files, dict)
+            and isinstance(misplaced_target := files.get("target"), str)
+            and misplaced_target != "target"
+            and isinstance(files.get(misplaced_target), str)
+        ):
+            target = misplaced_target
+            files = {path: text for path, text in files.items() if path != "target"}
+            self.event(
+                "tool.input_repaired",
+                "语法自检的 target 已从文件映射移到工具参数",
+                record["id"],
+            )
         executor = self.project["data"]["executor"]
         data = self.data()
         program = None
@@ -1498,7 +1568,6 @@ class Runner:
                 [*self.providers.secrets(), runtime_env.get("MYSQL_PASSWORD", "")],
             )
             if action == "syntax":
-                target = request.get("target")
                 if not isinstance(target, str) or target not in files:
                     raise DomainError("语法检查须选择草稿中的一个源文件")
                 suffix = Path(target).suffix.lower()
@@ -1826,7 +1895,10 @@ class Runner:
                             raise NodeDecision(
                                 value, definition["title"], self.providers.secrets()
                             )
-                        self.stage_deletions(definition, record["data"]["round"], value)
+                        deletions = self.stage_deletions(
+                            definition, record["data"]["round"], value
+                        )
+                        self.validate_stage_files(definition, value)
                         break
                     except ProviderFailure:
                         raise
@@ -1835,22 +1907,32 @@ class Runner:
                             raise
                         self.event(
                             "output.retry",
-                            "输出结构校验失败，仅纠正一次：" + str(e),
+                            "阶段交付校验失败，仅纠正一次：" + str(e),
                             record["id"],
                         )
+                        retry_advice = (
+                            "请纠正输出结构并提交有效交接摘要。已保存的修改用 use_checkpoint=true、files={} 提交；只补尚未保存的必要产物。"
+                            if kind in {"implementation", "tests"}
+                            else "请纠正输出结构并提交当前阶段需要的 files 和 summary。"
+                        )
+                        if kind == "tests":
+                            retry_advice += (
+                                "测试说明只能写 docs/test-plan.md 或 docs/test-cases.md，"
+                                "其他观察放入这两份文档。只新增测试，不覆盖原回归测试。"
+                            )
                         if self.store.get(record["id"])["data"].get("session_id"):
                             NodeSession(
                                 self.store, record, self.providers.secrets()
                             ).append(
                                 "user",
-                                "平台交付校验失败，请纠正后重新提交完整阶段结果："
-                                + str(e),
+                                "平台交付校验失败：" + str(e) + "。" + retry_advice,
                                 kind="validation_error",
                             )
                         prompt += (
                             "\n前次响应未能提交可用产物，原因："
                             + str(e)
-                            + "。只纠正输出格式和当前阶段交付，返回完整合法 JSON、非空 files 和 summary；不要仅复述计划或返回空文件。"
+                            + "。"
+                            + retry_advice
                         )
                 unresolved = (
                     self.store.get(record["id"])["data"].get("interrupted_tool_step")
@@ -1864,57 +1946,6 @@ class Runner:
                         409,
                     )
                 files = value["files"]
-                deletions = self.stage_deletions(
-                    definition, record["data"]["round"], value
-                )
-                if kind == "implementation":
-                    if files:
-                        self.validate_implementation_files(definition, files)
-                for path, content in files.items():
-                    if any(
-                        secret and secret in content
-                        for secret in self.providers.secrets()
-                    ):
-                        raise DomainError("模型输出包含实际凭证，已拒绝写入")
-                    if kind == "implementation":
-                        continue
-                    if kind == "tests":
-                        if not (
-                            path.startswith(("tests/", "src/test/"))
-                            or path in {"docs/test-plan.md", "docs/test-cases.md"}
-                        ):
-                            raise DomainError("测试者只能写测试与测试文档")
-                        existing = safe_path(self.work, path)
-                        if (
-                            existing.exists()
-                            and path.startswith(("tests/", "src/test/"))
-                            and existing.read_text(encoding="utf-8") != content
-                        ):
-                            raise DomainError("禁止覆盖既有回归测试，请新增用例文件")
-                    elif not (path.startswith("docs/") or path.startswith("assets/")):
-                        raise DomainError("评审/文档角色只写文档和图形资源")
-                if (
-                    kind == "tests"
-                    and not {"docs/test-plan.md", "docs/test-cases.md"} <= files.keys()
-                ):
-                    raise DomainError("测试交付缺少计划或用例说明")
-                if kind not in {"implementation", "tests"} and not any(
-                    p.startswith("docs/") and Path(p).suffix in {".md", ".html", ".txt"}
-                    for p in files
-                ):
-                    raise DomainError("阶段缺少可阅读的中间文档")
-                if kind == "requirements" and (
-                    not isinstance(value.get("requirements"), list)
-                    or not value["requirements"]
-                ):
-                    raise DomainError(
-                        "需求分析缺少编号、条目与验收标准的 requirements 清单"
-                    )
-                if kind == "review" and value.get("verdict") not in {
-                    "pass",
-                    "changes_requested",
-                }:
-                    raise DomainError("评审需要明确 verdict")
                 for path, content in files.items():
                     if kind != "implementation" and path.startswith(
                         ("docs/", "assets/")
@@ -2201,6 +2232,57 @@ class Runner:
             lines += [f"- {option}" for option in decision["options"]]
         self.artifact(record, "reports/stage.md", "\n\n".join(lines))
 
+    def validate_stage_files(self, definition, value):
+        kind, files = definition["kind"], value["files"]
+        if kind == "implementation":
+            if files:
+                self.validate_implementation_files(definition, files)
+        for path, content in files.items():
+            if any(
+                secret and secret in content
+                for secret in self.providers.secrets()
+            ):
+                raise DomainError("模型输出包含实际凭证，已拒绝写入")
+            if kind == "implementation":
+                continue
+            if kind == "tests":
+                if not (
+                    path.startswith(("tests/", "src/test/"))
+                    or path in {"docs/test-plan.md", "docs/test-cases.md"}
+                ):
+                    raise DomainError("测试者只能写测试与测试文档")
+                existing = safe_path(self.work, path)
+                if (
+                    existing.exists()
+                    and path.startswith(("tests/", "src/test/"))
+                    and existing.read_text(encoding="utf-8") != content
+                ):
+                    raise DomainError("禁止覆盖既有回归测试，请新增用例文件")
+            elif not (path.startswith("docs/") or path.startswith("assets/")):
+                raise DomainError("评审/文档角色只写文档和图形资源")
+        if (
+            kind == "tests"
+            and not {"docs/test-plan.md", "docs/test-cases.md"} <= files.keys()
+        ):
+            raise DomainError("测试交付缺少计划或用例说明")
+        if kind not in {"implementation", "tests"} and not any(
+            p.startswith("docs/") and Path(p).suffix in {".md", ".html", ".txt"}
+            for p in files
+        ):
+            raise DomainError("阶段缺少可阅读的中间文档")
+        if kind == "requirements" and (
+            not isinstance(value.get("requirements"), list)
+            or not value["requirements"]
+        ):
+            raise DomainError(
+                "需求分析缺少编号、条目与验收标准的 requirements 清单"
+            )
+        if kind == "review" and value.get("verdict") not in {
+            "pass",
+            "changes_requested",
+        }:
+            raise DomainError("评审需要明确 verdict")
+
     def stage_deletions(self, definition, round_number, value):
         files, deletions = value.get("files"), value.get("delete_files", [])
         if not isinstance(deletions, list) or not all(
@@ -2422,12 +2504,39 @@ class Runner:
                         message=decision.get("reason", "需要用户确认需求或设计"),
                     )
                     return
+                original_impl = next(
+                    (
+                        r
+                        for r in self.records()
+                        if r["data"]["definition"]["kind"] == "implementation"
+                        and not r["data"].get("member_of")
+                    ),
+                    None,
+                )
+                original_agent_id = (
+                    original_impl["data"]["definition"].get("agent_id")
+                    if original_impl
+                    else "fixer"
+                )
+                original_session_id = (
+                    original_impl["data"].get("session_id") if original_impl else None
+                )
+                original_owned = (
+                    original_impl["data"].get("owned_files", [])
+                    if original_impl
+                    else []
+                )
+                original_checkpoint = (
+                    original_impl["data"].get("draft_checkpoint")
+                    if original_impl
+                    else None
+                )
                 fix = {
                     "id": f"fix_{round}",
                     "kind": "implementation",
                     "title": "缺陷修复",
                     "role": "只修复产品代码，保留全部测试和公共接口",
-                    "agent_id": "fixer",
+                    "agent_id": original_agent_id,
                     "depends_on": [r["data"]["stage_id"] for r in reviews + tests],
                     "mode": (
                         "challenge"
@@ -2439,7 +2548,10 @@ class Runner:
                         else "single"
                     ),
                     "fix_evidence": evidence,
-                    "owned_files": [],
+                    "rework_of": original_impl["id"] if original_impl else None,
+                    "session_id": original_session_id,
+                    "draft_checkpoint": original_checkpoint,
+                    "owned_files": original_owned,
                     "removable_outputs": self.data()
                     .get("delivery_check", {})
                     .get("candidate_conflicts", []),

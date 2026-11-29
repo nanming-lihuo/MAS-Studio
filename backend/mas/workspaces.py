@@ -71,7 +71,7 @@ def grouped(store, deleted=False):
                 "data": {
                     **latest["data"],
                     'status':project_status(store,latest),
-                    "name": records.get(root, latest)["data"]["name"],
+                    "name": records.get(root, latest)["data"].get("name", "未命名项目"),
                     "family_id": root,
                     "revision_number": revision_number(store, latest["id"]),
                 },

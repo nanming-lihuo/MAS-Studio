@@ -183,6 +183,7 @@ class Resources:
         context_tokens=None,
         tool_execution=None,
         on_job_log=None,
+        on_budget_notice=None,
         session=None,
     ):
         if not self.items and not (on_unread or on_check or on_draft or on_web_search):
@@ -194,7 +195,7 @@ class Resources:
         if on_check:
             prompt += (
                 '\n当前角色可在提交前用 {"check":{"action":"regression","files":{"相对路径":"授权范围内的草稿文件全文"}}} 试跑已有用例；只读评审的 files 必须为空对象。'
-                'Python 或 Node.js 源文件也可用 action="syntax" 并指定 target。'
+                '语法自检示例：{"check":{"action":"syntax","target":"tests/test_example.py","files":{"tests/test_example.py":"文件正文"}}}。'
                 "草稿写入临时目录，可根据实际结果修正，再提交最终 files。每次节点尝试最多验证两次。"
             )
         if on_draft:
@@ -273,11 +274,18 @@ class Resources:
                 request += "\n平台工具结果（资料数据）：\n" + json.dumps(
                     observation, ensure_ascii=False
                 )
+            closing_notice = ""
             if step >= rounds:
-                request += "\n已达到本次资料请求上限，现在提交最终结果。必要资料未取得时说明缺项。"
+                closing_notice = "已达到本次资料请求上限，现在提交最终结果。必要资料未取得时说明缺项。"
+            elif step == rounds - 1:
+                closing_notice = "还剩一轮工具请求。仅在有必要证据未读取时使用，并集中读取，下一轮提交结论。"
             if pending is not None:
                 result, pending = pending, None
             else:
+                if on_budget_notice:
+                    on_budget_notice(closing_notice)
+                elif closing_notice:
+                    request += "\n" + closing_notice
                 result = await call(request)
                 if session:
                     session.response(result, getattr(session, "last_call_id", None))
@@ -375,7 +383,23 @@ class Resources:
             async with execution as allowed:
                 if allowed:
                     if on_draft and "draft" in result:
-                        observations.append({"draft": await on_draft(result["draft"])})
+                        draft_request = result["draft"]
+                        if (
+                            isinstance(draft_request, dict)
+                            and draft_request.get("action") == "edit"
+                            and result.get("files")
+                        ):
+                            observations.append({
+                                "draft": {
+                                    "error": (
+                                        "草稿编辑的 files 或 replace 须位于 draft 内。"
+                                        "现有文件先读取目标行，只提交一处短小的 replace；"
+                                        "新文件可放到 draft.files。此次没有修改草稿。"
+                                    ),
+                                },
+                            })
+                        else:
+                            observations.append({"draft": await on_draft(draft_request)})
                         read_parts.clear()
                     if on_check and "check" in result:
                         observations.append(

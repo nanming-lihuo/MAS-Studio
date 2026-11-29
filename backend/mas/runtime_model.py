@@ -27,7 +27,10 @@ def amend(
     reasoning_effort,
     allow_fallback,
     context_input_tokens=None,
+    output_tokens=None,
 ):
+    if output_tokens not in (None, 0) and not 512 <= output_tokens <= 262144:
+        raise DomainError("单次输出上限须为 512 至 262,144 Token，或选择不限")
     with store.connect(transaction=True) as db:
         row = db.execute(
             "SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)
@@ -64,7 +67,7 @@ def amend(
         context_limit = (
             context_input_tokens or provider.get("context_input_tokens") or 16000
         )
-        reserved_output = data.get("budget", {}).get("output_tokens", 0)
+        reserved_output = output_tokens or data.get("budget", {}).get("output_tokens", 0)
         if context_limit <= reserved_output:
             raise DomainError(
                 f"上下文窗口须大于该运行预留的 {reserved_output:,} Token 输出"
@@ -76,6 +79,8 @@ def amend(
             "allow_fallback": allow_fallback,
             "context_input_tokens": context_limit,
         }
+        if output_tokens is not None:
+            config["output_tokens"] = output_tokens
         previous = data.get("runtime_model_override") or {
             key: data[key]
             for key in ("provider_id", "model", "reasoning_effort")

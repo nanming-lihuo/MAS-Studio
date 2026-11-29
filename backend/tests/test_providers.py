@@ -4,8 +4,23 @@ import json
 from aiohttp import web
 import pytest
 from mas.store import Store
-from mas.providers import Providers, ProviderFailure
+from mas.config import DomainError
+from mas.providers import Providers, ProviderFailure, json_output
 from mas import database
+
+
+def test_review_json_repair_accepts_only_one_extra_closing_brace():
+    repaired = []
+    review = '{"verdict":"changes_requested","files":{"docs/review.md":"Review"}}'
+    assert json_output(
+        review + "}", on_extra_closing_brace=lambda: repaired.append(True)
+    ) == json.loads(review)
+    assert repaired == [True]
+    with pytest.raises(DomainError):
+        json_output(review + "}")
+    for invalid in (review + "}}", review[:-1], review + " {}"):
+        with pytest.raises(DomainError):
+            json_output(invalid, on_extra_closing_brace=pytest.fail)
 
 
 def test_fresh_install_has_no_credentials(tmp_path):
@@ -50,9 +65,9 @@ def test_saved_credentials_are_encrypted_and_survive_startup(tmp_path):
 
 
 @pytest.mark.parametrize("protocol", ["chat", "responses", "gemini"])
-@pytest.mark.parametrize("with_image", [False, True])
+@pytest.mark.parametrize("with_image,output_limit", [(False, 512), (True, 512), (False, 0)])
 def test_protocol_streaming_ignores_hidden_reasoning_and_records_usage(
-    tmp_path, protocol, with_image
+    tmp_path, protocol, with_image, output_limit
 ):
     async def scenario():
         received = []
@@ -149,11 +164,18 @@ def test_protocol_streaming_ignores_hidden_reasoning_and_records_usage(
                 "system instructions",
                 "task",
                 run_id=run["id"],
-                max_output=512,
+                max_output=output_limit,
             )
             assert json.loads(response["text"]) == {"ok": True}
             call = store.get(response["call_id"])["data"]
             assert call["usage_known"] and "hidden reasoning" not in call["output"]
+            assert call["output_token_limit"] == output_limit
+            sent_limit = {
+                "chat": received[0].get("max_tokens"),
+                "responses": received[0].get("max_output_tokens"),
+                "gemini": received[0].get("generationConfig", {}).get("maxOutputTokens"),
+            }[protocol]
+            assert sent_limit == (output_limit or None)
             assert store.get(run["id"])["data"]["tokens_charged"] == 23
             if protocol == "responses":
                 assert (

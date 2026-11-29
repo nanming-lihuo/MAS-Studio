@@ -309,7 +309,7 @@ const agentCount = computed(
 const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
-const runModelDraft = ref({ provider_id: "", model: "", reasoning_effort: "", allow_fallback: false, context_input_tokens: null as number | null });
+const runModelDraft = ref({ provider_id: "", model: "", reasoning_effort: "", allow_fallback: false, context_input_tokens: null as number | null, output_tokens: null as number | null });
 const runModelBinding = computed(() => run.value?.run.data.runtime_model_override ?? run.value?.run.data);
 function providerName(id: string) {
   return boot.value?.providers?.find((item: RecordData) => item.id === id)?.data.name || id;
@@ -888,11 +888,12 @@ function useProjectModelForRun() {
     reasoning_effort: config.reasoning_effort || "",
     allow_fallback: false,
     context_input_tokens: null,
+    output_tokens: null,
   };
 }
 function openRunModel() {
   const existing = run.value?.run.data.runtime_model_override;
-  if (existing) runModelDraft.value = { ...existing };
+  if (existing) runModelDraft.value = { output_tokens: null, ...existing };
   else useProjectModelForRun();
   modal.value = "run-model";
 }
@@ -3060,6 +3061,11 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           </div>
           <label>思考强度<ReasoningPicker v-model="runModelDraft.reasoning_effort" :provider-id="runModelDraft.provider_id" :model="runModelDraft.model" :disabled="!!busy" inherit-label="跟随供应商默认" /></label>
           <TokenAmountInput :key="runModelDraft.provider_id" v-model="runModelDraft.context_input_tokens" label="本次运行的上下文窗口" placeholder="留空跟随供应商" :disabled="!!busy" />
+          <TokenAmountInput v-model="runModelDraft.output_tokens" label="单次模型输出上限" :min="512" :max="262144" :placeholder="runModelDraft.output_tokens === 0 ? '由供应商决定' : '留空沿用运行预算'" :disabled="!!busy || runModelDraft.output_tokens === 0" />
+          <label class="check-row">
+            <input type="checkbox" :checked="runModelDraft.output_tokens === 0" :disabled="!!busy" @change="runModelDraft.output_tokens = ($event.target as HTMLInputElement).checked ? 0 : null" />
+            不限单次输出 Token（由供应商决定）
+          </label>
           <label class="check-row"><input type="checkbox" v-model="runModelDraft.allow_fallback" :disabled="!!busy" />允许使用供应商配置的备用模型或备用供应商</label>
           <button type="button" :disabled="!!busy" @click="useProjectModelForRun">采用当前项目设置</button>
         </template>
