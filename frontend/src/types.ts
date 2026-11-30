@@ -101,6 +101,8 @@ export interface RuntimeBudgetDraft {
   max_calls: number | null;
   max_tokens: number | null;
   max_rounds: number;
+  max_node_steps?: number;
+  max_resource_rounds?: number;
   resume: boolean;
   delivery_max_seconds?: number;
   delivery_max_evaluations?: number;
@@ -120,6 +122,9 @@ export interface DeliveryCheck {
   batches?: { id: string; status: "passed" | "failed" | "reused" }[];
   exit_codes?: number[];
   error?: string;
+  path_suggestions?: Record<string, string>;
+  unexpected_outputs?: string[];
+  modified_candidate_paths?: string[];
   log?: string;
   log_truncated?: boolean;
   blocking?: string;

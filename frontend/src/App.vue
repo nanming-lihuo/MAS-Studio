@@ -258,6 +258,9 @@ const active = computed(() =>
 );
 const deliveryWaiting = computed(() => !!run.value?.delivery?.required && !!run.value.delivery.code_accepted && !run.value.delivery.delivery_passed);
 const canRunDelivery = computed(() => !!run.value?.delivery?.can_run && !projectActive.value);
+const canRepairDelivery = computed(() => !!run.value?.run.data.candidate_version && !projectActive.value
+  && ["delivery_pending", "waiting_provider", "needs_input", "failed", "limit_reached"].includes(run.value.run.data.status)
+  && !!run.value.run.data.delivery_check && !run.value.run.data.delivery_check.passed);
 const canPrepareDelivery = computed(() => !projectActive.value && (!published.value || canRunDelivery.value));
 const deliveryDraft = ref<Pick<ProjectDraft, "delivery_entry" | "delivery_outputs" | "execution_config">>({});
 const deliveryDraftValid = ref(true);
@@ -1135,7 +1138,7 @@ async function control(action: string) {
       action,
       instruction: instruction.value,
       node_id: stageRun.value?.id,
-      ...(action === "correct_tests" ? { confirm: true } : {}),
+      ...(["correct_tests", "repair_delivery"].includes(action) ? { confirm: true } : {}),
       ...(action === "resume" && numberedDecisions.value.length ? { answers: submittedReplies.value } : {}),
       ...(humanReply && !numberedDecisions.value.length && legacyReplyFiles.value.length
         ? { attachment_ids: legacyReplyFiles.value.map((file) => file.id) }
@@ -1149,7 +1152,7 @@ async function control(action: string) {
     decisionFiles.value = {};
     legacyReplyFiles.value = [];
     retryToolSteps.value = [];
-    if (action === "resume" || action === "correct_tests") {
+    if (["resume", "correct_tests", "repair_delivery"].includes(action)) {
       if (result.version >= run.value.run.version)
         run.value = { ...run.value, run: result };
       view.value = "graph";
@@ -1158,8 +1161,8 @@ async function control(action: string) {
       selected.value = "";
       tell(action === "correct_tests" ? "测试纠正已提交，将复跑完整回归。" : humanReply ? "答复已提交，相关节点会继续处理。" : `已提交恢复 ${id.slice(0, 8)}，已完成的阶段会保留。`);
     }
-    await refreshRun(action === "resume" || action === "correct_tests");
-    if (action !== "resume" && action !== "correct_tests")
+    await refreshRun(["resume", "correct_tests", "repair_delivery"].includes(action));
+    if (!["resume", "correct_tests", "repair_delivery"].includes(action))
       tell(action === "pause" ? "将在当前阶段结束后暂停" : "控制指令已提交");
   });
 }
@@ -1909,6 +1912,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             </div>
             <div class="button-row">
               <button v-if="canRunDelivery && run.delivery?.required" class="primary small" :disabled="!!busy" @click="openDeliveryRun">补跑交付成果</button>
+              <button v-if="canRepairDelivery" class="small" :disabled="!!busy" @click="instruction = ''; modal = 'repair-delivery'">继续修复交付</button>
               <button
                 v-if="
                   run.has_acceptance_entry &&
@@ -2111,7 +2115,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     <span>{{
                       project.data.profile === "standard"
                         ? "完整工程文档"
-                        : project.data.profile === "patch" ? "小修复" : "轻量文档"
+                        : project.data.profile === "patch" ? "小修复" : project.data.profile === "adaptive" ? "按任务规划" : "轻量文档"
                     }}</span><span>{{
                       project.data.execution_mode === "trusted_local"
                         ? "可信本地执行"
@@ -2253,6 +2257,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       v-model="draft.profile"
                       :disabled="editLocked"
                     >
+                      <option value="adaptive">按任务规划</option>
                       <option value="standard">完整 · 分阶段工程文档</option>
                       <option value="light">
                         轻量 · 合并设计，保留评审与测试
@@ -2867,7 +2872,14 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                         / 输出
                         {{
                           stageRun.data.telemetry.output_tokens.toLocaleString()
-                        }} </template
+                        }}
+                        <template v-if="stageRun.data.telemetry.cached_input_tokens">
+                          · 缓存输入 {{ stageRun.data.telemetry.cached_input_tokens.toLocaleString() }}
+                        </template>
+                        <template v-if="stageRun.data.telemetry.reasoning_tokens">
+                          · 推理 {{ stageRun.data.telemetry.reasoning_tokens.toLocaleString() }}
+                        </template>
+                      </template
                       ><br />
                       <span v-if="stageRun.data.telemetry.unknown_calls">
                         {{ stageRun.data.telemetry.unknown_calls }} 次用量未确认
@@ -3084,6 +3096,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   purge: "永久删除回收站项目",
                   "development-versions": "开发版本管理与回退",
                   resume: awaitingInput ? "运行中的节点提问" : "检查后继续运行",
+                  "repair-delivery": "继续修复交付",
                   interrupt: "中断当前节点",
                   cancel: "终止本次运行",
                   "archive-run": "移除当前运行",
@@ -3279,6 +3292,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 min="1"
                 max="20"
             /></label>
+            <label>每个执行节点的累计工具步骤
+              <input v-model.number="budgetDraft.max_node_steps" type="number" min="2" max="30" />
+            </label>
+            <label>资料读取轮次
+              <input v-model.number="budgetDraft.max_resource_rounds" type="number" min="1" max="12" />
+            </label>
             <label v-if="budgetDraft.delivery_max_seconds !== undefined">实验总时长（秒）
               <input v-model.number="budgetDraft.delivery_max_seconds" type="number" min="1" max="604800" />
             </label>
@@ -3350,7 +3369,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </select></label
             ><label
               >工程文档<select v-model="creationDraft.profile">
-                <option value="standard">完整（默认）</option>
+                <option value="adaptive">按任务规划（默认）</option>
+                <option value="standard">完整工程文档</option>
                 <option value="light">轻量（合并设计）</option>
                 <option value="patch">小修复（复用已有契约）</option>
               </select></label
@@ -3583,6 +3603,11 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             placeholder="哪些地方不满意？需要新增或调整什么？"
           />
         </template>
+        <template v-if="modal === 'repair-delivery'">
+          <p>{{ deliveryCheck?.error || run?.run.data.message }}</p>
+          <p>沿用当前冻结候选和已完成阶段，从交付失败处继续开发。</p>
+          <label>交付修复要求<textarea v-model="instruction" rows="5" placeholder="填写需要修复的入口、产物路径或验收失败项" /></label>
+        </template>
         <template v-if="modal === 'resume'"
           ><p v-if="run">
             <strong
@@ -3662,6 +3687,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             <h3>交付入口实跑</h3>
             <p><code>{{ deliveryCheck.entry }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
             <p v-if="deliveryCheck.error">{{ deliveryCheck.error }}</p>
+            <dl v-if="Object.keys(deliveryCheck.path_suggestions || {}).length">
+              <template v-for="(actual, expected) in deliveryCheck.path_suggestions" :key="expected">
+                <dt>要求 <code>{{ expected }}</code></dt>
+                <dd>实跑写出 <code>{{ actual }}</code></dd>
+              </template>
+            </dl>
             <p v-if="deliveryCheck.missing.length">缺失产物 {{ deliveryCheck.missing.join('、') }}</p>
             <ul v-if="deliveryCheck.batches?.length">
               <li v-for="batch in deliveryCheck.batches" :key="batch.id">{{ batch.id }} · {{ { passed: '通过', reused: '已恢复', failed: '未通过' }[batch.status] }}</li>
@@ -3741,8 +3772,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           </div>
         </template>
         <template v-if="modal === 'run-delivery' && run?.delivery">
-          <p>平台会用冻结候选 <code>{{ run.run.data.candidate_version.slice(0, 12) }}</code> 实跑并校验成果，沿用已有评审和测试记录。</p>
+          <p>平台会用冻结候选 <code>{{ run.run.data.candidate_version.slice(0, 12) }}</code> 实跑并校验成果，沿用该候选的验收记录。</p>
           <p>执行环境 {{ run.delivery.config.executor }} · {{ run.delivery.config.execution_mode === 'trusted_local' ? '可信本地执行' : '隔离环境' }}</p>
+          <section v-if="deliveryCheck && !deliveryCheck.passed" class="risk-note">
+            <p>{{ deliveryCheck.error || `上次实跑缺少 ${deliveryCheck.missing.length} 项必交成果` }}</p>
+            <button v-if="canRepairDelivery" class="small" :disabled="!!busy" @click="instruction = ''; modal = 'repair-delivery'">继续修复交付</button>
+          </section>
           <OperationProgress v-if="deliveryPlanJob" :job-id="deliveryPlanJob" :show-output="false" @completed="completeDeliveryPlan" @failed="deliveryPlanFailed" />
           <p v-else-if="deliveryPlanPending" role="status">正在请领航读取冻结候选并准备实跑配置…</p>
           <p v-if="deliveryPlanError" class="error-text" role="alert">{{ deliveryPlanError }}</p>
@@ -3997,7 +4032,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           @click="revise"
         >
           创建修改轮次</button
-        ><button
+        ><button v-if="modal === 'repair-delivery'" class="primary" :disabled="!!busy || !instruction.trim()" @click="control('repair_delivery')">确认并继续修复</button><button
           v-if="modal === 'resume' && run?.test_correction_targets?.length"
           class="primary"
           :disabled="!!busy || !instruction.trim()"

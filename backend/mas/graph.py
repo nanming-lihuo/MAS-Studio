@@ -20,11 +20,23 @@ STAGES = {
 }
 LIGHT = {"requirements", "architecture", "implementation", "review", "tests"}
 PATCH = {"implementation", "review", "tests"}
-REQUIRED = {"standard": set(STAGES), "light": LIGHT, "patch": PATCH}
+REQUIRED = {"standard": set(STAGES), "light": LIGHT, "patch": PATCH, "adaptive": set()}
 KINDS = set(STAGES) | {"document", "report"}
 
 
 def template(profile="standard"):
+    if profile == "adaptive":
+        return {
+            "complexity": "simple",
+            "rationale": "按任务产物与验收条件选择角色、依赖及返工范围。",
+            "uses_database": False,
+            "engineering_standards": "按已确认的交付要求提交成果，保留可复查的验收证据。",
+            "nodes": [{
+                "id": "deliverable", "kind": "document", "title": "完成任务",
+                "role": "按已确认的需求提交可核查的成果与依据。",
+                "agent_id": "producer", "depends_on": [], "mode": "single",
+            }],
+        }
     order = [k for k in STAGES if k in REQUIRED[profile]]
     deps = {
         "requirements": [],
@@ -113,7 +125,7 @@ def validate(graph, profile="standard"):
     if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
         raise DomainError("拓扑需要 nodes 数组")
     nodes = graph["nodes"]
-    minimum = 3 if profile == "patch" else 5
+    minimum = {"adaptive": 1, "patch": 3}.get(profile, 5)
     if not minimum <= len(nodes) <= 32:
         raise DomainError(f"阶段节点数量应在 {minimum}–32 之间")
     if any(not isinstance(n, dict) for n in nodes):
@@ -131,7 +143,7 @@ def validate(graph, profile="standard"):
         raise DomainError(
             "遗漏必要阶段：" + "、".join(STAGES[k] for k in required if not counts[k])
         )
-    if counts["tests"] != 1:
+    if counts["tests"] > 1 or (profile != "adaptive" and not counts["tests"]):
         raise DomainError(
             "每轮必须有且只有一个最终测试执行节点；可增设文档型独立验收样例节点"
         )
@@ -224,6 +236,12 @@ def validate(graph, profile="standard"):
             raise DomainError("feedback_loop 目标节点不存在")
         if not isinstance(sources, list) or any(s not in by for s in sources):
             raise DomainError("feedback_loop 包含无效的反馈源节点")
+        if profile == "adaptive" and (
+            by[target]["kind"] != "implementation"
+            or not sources
+            or any(by[source]["kind"] not in {"review", "tests"} for source in sources)
+        ):
+            raise DomainError("自动返工须由评审或测试反馈触发，目标是可修改候选的实现节点")
         max_rounds = feedback_loop.get("max_rounds", 3)
         if not (isinstance(max_rounds, int) and 1 <= max_rounds <= 20):
             raise DomainError("feedback_loop 的 max_rounds 须在 1–20 之间")
@@ -254,7 +272,7 @@ def validate(graph, profile="standard"):
         or (n["kind"] == "document" and not (ancestors[n["id"]] & execution_ids))
     }
     for n in writers:
-        missing = designs - ancestors[n["id"]]
+        missing = designs - ancestors[n["id"]] if profile != "adaptive" else set()
         if missing:
             raise DomainError(
                 "实现节点必须等待需求、必要设计和专项契约就绪："

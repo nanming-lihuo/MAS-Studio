@@ -48,15 +48,20 @@ class NodeSession:
         self.run_id = record["parent_id"]
         data = record["data"]
         rework_of = data.get("rework_of")
+        fresh_rework_context = data.get("definition", {}).get("fresh_rework_context")
         rework_node = store.get(rework_of) if rework_of else None
         inherited_session_id = data.get("session_id") or (
-            rework_node["data"].get("session_id") if rework_node else None
+            rework_node["data"].get("session_id")
+            if rework_node and not fresh_rework_context else None
         )
         if inherited_session_id:
             self.id = inherited_session_id
             identity = [self.run_id, inherited_session_id, data.get("team_slot", "")]
         else:
-            anchor = rework_of or data.get("member_of") or record["id"]
+            anchor = (
+                record["id"] if fresh_rework_context
+                else rework_of or data.get("member_of") or record["id"]
+            )
             identity = [
                 self.run_id,
                 anchor,

@@ -120,6 +120,43 @@ def test_active_model_switch_applies_to_next_call_in_same_node(tmp_path, monkeyp
     assert runner.data()["status"] == "running"
 
 
+def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monkeypatch):
+    store = Store(tmp_path / "short-handoff.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    requests = []
+    raw = [
+        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
+        '{"files": {',
+        '{"use_checkpoint":true,"files":{},"summary":"Saved draft verified"}',
+    ]
+
+    async def generate(*args, **kwargs):
+        requests.append((args[3], kwargs.get("history")))
+        return {"text": raw[len(requests) - 1], "call_id": f"handoff-{len(requests)}"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    assert result["status"] == "completed", result.get("error")
+    assert len(result["tool_steps"]) == 1
+    assert len(requests) == 3 and requests[-1][1] is None
+    assert "use_checkpoint" in requests[-1][0]
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_duplicated_read_and_wait_reply_can_recover_only_the_read():
+    read = '{"read":[{"ref":"candidate-file:service.py"}]}'
+    status = '{"status":"needs_input","decision_request":{"question":"先返回资料"},"files":{}}'
+    recovered = []
+    callback = lambda: recovered.append(True)
+    assert json_output(read + status, on_read_footer=callback) == json.loads(read)
+    assert recovered == [True]
+    with pytest.raises(DomainError):
+        json_output(read + '{"draft":{"action":"edit"}}', on_read_footer=callback)
+
+
 def test_resume_submits_saved_edit_after_output_limit(tmp_path, monkeypatch):
     class IncrementalRunner(FixtureRunner):
         async def model(self, record, system, prompt):

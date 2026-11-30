@@ -131,7 +131,7 @@ class ProjectInput(BaseModel):
     task: str = Field(min_length=5, max_length=30000)
     standards: str = Field(default="", max_length=100000)
     executor: str = Field(default="python", pattern="^(python|node|java)$")
-    profile: str = Field(default="standard", pattern="^(standard|light|patch)$")
+    profile: str = Field(default="standard", pattern="^(adaptive|standard|light|patch)$")
     delivery_mode: Literal["auto", "required", "code"] = "auto"
     delivery_entry: str = Field(default="", max_length=500)
     allow_public_search: bool = False
@@ -165,6 +165,8 @@ def entry_program(root, project, args):
         if not safe_path(root, dependency).is_file():
             raise DomainError("缺少执行依赖文件：" + dependency)
     relative = os.path.relpath(entry, cwd).replace(os.sep, "/")
+    if args and args[0].replace("\\", "/").removeprefix("./") == project["delivery_entry"]:
+        args = args[1:]
     return [project["executor"], "./" + relative, *args]
 
 

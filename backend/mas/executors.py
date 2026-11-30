@@ -308,6 +308,7 @@ async def execute(
     program=None,
     protect_workspace=False,
     permitted_outputs=(),
+    allow_unlisted_results=True,
     working_directory="",
     on_spawn=None,
 ):
@@ -463,7 +464,7 @@ async def execute(
                 path
                 for path in before.keys() | after.keys()
                 if before.get(path) != after.get(path)
-                and not (path.startswith("results/") and path not in before)
+                and not (allow_unlisted_results and path.startswith("results/") and path not in before)
             )
         if code or integrity_changes:
             break

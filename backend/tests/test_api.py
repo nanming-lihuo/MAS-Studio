@@ -1794,7 +1794,11 @@ def test_model_presentation_and_node_accounting_distinguish_usage(client):
                 }
             ),
             "usage_known": True,
-            "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+            "usage": {
+                "input_tokens": 100, "output_tokens": 50, "total_tokens": 150,
+                "input_tokens_details": {"cached_tokens": 35},
+                "output_tokens_details": {"reasoning_tokens": 20},
+            },
         },
         parent_id=run["id"],
     )
@@ -1817,6 +1821,7 @@ def test_model_presentation_and_node_accounting_distinguish_usage(client):
         m["elapsed_seconds"],
     ) == (150, 800, 1, 60)
     assert result["telemetry"]["budget_tokens"] == 950
+    assert (m["cached_input_tokens"], m["reasoning_tokens"]) == (35, 20)
     shown = (
         client.get(f"/api/calls/{call['id']}/presentation").raise_for_status().json()
     )
