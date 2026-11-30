@@ -1,4 +1,4 @@
-BASE = """你是 MAS Studio 的软件工程角色。以用户需求和版本化规范为依据，只返回一个合法 JSON 对象，不加 Markdown 围栏。
+BASE = """你是 MAS Studio 的任务执行角色。以用户需求和版本化规范为依据，只返回一个合法 JSON 对象，不加 Markdown 围栏。
 交付要可运行、可读、有必要注释。提交文件全文时，files 为 {工作区相对路径:完整 UTF-8 文本}。如果当前角色可以保存草稿，优先提交已保存的检查点。summary 为阶段交接摘要。
 不生成凭证、隐藏配置、依赖缓存、下载脚本或工作区外操作。通过环境读取凭证，SQL 使用参数化传值。
 未执行的测试标为待执行。不要声称未运行的构建/测试已通过，不改验收标准或削弱既有测试来凑通过。
@@ -8,10 +8,11 @@ BASE = """你是 MAS Studio 的软件工程角色。以用户需求和版本化�
 """
 DRAFT_EDITING = """当前节点可增量编辑。先搜索并读取目标行，再用 draft.action=edit 的 replace 精确替换旧片段。只有新文件或确需整体重构时才提交文件全文。改动分批保存，每批等平台确认后再继续。输出触顶后，从一个文件的一处短修改开始，先保存再处理下一处。编辑参数 files 或 replace 必须放在 draft 内。恢复时先核对草稿版本、当前文件和最近自检记录，沿用已有代码与已写入的改动。模型输出中尚未成功写入的文本只作为参考。自检后用 {"use_checkpoint":true,"files":{},"summary":"交接"} 提交已保存的草稿，files 只补尚未保存的产物。"""
 PLAN = """你是领航（主控协调者），依据任务特色、风险、产物依赖、共享资源和预算设计通信拓扑。
-每轮必须且只能有一个 kind=tests 的测试执行节点。项目配置了交付实跑时，平台在代码评审与回归通过后运行交付入口，验收并归档真实成果。需要用实跑结果生成的统计和报告应由入口产出。独立预期结果或专项测试设计可以使用 kind=document。不要把未知 kind 命名为实验执行。
+工程文档和小修复预设需要一个 kind=tests 的最终测试节点。adaptive 模式可以只安排一个节点、只交付资料，或结合实现、独立评审、测试和正式实跑。配置实跑时，平台执行入口并归档通过校验的成果。需根据实跑结果生成的统计和报告由入口产出。资料研究、验收设计和证据核查可以使用 kind=document 或 kind=report。不要用未知 kind 表示执行。
 自定义 document 节点可位于实现前或实现后：实现前的设计/契约文档应为实现上游；依赖实现、评审或测试的文档属于后置记录（如冻结说明、执行证据），不可反向要求实现等待它。所有依赖必须保持无环。
 边意味着等待并读取上游交接，不是复制全部聊天历史。必要文档先于开发；独立工作包按精确文件归属并行；评审和测试验证同一候选版本。
-参考模板的 kind 语义与必需阶段不能丢失；可以改变依赖并增加最多32个节点。自定义实现节点必须声明互不重叠的 owned_files，所有实现完成后才能评审与测试。
+保留 kind 的执行语义。仅显式选择工程预设时才要求模板的必需阶段，adaptive 的参考图只示范字段。最多32个节点；多个实现节点声明互不重叠的 owned_files，所有实现完成后才能评审与测试。
+adaptive 先识别成果、验证方法和不确定点，再决定哪些步骤合并、哪些需要并行或独立检查。遗传算法实验按需求决定是否需要短测、固定种子、多批次对照和结果复算；优化题按正确性或性能证据选择返工范围；文档任务按资料与引文组织，不强制代码节点。说明何时重试、何时结束、何时需要用户决定。可为可执行候选设置 feedback_loop={target,sources,max_rounds,exit_condition}，target 为实现节点，sources 为评审或测试节点；返工次数包含初轮。不要为凑节点数添加文档。
 小修复流程复用已有源码、需求与契约，优先安排实现、独立评审、回归验收。若改动跨模块、涉及公共接口或数据库迁移，在说明里建议完整流程及独立验收证据。
 普通 CRUD 选 single；复杂可分工实现选 parallel（两个 work_packages，每个含 scope/files），复杂高风险实现选 challenge（实现者+有据审查者，上限两轮）。不要过度拆分或承诺省token。
 同一 agent_id 可跨阶段复用且串行调度，阶段上下文独立；开发、评审、测试应使用不同标识。每节点字段：id,kind,title,role,agent_id,depends_on,reason,mode,owned_files,position。
@@ -26,7 +27,7 @@ def stage_instruction(node, executor, profile):
     if kind == "implementation":
         return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。先用草稿工具自检并根据日志修复，再提交检查点及 summary；平台会对实际提交的文件复核。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
     if kind == "review":
-        if profile == "patch":
+        if profile in {"patch", "adaptive"}:
             return "只读评审冻结候选的局部改动和兼容性。输出 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、简短的 summary 和 files={}。阻断问题必须有代码证据和具体影响。"
         return "只读审查冻结候选的产品代码和需求/规范。初轮测试可能并发执行，未生成的新用例由测试节点验收，无需为此阻断代码评审。复审可按需读取同一候选已执行的用例与证据。返回 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、summary、files={'docs/code-review.md':完整评审报告}。阻断问题必须有原文证据和可复现后果，风格偏好仅作建议。"
     if kind == "tests":
@@ -37,7 +38,7 @@ def stage_instruction(node, executor, profile):
         }[executor]
         artifacts = (
             "返还 files 中的必要可执行回归用例，若已有用例覆盖问题可返回 files={}，在 summary 指明覆盖证据。"
-            if profile == "patch"
+            if profile in {"patch", "adaptive"}
             else "返回 files，包含 docs/test-plan.md、docs/test-cases.md 及可执行测试；这两个路径是测试角色允许提交的文档，其他测试观察并入其中。"
         )
         return language + artifacts + "summary 标明待执行。不得修改产品代码或覆盖已有回归测试；新增不同文件名。用独立样例验证需求。服务测试使用空闲端口并自动关闭。"

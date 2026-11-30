@@ -807,7 +807,10 @@ async def start_run(id: str, body: RunInput):
     if d["profile"] == "patch" and not file_entries(root / "workspace"):
         raise DomainError("小修复流程需要先导入已有源码或继承已交付版本")
     binding, run_graph = run_bindings(d, g["graph"])
-    await preflight(d["executor"], d["execution_mode"])
+    if d["profile"] != "adaptive" or d.get("delivery_entry") or any(
+        node["kind"] in {"implementation", "tests"} for node in run_graph["nodes"]
+    ):
+        await preflight(d["executor"], d["execution_mode"])
     if g["graph"].get("uses_database"):
         if d["execution_mode"] != "trusted_local":
             raise DomainError("MySQL 任务当前需要明确授权的可信本地执行模式")
@@ -1038,6 +1041,33 @@ async def control(id: str, body: dict):
     if run["data"].get("archived_at"):
         raise DomainError("请先将此运行恢复到运行列表", 409)
     action = body.get("action")
+    if action == "repair_delivery":
+        data = run["data"]
+        instruction = str(body.get("instruction") or "").strip()[:10000]
+        repair_round = data.get("sealed_round", data.get("round", 1)) + 1
+        if (
+            body.get("confirm") is not True or not instruction
+            or data.get("status") not in {"delivery_pending", "waiting_provider", "needs_input", "failed", "limit_reached"}
+            or not data.get("candidate_version")
+            or not data.get("delivery_check") or data["delivery_check"].get("passed")
+        ):
+            raise DomainError("请填写并确认此冻结候选的交付修复要求", 409)
+        if repair_round > data["budget"]["max_rounds"]:
+            raise DomainError("已达到总返工轮次上限，请先在运行预算中追加轮次", 409)
+        result = store.queue_run_job(id, {
+            "repair_delivery_pending": True,
+            "repair_delivery_until_round": repair_round,
+            "repair_delivery_confirmed_scope": body.get("use_confirmed_fix_scope") is True,
+            "repair_delivery_config": data.get("delivery_supplement") or data.get("repair_delivery_config"),
+            "delivery_supplement": None,
+            **({"development_only": True} if body.get("pause_before_delivery") is True else {}),
+            "instruction": instruction,
+            "input_revision": data.get("input_revision", 0) + 1,
+            "message": "从冻结候选继续修复交付问题",
+        }, expected_version=run["version"])
+        store.event(id, "run.delivery_repair_queued", {"message": "已确认交付修复，保留原候选和实跑证据"})
+        startup_worker()
+        return result
     if action == "correct_tests":
         instruction = str(body.get("instruction") or "").strip()
         if body.get("confirm") is not True or not 1 <= len(instruction) <= 10000:

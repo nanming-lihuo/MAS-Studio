@@ -164,7 +164,7 @@ function fields(args: any, prefix = ""): any[] {
               : value === ""
                 ? "沿用默认"
                 : key === "delivery_mode" ? ({ auto: "按需求判断", code: "仅验收代码", required: "必须实跑" } as Record<string, string>)[String(value)]
-                : key === "profile" ? ({ light: "轻量", standard: "完整工程文档", patch: "小修复" } as Record<string, string>)[String(value)]
+                : key === "profile" ? ({ adaptive: "按任务规划", light: "轻量", standard: "完整工程文档", patch: "小修复" } as Record<string, string>)[String(value)]
                 : key === "execution_mode" ? (value === "trusted_local" ? "可信本地" : "隔离环境")
                 : key === "public_search_permission" ? ({ allow: "允许", deny: "禁止", ask: "每次询问" } as Record<string, string>)[String(value)]
                 : String(value ?? "未设置"),

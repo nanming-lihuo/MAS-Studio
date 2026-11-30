@@ -108,6 +108,7 @@ class Runner:
             **self.project,
             "data": {
                 **self.run["data"].get("project_snapshot", self.project["data"]),
+                **(self.run["data"].get("repair_delivery_config") or {}),
                 **(self.run["data"].get("delivery_supplement") or {}),
             },
         }
@@ -185,6 +186,18 @@ class Runner:
             if data.get("verification_pending"):
                 await self.verify_candidate()
                 return
+            if data.get("repair_delivery_pending"):
+                repair_round = data.get("sealed_round", data.get("round", 1)) + 1
+                for record in self.records():
+                    node = record["data"]
+                    if node["stage_id"] not in {f"replan_{repair_round}", f"fix_{repair_round}"}:
+                        continue
+                    self.store.patch(record["id"], {
+                        "status": "pending", "error": "", "interrupt_requested": False,
+                        "session_id": None,
+                        "definition": {**node["definition"], "fresh_rework_context": True},
+                    })
+                self.update(repair_delivery_pending=False)
             graph = data["graph"]
             ordered = validate(graph, self.project["data"]["profile"])
             if graph.get("uses_database"):
@@ -277,7 +290,7 @@ class Runner:
                 }
                 writers = [n for n in ordered if n["kind"] == "implementation"]
                 if (
-                    writers
+                    (writers or self.project["data"]["profile"] == "adaptive")
                     and all(n["id"] in completed for n in writers)
                     and not data.get("candidate_version")
                 ):
@@ -681,7 +694,7 @@ class Runner:
             )
         return resources
 
-    async def model(self, record, system, prompt):
+    async def model(self, record, system, prompt, *, handoff_only=False):
         definition = record["data"]["definition"]
         data = self.data()
         replan = (
@@ -836,7 +849,7 @@ class Runner:
         if rework_evidence and (state.get("rework_of") or record["data"].get("round", 1) > 1):
             session.qa_feedback(
                 f"【第 {record['data'].get('round', 2)} 轮质检打回反馈】\n"
-                "上一轮交付的代码在代码评审与回归测试中未通过，具体缺陷与失败证据如下：\n"
+                "上一轮有验收项未通过，具体缺陷与失败证据如下：\n"
                 + rework_evidence
                 + "\n\n请结合你编写代码的既有上下文与已保存的代码草稿，定位问题原因并针对性修复。"
                 "原则：优先使用 draft.action=edit 的 replace 进行局部精准打补丁，不要全量重写现有文件；保持既有公共接口与测试通过；自检通过后提交。",
@@ -901,9 +914,13 @@ class Runner:
             output_tokens = binding.get("output_tokens", default_output)
             if replan:
                 output_tokens = min(output_tokens or 8192, 8192)
+            elif definition.get("fresh_rework_context"):
+                output_tokens = min(output_tokens or 32768, 32768)
+            if handoff_only:
+                output_tokens = min(output_tokens or 2048, 2048)
             output_reserve = output_tokens or default_output
             history = None
-            if not compress and page_batch is None:
+            if not compress and page_batch is None and not handoff_only:
                 import base64
 
                 refs = []
@@ -932,12 +949,11 @@ class Runner:
                 session.attach_images(refs)
                 projection = await session.project(
                     compact_history,
-                    (
+                    min(32000, (
                         context_tokens - output_reserve
-                        if context_tokens
-                        and context_tokens > output_reserve
-                        else context_tokens
-                    ),
+                        if context_tokens and context_tokens > output_reserve
+                        else context_tokens or 32000
+                    )),
                 )
                 if not projection or projection[-1]["role"] != "user":
                     session.append("user", message, kind="continuation")
@@ -1071,7 +1087,7 @@ class Runner:
             def record_read_footer_repair():
                 self.event(
                     "output.format_repaired",
-                    "已移除只读请求末尾重复的 directions 说明，原始输出已保留",
+                    "已提取只读请求，附加说明保留在原始模型输出中",
                     record["id"],
                     call_id=response["call_id"],
                 )
@@ -1079,6 +1095,7 @@ class Runner:
             try:
                 return json_output(
                     response["text"],
+                    allow_fenced_object=True,
                     on_read_footer=(
                         record_read_footer_repair
                         if not compress and page_batch is None
@@ -1098,7 +1115,7 @@ class Runner:
                 if not compress and page_batch is None:
                     session.append(
                         "assistant",
-                        response["text"],
+                        "该响应无法解析。供应商原文保留于调用记录 " + response["call_id"],
                         kind="invalid_response",
                         call_id=response["call_id"],
                     )
@@ -1486,37 +1503,46 @@ class Runner:
                 prepared, ensure_ascii=False
             )
         _, _, context_tokens = model_settings(data)
-        value = await resources.complete(
-            call,
-            prompt,
-            record_read,
-            self.providers.secrets(),
-            char_budget=data["budget"].get("max_resource_chars", 48000),
-            rounds=(
-                min(data["budget"].get("max_resource_rounds", 4), 2)
-                if replan
-                else data["budget"].get("max_node_steps", 10)
-                if draft
-                else data["budget"].get("max_resource_rounds", 4)
-            ),
-            on_unread=record_unread,
-            on_check=check_candidate if can_check else None,
-            on_draft=draft.tool if draft else None,
-            read_rounds=data["budget"].get("max_resource_rounds", 4),
-            tool_execution=ToolRuntime(
-                self, record, resources, authorize_tools, session=session
-            ),
-            session=session,
-            compact=compact_history,
-            context_tokens=context_tokens,
-            page_images=page_images,
-            visual_skill_only=data.get("document_visuals_via_skill", False),
-            on_document_pages=prepare_document_pages,
-            on_job_log=job_log if jobs else None,
-            on_budget_notice=set_budget_notice,
-            allow_unread_repair_plan=replan,
-            on_web_search=(lookup_public if web_permission != "deny" else None),
-        )
+        budget = data["budget"]
+        node_steps = budget.get("max_node_steps", 10)
+        settled_steps = len(self.store.get(record["id"])["data"].get("tool_steps", []))
+        resource_rounds = budget.get("max_resource_rounds", 4)
+        step_limit = min(resource_rounds, 2) if replan else node_steps if draft else resource_rounds
+        if handoff_only:
+            value = await call(prompt)
+            if set(value) - {"summary", "files", "use_checkpoint"} or (
+                value.get("use_checkpoint") is not True
+                or value.get("files") != {}
+                or not isinstance(value.get("summary"), str)
+                or not value["summary"].strip()
+            ):
+                raise ModelOutputError("检查点交接须返回 use_checkpoint=true、空 files 和简短 summary；原始输出已保留")
+        else:
+            value = await resources.complete(
+                call,
+                prompt,
+                record_read,
+                self.providers.secrets(),
+                char_budget=budget.get("max_resource_chars", 48000),
+                rounds=max(0, step_limit - settled_steps),
+                on_unread=record_unread,
+                on_check=check_candidate if can_check else None,
+                on_draft=draft.tool if draft else None,
+                read_rounds=resource_rounds,
+                tool_execution=ToolRuntime(
+                    self, record, resources, authorize_tools, session=session
+                ),
+                session=session,
+                compact=compact_history,
+                context_tokens=context_tokens,
+                page_images=page_images,
+                visual_skill_only=data.get("document_visuals_via_skill", False),
+                on_document_pages=prepare_document_pages,
+                on_job_log=job_log if jobs else None,
+                on_budget_notice=set_budget_notice,
+                allow_unread_repair_plan=replan,
+                on_web_search=(lookup_public if web_permission != "deny" else None),
+            )
         if isinstance(request := value.get("decision_request"), dict):
             refs = request.get("source_refs")
             allowed = refs[:8] if isinstance(refs, list) else []
@@ -1592,6 +1618,9 @@ class Runner:
             node["kind"] == "implementation" for node in self.data()["graph"]["nodes"]
         ) == 1
         base = {"files": files, "delete_files": deletions}
+        short = [{**base, "action": "short"}] if (
+            assembled and config_for(self.project["data"]).short_args is not None
+        ) else []
         if assembled:
             has_tests = (
                 any((self.work / "tests").glob("test*.py"))
@@ -1610,9 +1639,9 @@ class Runner:
                     except (ValueError, AttributeError, TypeError):
                         raise DomainError("package.json 必须是有效的 JSON 配置") from None
             if has_tests:
-                return [{**base, "action": "regression"}]
-        if assembled and config_for(self.project["data"]).short_args is not None:
-            return [{**base, "action": "short"}]
+                return [{**base, "action": "regression"}, *short]
+        if short:
+            return short
         if executor == "java":
             if assembled and any(Path(path).suffix.lower() == ".java" for path in files):
                 return [{**base, "action": "regression"}]
@@ -2053,13 +2082,16 @@ class Runner:
                     )
                 response_attempts = 3 if kind == "implementation" else 2
                 format_retry_used = False
+                handoff_prompt = ""
                 for response_attempt in range(response_attempts):
                     try:
                         value = (
                             await self.team(record, prompt)
                             if definition.get("mode", "single") != "single"
-                            else await self.model(record, BASE, prompt)
+                            else await self.model(record, BASE, handoff_prompt, handoff_only=True)
+                            if handoff_prompt else await self.model(record, BASE, prompt)
                         )
+                        handoff_prompt = ""
                         if value.get("status") == "needs_input":
                             raise NodeDecision(
                                 value, definition["title"], self.providers.secrets()
@@ -2122,6 +2154,14 @@ class Runner:
                         ):
                             raise
                         format_retry_used = True
+                        if isinstance(e, ModelOutputError) and kind == "implementation" and definition.get("mode", "single") == "single":
+                            checkpoint = NodeDraft(self, record, Resources())
+                            if checkpoint.files:
+                                handoff_prompt = (
+                                    "仅提交平台已保存的检查点。返回 {\"use_checkpoint\":true,\"files\":{},\"summary\":\"简短交接\"}。"
+                                    "平台会重新自检。不要请求工具或声称未经验证的结果。已保存文件："
+                                    + json.dumps(list(checkpoint.files)[:20], ensure_ascii=False)
+                                )
                         self.event(
                             "output.retry",
                             "阶段交付校验失败，仅纠正一次：" + str(e),
@@ -2133,7 +2173,7 @@ class Runner:
                             else "请纠正输出结构并提交当前阶段需要的 files 和 summary。"
                         )
                         if (
-                            kind == "tests" and self.project["data"]["profile"] != "patch"
+                            kind == "tests" and self.project["data"]["profile"] in {"standard", "light"}
                         ):
                             retry_advice += (
                                 "测试说明只能写 docs/test-plan.md 或 docs/test-cases.md，"
@@ -2489,16 +2529,16 @@ class Runner:
                     raise DomainError("禁止覆盖既有回归测试，请新增用例文件")
             elif not (path.startswith("docs/") or path.startswith("assets/")):
                 raise DomainError("评审/文档角色只写文档和图形资源")
-        patch_profile = self.project["data"].get("profile") == "patch"
+        concise_profile = self.project["data"].get("profile") in {"patch", "adaptive"}
         if (
             kind == "tests"
-            and not patch_profile
+            and not concise_profile
             and not {"docs/test-plan.md", "docs/test-cases.md"} <= files.keys()
         ):
             raise DomainError("测试交付缺少计划或用例说明")
         if (
             kind not in {"implementation", "tests"}
-            and not (patch_profile and kind == "review")
+            and not (concise_profile and kind == "review")
             and not any(
                 p.startswith("docs/") and Path(p).suffix in {".md", ".html", ".txt"}
                 for p in files
@@ -2527,7 +2567,7 @@ class Runner:
         summary_only = (
             files == {}
             and definition.get("kind") in {"review", "tests"}
-            and self.project["data"].get("profile") == "patch"
+            and self.project["data"].get("profile") in {"patch", "adaptive"}
         )
         if not summary_only and (files != {} or not deletions):
             validate_files(files)
@@ -2628,6 +2668,14 @@ class Runner:
     async def repair(self):
         data = self.data()
         graph = data["graph"]
+        adaptive = self.project["data"]["profile"] == "adaptive"
+        loop = graph.get("feedback_loop") or {}
+        delivery_repair_round = data.get("repair_delivery_until_round")
+        max_rounds = data["budget"]["max_rounds"]
+        if adaptive:
+            max_rounds = min(max_rounds, max(loop.get("max_rounds", 1), delivery_repair_round or 1))
+        if delivery_repair_round:
+            max_rounds = min(max_rounds, delivery_repair_round)
         reviews = [
             r
             for r in self.records()
@@ -2640,7 +2688,7 @@ class Runner:
             for r in self.records()
             if r["data"]["round"] == 1 and r["data"]["definition"]["kind"] == "tests"
         ]
-        for round in range(1, data["budget"]["max_rounds"] + 1):
+        for round in range(1, max_rounds + 1):
             if round > 1:
                 if round == data.get("sealed_round", 1) + 1:
                     verified = next(
@@ -2691,6 +2739,21 @@ class Runner:
                 observed = run_evidence(self.project, self.store.get(self.id), tests)
                 test_log = observed["test_log"]
                 delivery_check = self.data().get("delivery_check") or {}
+                if adaptive and loop and not data.get("repair_delivery_until_round") and not (
+                    any(
+                        r["data"]["definition"].get("feedback_source", r["data"]["stage_id"]) in loop["sources"]
+                        and r["data"].get("verdict") != "pass"
+                        for r in reviews
+                    )
+                    or any(
+                        r["data"]["definition"].get("feedback_source", r["data"]["stage_id"]) in loop["sources"]
+                        and not (r["data"].get("test_result") or {}).get("passed")
+                        for r in tests
+                    )
+                    or delivery_check.get("passed") is False
+                ):
+                    self.update(status="needs_input", message="未通过项不在已确认的自动返工范围内，请核对验收证据")
+                    return
                 regression_log = ""
                 if observed["supplemental_checks"]:
                     evidence += "\n同一冻结候选的独立补测记录：\n" + json.dumps(
@@ -2719,9 +2782,9 @@ class Runner:
                         excerpt = safe_path(root_for(self.project), path).read_text(
                             encoding="utf-8", errors="replace"
                         )
-                        if len(excerpt) > 12000:
+                        if len(excerpt) > 3000:
                             excerpt = (
-                                excerpt[:4000] + "\n[中间日志省略]\n" + excerpt[-8000:]
+                                excerpt[:700] + "\n[中间日志省略]\n" + excerpt[-2300:]
                             )
                         excerpt = redact(excerpt, self.providers.secrets())
                         if label == "真实测试日志":
@@ -2765,8 +2828,13 @@ class Runner:
                     if guidance:
                         prompt += "\n用户追加的说明：\n" + guidance + "\n"
                     decision = None
+                    if round == delivery_repair_round and data.get("repair_delivery_confirmed_scope"):
+                        decision = {
+                            "action": "repair_code", "reason": "已确认按追加指令修复本次交付缺陷",
+                            "focus": guidance, "mode": "single",
+                        }
                     if (
-                        not clarified
+                        not decision and not clarified
                         and not plan.get("decision")
                         and not plan.get("interrupted_tool_step")
                         and not plan.get("pending_tool_step")
@@ -2805,7 +2873,7 @@ class Runner:
                         self.store.patch(
                             plan_node["id"],
                             {
-                                "status": "failed",
+                                "status": "waiting_provider" if isinstance(error, ProviderFailure) else "failed",
                                 "error": str(error),
                                 "ended_at": now(),
                             },
@@ -2848,6 +2916,7 @@ class Runner:
                         r
                         for r in self.records()
                         if r["data"]["definition"]["kind"] == "implementation"
+                        and (not adaptive or not loop or r["data"]["stage_id"] == loop.get("target"))
                         and not r["data"].get("member_of")
                     ),
                     None,
@@ -2857,15 +2926,28 @@ class Runner:
                     if original_impl
                     else "fixer"
                 )
-                original_session_id = (
-                    original_impl["data"].get("session_id") if original_impl else None
-                )
+                if adaptive and not original_impl:
+                    self.update(status="needs_input", message="当前拓扑没有可修复执行入口的节点，请由领航提出调整并确认")
+                    return
                 original_owned = (
                     original_impl["data"].get("owned_files", [])
                     if original_impl
                     else []
                 )
-                fix_evidence = evidence
+                fix_evidence = (
+                    "当前冻结候选 " + str(self.data().get("candidate_version"))
+                    + "。领航定位：" + str(decision.get("reason", ""))[:1800]
+                    + "\n本轮修复范围：" + str(decision.get("focus", ""))[:1800]
+                    + "\n原始评审和实跑日志按证据引用读取。"
+                )
+                if regression_log and not (observed["tests"] or {}).get("passed"):
+                    fix_evidence += "\n当前失败的回归日志片段：\n" + regression_log
+                if delivery_check and not delivery_check.get("passed"):
+                    fix_evidence += "\n交付阻断：" + json.dumps({
+                        key: delivery_check[key] for key in (
+                            "error", "missing", "unexpected_outputs", "path_suggestions", "log"
+                        ) if key in delivery_check
+                    }, ensure_ascii=False)[:4800]
                 if guidance := data.get("instruction"):
                     fix_evidence += "\n用户本次追加指令：\n" + guidance
                 fix = {
@@ -2884,13 +2966,16 @@ class Runner:
                     ),
                     "fix_evidence": fix_evidence,
                     "rework_of": original_impl["id"] if original_impl else None,
-                    "session_id": original_session_id,
+                    "fresh_rework_context": True,
                     "draft_from_frozen_candidate": True,
                     "owned_files": original_owned,
                     "removable_outputs": delivery_check.get("candidate_conflicts", []),
                 }
                 if not review_only:
                     f = self.ensure_node(fix, round)
+                    if f["data"]["status"] == "pending" and f["data"]["definition"].get("fresh_rework_context"):
+                        self.store.patch(f["id"], {"definition": {**f["data"]["definition"], "fix_evidence": fix_evidence}})
+                        f = self.store.get(f["id"])
                     if not await self.repair_stage(f):
                         return
                     if self.data().get("sealed_round", 1) < round:
@@ -2913,6 +2998,7 @@ class Runner:
                             [definition["id"]] if review_only else [fix["id"]]
                         ),
                         "fix_evidence": evidence if review_only else "",
+                        "feedback_source": r["data"]["definition"].get("feedback_source", r["data"]["stage_id"]),
                         "review_sources": review_sources if review_only else [],
                     }
                     item = self.ensure_node(d, round)
@@ -2923,7 +3009,9 @@ class Runner:
                 if review_only:
                     self.update(round=round)
                     if (
-                        reviews
+                        (not delivery_repair_round or round >= delivery_repair_round)
+                        and reviews
+                        and tests
                         and all(
                             r["data"].get("verdict") == "pass"
                             and r["data"].get("code_version")
@@ -2937,34 +3025,39 @@ class Runner:
                         if await self.deliver() or self.delivery_waiting_for_input():
                             return
                     continue
-                test_node = next(
+                test_node = next((
                     r
                     for r in reversed(tests)
                     if not r["data"]["stage_id"].startswith("verification_")
-                )
-                d = {
-                    **test_node["data"]["definition"],
-                    "id": f"retest_{round}",
-                    "depends_on": [fix["id"]],
-                }
-                t = self.ensure_node(d, round)
-                if not await self.repair_stage(t, retest=True):
-                    return
-                tests = [self.store.get(t["id"])]
+                ), None)
+                if test_node:
+                    d = {
+                        **test_node["data"]["definition"],
+                        "id": f"retest_{round}",
+                        "depends_on": [fix["id"]],
+                        "feedback_source": test_node["data"]["definition"].get("feedback_source", test_node["data"]["stage_id"]),
+                    }
+                    t = self.ensure_node(d, round)
+                    if not await self.repair_stage(t, retest=True):
+                        return
+                    tests = [self.store.get(t["id"])]
                 self.update(round=round)
             if (
-                reviews
-                and tests
+                (not delivery_repair_round or round >= delivery_repair_round)
+                and (adaptive or (reviews and tests))
                 and all(
                     r["data"].get("verdict") == "pass"
                     and r["data"].get("code_version")
                     == self.data()["candidate_version"]
                     for r in reviews
                 )
-                and tests[-1]["data"].get("test_result", {}).get("passed")
-                and tests[-1]["data"].get("code_version")
-                == self.data()["candidate_version"]
+                and (not tests or (
+                    tests[-1]["data"].get("test_result", {}).get("passed")
+                    and tests[-1]["data"].get("code_version") == self.data()["candidate_version"]
+                ))
             ):
+                if adaptive:
+                    self.update(adaptive_accepted_candidate=self.data()["candidate_version"])
                 if await self.deliver() or self.delivery_waiting_for_input():
                     return
         self.update(
@@ -3148,7 +3241,9 @@ class Runner:
         ):
             self.update(
                 status="delivery_pending",
-                message="代码评审和测试已通过，等待确认交付实跑",
+                message=("已完成拓扑内的验收，等待确认交付实跑"
+                         if self.project["data"]["profile"] == "adaptive"
+                         else "代码评审和测试已通过，等待确认交付实跑"),
             )
             self.event("run.delivery_pending", "冻结候选已通过代码验收，实跑成果待生成")
             return False
@@ -3223,7 +3318,9 @@ class Runner:
             status="passed",
             delivery_snapshot_id=snapshot_id,
             delivery_snapshot_sha256=snapshot_hash,
-            message="当前候选版本通过全部评审和真实测试",
+            message=("已通过确认拓扑中的验收并交付"
+                     if self.project["data"]["profile"] == "adaptive"
+                     else "当前候选版本通过全部评审和真实测试"),
             finished_at=now(),
         )
         self.event("run.passed", "新版本已交付，旧版本与验收记录保留", version=version)
@@ -3310,7 +3407,7 @@ class Runner:
             lines.append("请在运行记录中确认冻结候选的实跑入口和必交产物。")
         elif not self.project["data"].get("delivery_entry"):
             lines.append(
-                "此运行采用代码测试验收。需要实跑并生成数据的项目可以配置交付入口和必交产物。"
+                "此运行按确认拓扑验收。需要实跑并生成数据的项目可以配置交付入口和必交产物。"
             )
         if data["status"] == "needs_input":
             lines.append(

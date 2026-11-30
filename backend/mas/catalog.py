@@ -189,16 +189,21 @@ def delivery_state(project, run, evidence):
     data = run["data"]
     config = {
         **data.get("project_snapshot", project["data"]),
+        **(data.get("repair_delivery_config") or {}),
         **(data.get("delivery_supplement") or {}),
     }
     check = data.get("delivery_check") or {}
     graph = data.get("graph") or {}
-    tested = bool(
-        data.get("candidate_version")
-        and evidence.get("review_count", 0) >= max(1, sum(node.get("kind") == "review" for node in graph.get("nodes", [])))
-        and evidence.get("review") == "pass"
-        and (evidence.get("tests") or {}).get("passed")
-    )
+    version = data.get("candidate_version")
+    if config.get("profile") == "adaptive":
+        tested = bool(version and data.get("adaptive_accepted_candidate") == version)
+    else:
+        reviews = sum(node.get("kind") == "review" for node in graph.get("nodes", []))
+        tested = bool(
+            version and evidence.get("review_count", 0) >= max(1, reviews)
+            and evidence.get("review") == "pass"
+            and (evidence.get("tests") or {}).get("passed")
+        )
     passed = bool(
         check.get("passed")
         and check.get("code_version") == data.get("candidate_version")

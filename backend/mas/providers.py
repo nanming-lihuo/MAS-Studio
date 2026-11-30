@@ -733,12 +733,34 @@ def json_output(
     on_extra_closing_brace=None,
     on_read_footer=None,
     allow_extra_data=False,
+    allow_fenced_object=False,
 ):
     clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    if allow_fenced_object:
+        blocks = re.findall(r"(?m)^```json[ \t]*\r?\n([\s\S]*?)^```[ \t]*$", text)
+        if len(blocks) == 1 and text.count("```") == 2:
+            clean = blocks[0].strip()
     try:
         value = json.loads(clean)
     except json.JSONDecodeError as error:
         suffix = clean[error.pos :].strip()
+        if on_read_footer and error.msg == "Extra data" and suffix.startswith("{"):
+            try:
+                prefix = json.loads(clean[:error.pos])
+                trailing = json.loads(suffix)
+            except json.JSONDecodeError:
+                prefix = trailing = None
+            if (
+                isinstance(prefix, dict) and set(prefix) == {"read"}
+                and isinstance(prefix["read"], list) and prefix["read"]
+                and isinstance(trailing, dict) and trailing.get("status") == "needs_input"
+                and not set(trailing) - {"status", "decision_request", "files", "summary", "required_unread"}
+                and trailing.get("files", {}) == {}
+                and isinstance(trailing.get("decision_request"), dict)
+                and not trailing["decision_request"].get("permission")
+            ):
+                on_read_footer()
+                return prefix
         if on_read_footer and re.fullmatch(
             r'directions\s*=\s*\{\s*"action"\s*:\s*"read"\s*\}', suffix
         ):

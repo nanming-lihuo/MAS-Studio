@@ -21,7 +21,7 @@ from .executors import (
 )
 from .store import now
 from .config import DomainError
-from .files import IGNORE, TEXT_EXTS, copy_text, root_for
+from .files import IGNORE, TEXT_EXTS, copy_text, file_entries, root_for
 from .git_objects import manifest
 from .security import digest, redact, safe_path
 from .run_config import ExperimentBatch, config_for, entry_program
@@ -320,6 +320,7 @@ async def run_batches(
                     program=argv,
                     protect_workspace=True,
                     permitted_outputs=batch.outputs,
+                    allow_unlisted_results=explicit,
                     working_directory=config.cwd,
                     on_spawn=record_process,
                 ),
@@ -327,9 +328,32 @@ async def run_batches(
             evidence["exit_codes"].extend(result["exit_codes"])
             job["exit_codes"] = result["exit_codes"]
             if result.get("integrity_changes"):
-                evidence["error"] = "实跑修改了候选文件：" + "、".join(
-                    result["integrity_changes"]
-                )
+                changes = result["integrity_changes"]
+                source_paths = set(file_entries(Path(data["candidate_snapshot"])))
+                modified = [path for path in changes if path in source_paths]
+                unexpected = [path for path in changes if path not in source_paths]
+                missing = [path for path in batch.outputs if not (scratch / path).is_file()]
+                evidence["missing"].extend(missing)
+                evidence["unexpected_outputs"] = unexpected
+                evidence["modified_candidate_paths"] = modified
+                def filename_key(path):
+                    name = Path(path)
+                    return ("".join(ch for ch in name.stem.casefold() if ch.isalnum()), name.suffix.casefold())
+
+                suggestions = {}
+                for expected in batch.outputs:
+                    matches = [path for path in unexpected if filename_key(path) == filename_key(expected)]
+                    if len(matches) == 1:
+                        suggestions[expected] = matches[0]
+                evidence["path_suggestions"] = suggestions
+                details = []
+                if modified:
+                    details.append("实跑修改了候选文件：" + "、".join(modified))
+                if unexpected:
+                    details.append("实跑写出了未声明的路径：" + "、".join(unexpected))
+                if missing:
+                    details.append("缺少配置中的 " + str(len(missing)) + " 项必交成果")
+                evidence["error"] = "。".join(details)
             if not result["passed"]:
                 return
             outputs = []

@@ -277,6 +277,89 @@ def build_runner(store, tmp_path, cls=FixtureRunner, *, profile="light"):
     return cls(store, r["id"], "test-worker")
 
 
+def test_adaptive_document_delivers_without_software_stages(store, tmp_path):
+    runner = build_runner(store, tmp_path, profile="adaptive")
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed"
+    [document] = runner.records()
+    assert document["data"]["stage_id"] == "deliverable"
+    assert any(path.endswith("docs/deliverable.md") for path in document["data"]["artifacts"])
+
+
+def test_submission_requires_confirmed_short_entry_even_with_regressions(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(delivery_entry="service.py", execution_config={"short_args": ["--smoke"]})
+    write_batch(runner.work, {"tests/test_service.py": "import unittest\n"})
+    implementation = next(node for node in runner.data()["graph"]["nodes"] if node["kind"] == "implementation")
+    record = runner.new_node(implementation)
+    checks = runner.implementation_checks(record, {"service.py": "print('ok')\n"}, [])
+    assert [check["action"] for check in checks] == ["regression", "short"]
+
+
+def test_adaptive_repair_routes_test_failure_to_confirmed_implementation(store, tmp_path):
+    class Optimizer(FixtureRunner):
+        def operator(self, stage):
+            return "-" if stage == "implementation" else "+"
+
+    runner = build_runner(store, tmp_path, Optimizer, profile="adaptive")
+    graph = template("patch")
+    graph["nodes"] = [node for node in graph["nodes"] if node["kind"] != "review"]
+    graph["feedback_loop"].update(sources=["tests"], max_rounds=2)
+    runner.update(graph=graph)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "passed", runner.data().get("message")
+    assert runner.latest()["tests"]["data"]["test_result"]["passed"] is False
+    assert runner.latest()["retest_2"]["data"]["test_result"]["passed"] is True
+    assert runner.latest()["fix_2"]["data"]["definition"]["fresh_rework_context"]
+
+
+def test_adaptive_experiment_reports_different_paths_and_uses_clean_argv(store, tmp_path):
+    class Experiment(FixtureRunner):
+        async def model(self, record, system, prompt):
+            return {"summary": "experiment", "files": {"experiment.py": (
+                "import sys\nfrom pathlib import Path\n"
+                "assert sys.argv[1:] == ['--mode', 'formal']\n"
+                "Path('charts').mkdir()\n"
+                "Path('charts/dixon_price.svg').write_text('<svg/>')\n"
+            )}}
+
+    runner = build_runner(store, tmp_path, Experiment, profile="adaptive")
+    graph = runner.data()["graph"]
+    graph["nodes"][0].update(kind="implementation")
+    runner.update(graph=graph)
+    runner.project["data"].update(
+        delivery_entry="experiment.py", delivery_outputs=["charts/DixonPrice.svg"],
+        execution_config={"args": ["experiment.py", "--mode", "formal"]},
+    )
+    asyncio.run(runner.run_job())
+    check = runner.data()["delivery_check"]
+    assert check["exit_codes"] == [0]
+    assert check["passed"] is False
+    assert check["outputs"] == []
+    assert check["missing"] == ["charts/DixonPrice.svg"]
+    assert check["modified_candidate_paths"] == []
+    assert check["path_suggestions"] == {"charts/DixonPrice.svg": "charts/dixon_price.svg"}
+
+
+def test_delivery_recovery_reaches_new_repair_before_waiting_to_run(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(delivery_entry="service.py", delivery_outputs=["results.csv"])
+    budget = runner.data()["budget"]
+    runner.update(budget={**budget, "max_rounds": 1})
+    asyncio.run(runner.run_job())
+    assert runner.data()["delivery_check"]["missing"] == ["results.csv"]
+    original_snapshot = runner.data()["candidate_snapshot"]
+    runner.update(
+        budget=budget, delivery_supplement=None, development_only=True,
+        repair_delivery_pending=True, repair_delivery_until_round=2,
+    )
+    asyncio.run(runner.run_job())
+    assert runner.latest()["fix_2"]["data"]["status"] == "completed"
+    assert runner.data()["status"] == "delivery_pending"
+    assert runner.data()["sealed_round"] == 2
+    assert Path(original_snapshot).is_dir()
+
+
 def test_patch_runs_real_regression_without_extra_documents(store, tmp_path):
     class PatchRunner(FixtureRunner):
         async def model(self, record, system, prompt):

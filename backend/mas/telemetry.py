@@ -31,6 +31,8 @@ def usage(calls):
         "calls": len(calls),
         "input_tokens": 0,
         "output_tokens": 0,
+        "cached_input_tokens": 0,
+        "reasoning_tokens": 0,
         "actual_tokens": 0,
         "reserved_tokens": 0,
         "unknown_calls": 0,
@@ -56,6 +58,10 @@ def usage(calls):
             result["actual_tokens"] += int(
                 u.get("total_tokens", u.get("totalTokenCount", 0)) or 0
             )
+            input_details = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
+            output_details = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
+            result["cached_input_tokens"] += int(input_details.get("cached_tokens", u.get("cachedContentTokenCount", 0)) or 0)
+            result["reasoning_tokens"] += int(output_details.get("reasoning_tokens", u.get("thoughtsTokenCount", 0)) or 0)
         else:
             result["unknown_calls"] += 1
             result["reserved_tokens"] += d.get("reservation_tokens", 0)
