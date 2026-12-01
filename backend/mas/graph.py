@@ -6,6 +6,7 @@ import json
 import re
 from .config import DomainError
 from .model_options import EFFORTS
+from .loops import validate_loops
 
 STAGES = {
     "requirements": "需求分析",
@@ -20,11 +21,66 @@ STAGES = {
 }
 LIGHT = {"requirements", "architecture", "implementation", "review", "tests"}
 PATCH = {"implementation", "review", "tests"}
-REQUIRED = {"standard": set(STAGES), "light": LIGHT, "patch": PATCH, "adaptive": set()}
-KINDS = set(STAGES) | {"document", "report"}
+DIRECT = {"implementation", "tests"}
+REQUIRED = {
+    "standard": set(STAGES),
+    "light": LIGHT,
+    "patch": PATCH,
+    "direct": DIRECT,
+    "adaptive": set(),
+}
+KINDS = set(STAGES) | {"document", "report", "artifact_review"}
 
 
 def template(profile="standard"):
+    if profile == "direct":
+        return {
+            "complexity": "simple",
+            "rationale": "准备可执行候选，经独立校核、回归与短测后，由平台实跑冻结候选并归档数据、图表和报告。",
+            "uses_database": False,
+            "engineering_standards": "以真实运行结果与必交产物为准，保留原始日志和图表数据。",
+            "feedback_loop": {
+                "target": "implementation",
+                "sources": ["review", "tests"],
+                "max_rounds": 3,
+                "exit_condition": "review_and_test_pass",
+            },
+            "nodes": [
+                {
+                    "id": "implementation",
+                    "kind": "implementation",
+                    "title": "代码与执行预检",
+                    "role": "核验现有源码、参数配置与依赖，完成必要微调并准备执行入口。",
+                    "agent_id": "executor",
+                    "depends_on": [],
+                    "mode": "single",
+                    "owned_files": [],
+                    "position": {"x": 50, "y": 110},
+                },
+                {
+                    "id": "review",
+                    "kind": "review",
+                    "title": "独立校核",
+                    "role": "核对真实计算入口、输入与随机种子、求值记录和统计来源；检查能否从原始记录复算，发现示范曲线或常量数据须指出证据。正式运行由平台在校核与测试通过后执行。",
+                    "agent_id": "reviewer",
+                    "depends_on": ["implementation"],
+                    "mode": "single",
+                    "owned_files": [],
+                    "position": {"x": 300, "y": 110},
+                },
+                {
+                    "id": "tests",
+                    "kind": "tests",
+                    "title": "回归与短测",
+                    "role": "独立编写必要的正确性与来源回归用例；平台执行回归与已配置短测，通过后再实跑正式入口。不得把测试通过称为正式实验完成。",
+                    "agent_id": "tester",
+                    "depends_on": ["implementation"],
+                    "mode": "single",
+                    "owned_files": [],
+                    "position": {"x": 550, "y": 110},
+                },
+            ],
+        }
     if profile == "adaptive":
         return {
             "complexity": "simple",
@@ -125,7 +181,7 @@ def validate(graph, profile="standard"):
     if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
         raise DomainError("拓扑需要 nodes 数组")
     nodes = graph["nodes"]
-    minimum = {"adaptive": 1, "patch": 3}.get(profile, 5)
+    minimum = {"adaptive": 1, "direct": 2, "patch": 3}.get(profile, 5)
     if not minimum <= len(nodes) <= 32:
         raise DomainError(f"阶段节点数量应在 {minimum}–32 之间")
     if any(not isinstance(n, dict) for n in nodes):
@@ -149,6 +205,8 @@ def validate(graph, profile="standard"):
         )
     writers = [n for n in nodes if n.get("kind") == "implementation"]
     for n in nodes:
+        if any(key in n for key in ("logical_stage_id", "loop_id")):
+            raise DomainError("logical_stage_id 与 loop_id 是运行实例保留字段，不能写入确认拓扑")
         for field in ("provider_id", "model", "reasoning_effort"):
             if n.get(field) is not None and not isinstance(n[field], str):
                 raise DomainError("节点模型与思考配置需要字符串")
@@ -156,6 +214,16 @@ def validate(graph, profile="standard"):
             raise DomainError("节点思考强度无效")
         if n.get("kind") not in KINDS:
             raise DomainError("不支持的执行类型")
+        if n.get("kind") == "artifact_review":
+            targets = n.get("review_of")
+            if (profile != "adaptive" or not isinstance(n.get("depends_on"), list)
+                    or not isinstance(targets, list) or not 1 <= len(targets) <= 8
+                    or any(not isinstance(target, str) or target not in by or target == n["id"] for target in targets)
+                    or len(set(targets)) != len(targets)):
+                raise DomainError("产物审阅仅用于 adaptive，review_of 须指定 1–8 个不同上游节点")
+            if any(by[target].get("kind") not in {"document", "report"}
+                   or target not in n.get("depends_on", []) or by[target].get("agent_id") == n.get("agent_id") for target in targets):
+                raise DomainError("产物审阅须直接依赖文档或报告生产者，并使用独立智能体")
         if not all(
             isinstance(n.get(k), str) and n[k].strip()
             for k in ("title", "role", "agent_id")
@@ -245,6 +313,7 @@ def validate(graph, profile="standard"):
         max_rounds = feedback_loop.get("max_rounds", 3)
         if not (isinstance(max_rounds, int) and 1 <= max_rounds <= 20):
             raise DomainError("feedback_loop 的 max_rounds 须在 1–20 之间")
+    validate_loops(graph, profile, by)
     done = set()
     ordered = []
     while len(done) < len(nodes):
@@ -272,7 +341,11 @@ def validate(graph, profile="standard"):
         or (n["kind"] == "document" and not (ancestors[n["id"]] & execution_ids))
     }
     for n in writers:
-        missing = designs - ancestors[n["id"]] if profile != "adaptive" else set()
+        missing = (
+            designs - ancestors[n["id"]]
+            if profile not in {"adaptive", "patch", "direct"}
+            else set()
+        )
         if missing:
             raise DomainError(
                 "实现节点必须等待需求、必要设计和专项契约就绪："

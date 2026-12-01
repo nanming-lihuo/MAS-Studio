@@ -87,6 +87,7 @@ class ExecutionConfig(BaseModel):
     cwd: str = Field(default="", max_length=500)
     args: list[str] = Field(default_factory=list, max_length=50)
     dependencies: list[str] = Field(default_factory=list, max_length=30)
+    evidence_directories: list[str] = Field(default_factory=list, max_length=8)
     short_args: list[str] | None = Field(default=None, max_length=50)
     batch_timeout: int = Field(default=300, ge=5, le=86400)
     max_seconds: int | None = Field(default=None, ge=1, le=604800)
@@ -96,6 +97,13 @@ class ExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_batches(self):
+        for path in self.evidence_directories:
+            if (not path or len(path) > 300 or path.startswith(("/", ".", "-"))
+                    or "\\" in path or ":" in path
+                    or any(not part or part in {".", ".."} for part in path.split("/"))):
+                raise ValueError("实验记录目录须为工作区内的明确相对目录")
+        if len({path.casefold() for path in self.evidence_directories}) != len(self.evidence_directories):
+            raise ValueError("实验记录目录重复")
         if len({batch.id for batch in self.batches}) != len(self.batches):
             raise ValueError("批次 ID 重复")
         paths = [p.casefold() for batch in self.batches for p in batch.outputs]
@@ -131,7 +139,9 @@ class ProjectInput(BaseModel):
     task: str = Field(min_length=5, max_length=30000)
     standards: str = Field(default="", max_length=100000)
     executor: str = Field(default="python", pattern="^(python|node|java)$")
-    profile: str = Field(default="standard", pattern="^(adaptive|standard|light|patch)$")
+    profile: str = Field(
+        default="adaptive", pattern="^(adaptive|standard|light|patch|direct)$"
+    )
     delivery_mode: Literal["auto", "required", "code"] = "auto"
     delivery_entry: str = Field(default="", max_length=500)
     allow_public_search: bool = False
@@ -149,6 +159,14 @@ class ProjectInput(BaseModel):
     source_directory: str = ""
     output_directory: str = ""
     version: int | None = None
+
+
+def config_identity(config):
+    value = config.model_dump()
+    # Empty newly introduced fields must not invalidate legacy batch checkpoints.
+    if not value.get("evidence_directories"):
+        value.pop("evidence_directories", None)
+    return value
 
 
 def config_for(project):
@@ -172,6 +190,8 @@ def entry_program(root, project, args):
 
 def validate_config(root, project):
     config = config_for(project)
+    for path in config.evidence_directories:
+        safe_path(root, path)
     if config.cwd:
         safe_path(root, config.cwd)
     for path in config.dependencies:

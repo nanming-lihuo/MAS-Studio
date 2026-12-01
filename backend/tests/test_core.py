@@ -63,6 +63,18 @@ def test_atomic_budget_reservations(store):
         store.reserve_call(r["id"], 1)
 
 
+def test_running_tool_budget_can_increase_past_the_project_default_cap(store):
+    run = store.create("run", {
+        "budget": {"max_node_steps": 30, "max_calls": 60, "max_tokens": 300000},
+        "calls_reserved": 4, "tokens_charged": 12000,
+    })
+    updated = amend(store, run["id"], {"max_node_steps": 38})["data"]
+    assert updated["budget"]["max_node_steps"] == 38
+    assert (updated["calls_reserved"], updated["tokens_charged"]) == (4, 12000)
+    with pytest.raises(DomainError):
+        amend(store, run["id"], {"max_node_steps": 61})
+
+
 def test_graph_contracts_and_semantic_approval():
     g = template()
     assert len(validate(g)) == 9
@@ -277,6 +289,58 @@ def build_runner(store, tmp_path, cls=FixtureRunner, *, profile="light"):
     return cls(store, r["id"], "test-worker")
 
 
+def test_review_can_read_upstream_short_report_and_delivery_failure(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    implementation = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    source = runner.ensure_node(implementation, 1)
+    report = f"runs/{runner.id}/artifacts/{source['id']}/attempt-1/docs/short.md"
+    log = f"runs/{runner.id}/artifacts/{source['id']}/attempt-1/logs/delivery-execution.txt"
+    write_batch(Path(runner.project["data"]["root"]), {report: "short proof", log: "missing SVG"})
+    store.patch(source["id"], {"status": "completed", "short_preflight_report": report, "artifacts": [log]})
+    review = runner.ensure_node({"id": "review_evidence", "kind": "review", "depends_on": [implementation["id"]]}, 1)
+    resources = runner.resources(review, runner.data())
+    assert resources.items["evidence:short-preflight"][1]() == "short proof"
+    assert resources.items["evidence:" + log][1]() == "missing SVG"
+    assert "由节点自行完成" in runner.context(review)
+
+
+@pytest.mark.parametrize("repeats_twice", [False, True])
+def test_repetitive_generation_gets_one_bounded_correction(store, tmp_path, repeats_twice):
+    from mas.providers import RepeatedOutput
+
+    class RepetitionRunner(FixtureRunner):
+        attempts = 0
+
+        async def model(self, record, system, prompt):
+            if record['data']['definition']['kind'] == 'implementation':
+                self.attempts += 1
+                if self.attempts == 1 or repeats_twice:
+                    raise RepeatedOutput('模型输出陷入闭合字符重复生成，未执行工具请求', 502)
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, RepetitionRunner)
+    asyncio.run(runner.run_job())
+    assert runner.attempts == 2
+    assert runner.data()['status'] == ('waiting_provider' if repeats_twice else 'passed')
+
+
+@pytest.mark.parametrize("status", ["blocked", "incomplete", "failed", "error"])
+def test_unfinished_model_result_cannot_publish_readme_as_completed_implementation(store, tmp_path, status):
+    class IncompleteRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return {"status": status, "summary": "尚未处理预算结算；不能据此要求用户确认", "files": {"README.md": "Still broken"}}
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, IncompleteRunner)
+    asyncio.run(runner.run_job())
+    assert runner.data()["status"] == "failed"
+    failed = next(n for n in runner.records() if n["data"]["definition"]["kind"] == "implementation")
+    assert failed["data"]["status"] == "failed"
+    assert "尚未完成" in failed["data"]["error"]
+    assert not (runner.work / "README.md").exists()
+
+
 def test_adaptive_document_delivers_without_software_stages(store, tmp_path):
     runner = build_runner(store, tmp_path, profile="adaptive")
     asyncio.run(runner.run_job())
@@ -339,19 +403,68 @@ def test_adaptive_experiment_reports_different_paths_and_uses_clean_argv(store, 
     assert check["missing"] == ["charts/DixonPrice.svg"]
     assert check["modified_candidate_paths"] == []
     assert check["path_suggestions"] == {"charts/DixonPrice.svg": "charts/dixon_price.svg"}
+    assert check["failure_kind"] == "path_mismatch"
+    assert runner.data()["status"] == "needs_input"
+
+
+def test_same_delivery_failure_stops_before_starting_a_third_round(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(delivery_entry="service.py", delivery_outputs=["results.csv"])
+    runner.update(budget={**runner.data()["budget"], "max_rounds": 4})
+    asyncio.run(runner.run_job())
+    check = runner.data()["delivery_check"]
+    assert check["failure_kind"] == "no_outputs"
+    assert check["blocking"] == "repeated_delivery_failure"
+    assert check["consecutive_failures"] == 2
+    assert runner.data()["status"] == "needs_input"
+    assert runner.data()["round"] == 2
+    assert "fix_2" in runner.latest() and "replan_3" not in runner.latest()
+
+
+def test_new_delivery_configuration_resets_the_failure_fingerprint(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    write_batch(runner.work, {"run.py": "print('executed')\n"})
+    runner.seal("candidate")
+    runner.project["data"].update(delivery_entry="run.py", delivery_outputs=["results.csv"])
+    assert not asyncio.run(delivery.verify(runner))
+    previous = runner.data()["delivery_check"]
+    runner.project["data"]["execution_config"] = {"args": ["new-mode"]}
+    assert not asyncio.run(delivery.verify(runner))
+    check = runner.data()["delivery_check"]
+    assert check["consecutive_failures"] == 1
+    assert check["failure_fingerprint"] != previous["failure_fingerprint"]
 
 
 def test_delivery_recovery_reaches_new_repair_before_waiting_to_run(store, tmp_path):
-    runner = build_runner(store, tmp_path)
-    runner.project["data"].update(delivery_entry="service.py", delivery_outputs=["results.csv"])
+    from mas.node_session import NodeSession
+
+    class Recovery(FixtureRunner):
+        async def plan_repair(self, record, prompt):
+            assert NodeSession(self.store, record).pending() is None
+            assert '"columns": ["total"]' in prompt
+            return {"action": "repair_code", "reason": "continue"}
+
+    runner = build_runner(store, tmp_path, Recovery)
+    runner.project["data"].update(
+        delivery_entry="service.py", delivery_outputs=["results.csv"],
+        execution_config={"output_checks": {"results.csv": {"columns": ["total"]}}},
+    )
     budget = runner.data()["budget"]
     runner.update(budget={**budget, "max_rounds": 1})
     asyncio.run(runner.run_job())
     assert runner.data()["delivery_check"]["missing"] == ["results.csv"]
     original_snapshot = runner.data()["candidate_snapshot"]
+    plan = runner.new_node({
+        "id": "replan_2", "kind": "report", "title": "Replan", "role": "Replan",
+        "agent_id": "A", "depends_on": [], "mode": "single",
+    }, 2)
+    decision = {"action": "needs_input", "reason": "old decision"}
+    session = NodeSession(store, plan)
+    session.response(decision)
+    store.patch(plan["id"], {"status": "completed", "decision": decision, "decision_input_revision": 0})
     runner.update(
         budget=budget, delivery_supplement=None, development_only=True,
-        repair_delivery_pending=True, repair_delivery_until_round=2,
+        repair_delivery_pending=True, repair_delivery_until_round=2, input_revision=1,
     )
     asyncio.run(runner.run_job())
     assert runner.latest()["fix_2"]["data"]["status"] == "completed"

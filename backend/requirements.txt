@@ -12,5 +12,4 @@ pywin32>=306; sys_platform == "win32"
 Pillow>=10
 pymysql>=1.1
 httpx>=0.27
-pytest>=8
 psutil>=5

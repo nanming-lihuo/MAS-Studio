@@ -5,6 +5,7 @@ export function setCsrf(value: string) {
 export async function api<T = any>(
   path: string,
   options: RequestInit = {},
+  onHeaders?: (headers: Headers) => void,
 ): Promise<T> {
   const form = options.body instanceof FormData;
   const request = () =>
@@ -39,6 +40,7 @@ export async function api<T = any>(
         ? value.detail
         : JSON.stringify(value.detail || value),
     );
+  onHeaders?.(response.headers);
   return value;
 }
 export const post = <T = any>(path: string, body: any = {}) =>
