@@ -59,6 +59,7 @@ from .executors import capabilities, preflight
 from . import database
 from . import workspaces
 from . import attachments, document_evidence, experiment_jobs, pdf_pages
+from .revision_text import append_feedback
 from .resources import Resources
 from .catalog import delivery_state, navigation, run_evidence, test_correction_targets
 from . import telemetry, skills, purge, acceptance, runtime_model
@@ -78,7 +79,7 @@ from .assistant import (
 from .budgets import amend as amend_budget
 from .model_options import capabilities as model_capabilities, request_parameters
 
-store = Store()
+store = Store(pool_size=4)
 providers = Providers(store)
 SESSION = secrets.token_urlsafe(32)
 CSRF = secrets.token_urlsafe(32)
@@ -95,9 +96,7 @@ def project(id):
 
 
 def active(id):
-    return any(
-        r["data"].get("status") in ACTIVE for r in store.list("run", project_id=id)
-    )
+    return store.has_active_run(id)
 
 
 def require_idle(id):
@@ -151,11 +150,15 @@ def startup_worker():
 
 @asynccontextmanager
 async def lifespan(app):
-    providers.initialize()
-    database.initialize(store)
-    store.recover()
-    startup_worker()
-    yield
+    owned_store = store
+    try:
+        providers.initialize()
+        database.initialize(owned_store)
+        owned_store.recover()
+        startup_worker()
+        yield
+    finally:
+        owned_store.close()
 
 
 app = FastAPI(title="MAS Studio", version=VERSION, lifespan=lifespan)
@@ -501,7 +504,8 @@ async def project_detail(id: str):
         family_id=f["id"],
         revision_number=workspaces.revision_number(store, id),
     )
-    runs = store.list("run", project_id=id, limit=1000)
+    run_page = store.page("run", project_id=id, limit=1000)
+    runs = run_page["items"]
     return {
         "project": p,
         "delivery_gap": delivery_gap(p["data"]),
@@ -521,6 +525,7 @@ async def project_detail(id: str):
         },
         "graph": graph,
         "documents": documents(id),
+        "runs_page": {key: run_page[key] for key in ("has_more", "next_cursor", "limit")},
         "runs": [
             {**r, "telemetry": telemetry.run_metrics(store, r, nodes=[])[0]}
             for r in runs
@@ -530,6 +535,7 @@ async def project_detail(id: str):
             {
                 "id": r["id"],
                 "created_at": r["created_at"],
+                "version": r["version"],
                 "data": {
                     k: r["data"].get(k) for k in ("status", "started_at", "archived_at")
                 },
@@ -771,7 +777,7 @@ class RunInput(BaseModel):
 @app.post("/api/projects/{id}/runs")
 async def start_run(id: str, body: RunInput):
     p = project(id)
-    previous = store.list("run", project_id=id, limit=1000)
+    previous = list(store.iter_all("run", project_id=id))
     same = next(
         (r for r in previous if r["data"].get("request_id") == body.request_id), None
     )
@@ -928,8 +934,10 @@ async def validate_frozen_delivery(p, run, body):
     d = run["data"]
     if body.candidate_version != d.get("candidate_version"):
         raise DomainError("冻结候选已变更，请重新生成实跑方案", 409)
-    nodes = list(reversed(store.list("node", parent_id=run["id"], limit=1000)))
+    nodes = list(reversed(list(store.iter_all("node", parent_id=run["id"]))))
     state = delivery_state(p, run, run_evidence(p, run, nodes))
+    if repair_round := state.get("blocked_by_repair_round"):
+        raise DomainError(f"第 {repair_round} 轮已有修复草稿。请先完成修复并验收新候选。", 409)
     if not state["can_run"]:
         raise DomainError("该冻结候选需要先通过评审和真实测试，且实跑不能重复提交", 409)
     original = d.get("project_snapshot", p["data"])
@@ -1006,7 +1014,7 @@ async def run_delivery(id: str, body: DeliveryRunInput):
 async def delivery_plan(id: str, body: dict):
     run = store.get(id, "run")
     p = project(run["project_id"])
-    nodes = list(reversed(store.list("node", parent_id=id, limit=1000)))
+    nodes = list(reversed(list(store.iter_all("node", parent_id=id))))
     state = delivery_state(p, run, run_evidence(p, run, nodes))
     version = run["data"].get("candidate_version")
     if not state["can_run"] or body.get("candidate_version") != version:
@@ -1041,6 +1049,9 @@ async def control(id: str, body: dict):
     if run["data"].get("archived_at"):
         raise DomainError("请先将此运行恢复到运行列表", 409)
     action = body.get("action")
+    if action == "amend_baseline_test":
+        from .baseline_amendments import amend_test
+        return amend_test(store, run, project(run["project_id"]), body)
     if action == "repair_delivery":
         data = run["data"]
         instruction = str(body.get("instruction") or "").strip()[:10000]
@@ -1052,6 +1063,13 @@ async def control(id: str, body: dict):
             or not data.get("delivery_check") or data["delivery_check"].get("passed")
         ):
             raise DomainError("请填写并确认此冻结候选的交付修复要求", 409)
+        if any(
+            node["data"].get("stage_id") == f"fix_{repair_round}"
+            and node["data"].get("status") == "needs_input"
+            and (node["data"].get("decision_request") or {}).get("id")
+            for node in store.iter_all("node", parent_id=id)
+        ):
+            raise DomainError("当前修复节点已有待确认事项，请先在运行页逐项答复。", 409)
         if repair_round > data["budget"]["max_rounds"]:
             raise DomainError("已达到总返工轮次上限，请先在运行预算中追加轮次", 409)
         result = store.queue_run_job(id, {
@@ -1073,7 +1091,7 @@ async def control(id: str, body: dict):
         if body.get("confirm") is not True or not 1 <= len(instruction) <= 10000:
             raise DomainError("请明确填写并确认测试纠正要求")
         targets = test_correction_targets(
-            project(run["project_id"]), run, store.list("node", parent_id=id, limit=1000)
+            project(run["project_id"]), run, list(store.iter_all("node", parent_id=id))
         )
         if not targets:
             raise DomainError("当前候选没有可纠正的本次新增测试", 409)
@@ -1124,10 +1142,7 @@ async def control(id: str, body: dict):
             return resumed
         if run["data"]["status"] == "passed":
             raise DomainError("已通过的版本不能复用旧运行修改，请创建修改轮次", 409)
-        if any(
-            r["id"] != id and r["data"]["status"] in ACTIVE
-            for r in store.list("run", project_id=run["project_id"])
-        ):
+        if store.has_active_run(run["project_id"], exclude_id=id):
             raise DomainError("本项目已有其他活动运行", 409)
         instruction = str(body.get("instruction", "") or "").strip()[:10000]
         awaiting_input = run["data"]["status"] == "needs_input"
@@ -1135,7 +1150,7 @@ async def control(id: str, body: dict):
             node["data"].get("status") == "needs_input"
             and not node["data"].get("member_of")
             and (node["data"].get("decision_request") or {}).get("id")
-            for node in store.list("node", parent_id=id, limit=1000)
+            for node in store.iter_all("node", parent_id=id)
         ):
             raise DomainError("请在运行界面分别答复有编号的节点问题", 409)
         reply_files = []
@@ -1155,7 +1170,7 @@ async def control(id: str, body: dict):
                 raise DomainError("请在运行停止后核对工具结果", 409)
             interrupted = {
                 step["id"]: node["id"]
-                for node in store.list("node", parent_id=id, limit=1000)
+                for node in store.iter_all("node", parent_id=id)
                 if (step := node["data"].get("interrupted_tool_step"))
                 and step.get("id")
             }
@@ -1171,7 +1186,7 @@ async def control(id: str, body: dict):
             if instruction or reply_files:
                 waiting_nodes = [
                     node
-                    for node in store.list("node", parent_id=id, limit=1000)
+                    for node in store.iter_all("node", parent_id=id)
                     if node["data"].get("status") == "needs_input"
                     and not node["data"].get("member_of")
                 ]
@@ -1196,44 +1211,11 @@ async def control(id: str, body: dict):
                             ),
                         },
                     ]
-        requeue = run["data"]["status"] not in ACTIVE
-        for step_id in dict.fromkeys(retry_steps):
-            store.patch(interrupted[step_id], {"interrupted_tool_step": None})
-            store.event(
-                id,
-                "node.tool_retry_authorized",
-                {"message": "用户核查后允许重试工具", "id": step_id},
-                interrupted[step_id],
-            )
-        if run["data"]["status"] == "paused":
-            updates["status"] = "running"
-        if requeue:
-            for n in store.list("node", parent_id=id, limit=1000):
-                if n["data"]["status"] in {
-                    "failed",
-                    "interrupted",
-                    "waiting_provider",
-                    "environment_required",
-                    "budget_exhausted",
-                    "needs_input",
-                }:
-                    store.patch(
-                        n["id"],
-                        {
-                            "status": "pending",
-                            "interrupt_requested": False,
-                            "error": "",
-                        },
-                    )
-            updates["status"] = "queued"
-        store.patch(id, updates)
-        if requeue:
-            store.enqueue(id)
-        store.event(
-            id, "run.resume", {"message": "用户继续执行", "instruction": instruction}
-        )
+        from .resume import resume_run
+
+        result = resume_run(store, run, updates, instruction, retry_steps)
         startup_worker()
-        return store.get(id)
+        return result
     raise DomainError("不支持的控制动作")
 
 
@@ -1255,6 +1237,19 @@ async def run_purge_preview(id: str):
 @app.post("/api/runs/{id}/purge")
 async def run_purge(id: str, body: dict):
     return await asyncio.to_thread(purge.execute_run, store, id, body)
+
+
+@app.get("/api/projects/{id}/runs/page")
+async def run_history_page(id: str, cursor: str | None = None, limit: int = 100):
+    project(id)
+    return store.page("run", project_id=id, cursor=cursor, limit=limit)
+
+
+@app.get("/api/runs/{id}/nodes/page")
+async def node_history_page(id: str, cursor: str | None = None, limit: int = 100):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    return store.page("node", parent_id=id, cursor=cursor, limit=limit)
 
 
 @app.get("/api/runs/{id}/experiment-jobs/{job_id}/log")
@@ -1612,7 +1607,7 @@ async def revise(id: str, body: dict):
                 raise DomainError("预算格式错误")
             allowed["budget"] = {**p["data"]["budget"], **allowed["budget"]}
         data.update(allowed)
-        data["task"] = (data["task"] + "\n\n需求调整：\n" + feedback)[-30000:]
+        data["task"] = append_feedback(data["task"], feedback)
         return await update_project(
             id, ProjectInput(**{**data, "version": p["version"]})
         )
@@ -1655,9 +1650,7 @@ async def revise(id: str, body: dict):
         raise DomainError("当前交付快照已缺失，无法从该版本创建修改", 409)
     data.update(
         name=f["name"],
-        task=(
-            p["data"]["task"] + "\n\n本轮修改（优先于旧需求冲突描述）：\n" + feedback
-        )[-30000:],
+        task=append_feedback(p["data"]["task"], feedback, "本轮修改（优先于旧需求冲突描述）"),
         source_directory=str(
             delivery_dir if delivery_dir.is_dir() else root_for(p) / "workspace"
         ),
@@ -1988,7 +1981,7 @@ async def transcribe_document_page(id: str, document_id: str, page: int):
 
 
 @app.get("/api/projects/{id}/files")
-async def files(id: str):
+async def files(id: str, response: Response):
     p = project(id)
     root = root_for(p)
     items = []
@@ -2027,6 +2020,11 @@ async def files(id: str):
                 **describe(relative),
             }
         )
+    # Keep current source visible even when raw experiment history exceeds the page cap.
+    items.sort(key=lambda item: (not item['path'].startswith('workspace/'),
+                                item.get('report_type') != 'index', item['path']))
+    response.headers['X-MAS-Files-Total'] = str(len(items))
+    response.headers['X-MAS-Files-Truncated'] = str(len(items) > 3000).lower()
     return items[:3000]
 
 

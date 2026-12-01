@@ -9,6 +9,17 @@ from mas.providers import Providers, ProviderFailure, json_output
 from mas import database
 
 
+def test_chat_displays_plain_markdown_without_inventing_actions():
+    from mas.providers import ModelOutputError
+
+    raw = '### 运行说明\n请查看 [报告](runs/one/report.md)。下一步使用 `{"mode":"short"}`。'
+    assert json_output(raw, allow_plain_answer=True) == {"answer": raw, "actions": []}
+    with pytest.raises(ModelOutputError):
+        json_output(raw)
+    with pytest.raises(ModelOutputError):
+        json_output('{"actions":[', allow_plain_answer=True)
+
+
 def test_chat_can_keep_complete_answer_without_unparseable_actions():
     from mas.providers import ModelOutputError, json_output
 
@@ -56,6 +67,44 @@ def test_tool_json_repair_only_accepts_matching_read_footer():
     ):
         with pytest.raises(DomainError):
             json_output(invalid, on_read_footer=pytest.fail)
+
+
+def test_readonly_request_missing_one_outer_brace_can_be_recovered():
+    raw = '{"search":{"query":"def formal","scope":"file:experiment.py"}'
+    repaired = []
+    assert json_output(raw, on_read_footer=lambda: repaired.append(True)) == {
+        "search": {"query": "def formal", "scope": "file:experiment.py"}
+    }
+    assert repaired == [True]
+    for raw in ('{"draft":{"action":"edit"}', '{"read":[{"ref":"file:a.py"}', '{"search":{"query":"a"},"draft":{”action”:"edit"}'):
+        with pytest.raises(DomainError):
+            json_output(raw, on_read_footer=pytest.fail)
+
+
+def test_consecutive_read_requests_execute_only_the_first_without_premature_question():
+    first = {"read": [{"ref": "file:experiment.py", "outline": True}]}
+    second = {"read": [{"ref": "file:experiment.py", "symbol": "main"}]}
+    question = {"status": "needs_input", "decision_request": {"question": "Please return source"}, "files": {"README.md": "Not executed"}}
+    raw = "".join(json.dumps(item) for item in [first, second, question])
+    recorded = []
+    assert json_output(raw, on_read_footer=lambda: recorded.append(True)) == first
+    assert recorded == [True]
+    indexed = {"find": "课程", "index_offset": 0}
+    assert json_output(json.dumps(indexed) * 2, on_read_footer=lambda: None) == indexed
+    with pytest.raises(DomainError):
+        json_output(json.dumps({**indexed, "index_offset": -1}) * 2, on_read_footer=pytest.fail)
+    with pytest.raises(DomainError):
+        json_output(raw)
+    for tail in ({"draft": {"action": "edit"}}, {"status": "needs_input", "decision_request": {"permission": {"type": "execute"}}}):
+        with pytest.raises(DomainError):
+            json_output(json.dumps(first) + json.dumps(tail), on_read_footer=pytest.fail)
+
+
+def test_concatenated_edit_and_question_are_never_repaired_as_read():
+    edit = {"draft": {"action": "edit", "replace": [{"path": "a.py", "old": "a", "new": "b"}]}}
+    question = {"status": "needs_input", "decision_request": {"question": "Continue?"}}
+    with pytest.raises(DomainError, match="JSON 后附加了额外内容"):
+        json_output(json.dumps(edit) + json.dumps(question), on_read_footer=pytest.fail)
 
 
 def test_review_json_repair_accepts_only_one_extra_closing_brace():

@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from . import compaction
 from .config import DomainError
 from .security import digest, redact
-from .store import now
+from .store import now, uid
 
 
 def append_message(
@@ -238,7 +238,7 @@ class NodeSession:
 
     def pending(self):
         messages = self.messages()
-        if messages and messages[-1]["role"] == "assistant":
+        if messages and messages[-1]["role"] == "assistant" and messages[-1].get("kind") == "response":
             return json.loads(messages[-1]["content"])
         return None
 
@@ -351,11 +351,34 @@ class NodeSession:
             return None
         return path.as_posix(), payload
 
-    def project_tool_results(self, messages):
+    def project_tool_results(self, messages, input_limit=None, base=""):
+        tools = [m for m in messages if m.get("kind") == "tool_result"]
+        total_tool_chars = sum(len(m.get("content", "")) for m in tools)
+        if total_tool_chars < 24000 and (
+            input_limit
+            and compaction.estimate(base)
+            + sum(compaction.message_tokens(message) for message in messages)
+            < min(input_limit * 0.75, 24000)
+        ):
+            return messages
         projected = []
         recent_tools = {
-            m["seq"] for m in [m for m in messages if m.get("kind") == "tool_result"][-2:]
+            m["seq"] for m in tools[-2:]
         }
+        if input_limit:
+            # Under pressure retain as much recent evidence as the window allows.
+            # Cache pointers, errors and status calls must not evict useful source
+            # merely by becoming the most recent two tool operations.
+            available = max(0, input_limit * 0.65 - compaction.estimate(base) - sum(
+                compaction.message_tokens(m) for m in messages
+                if m.get("kind") != "tool_result"
+            ))
+            retained = sum(compaction.message_tokens(m) for m in tools[-2:])
+            for message in reversed(tools[:-2]):
+                cost = compaction.message_tokens(message)
+                if retained + cost <= available:
+                    recent_tools.add(message["seq"])
+                    retained += cost
         for message in messages:
             if message["seq"] not in recent_tools and (
                 archived := self.archived_tool_result(message)
@@ -388,15 +411,17 @@ class NodeSession:
         messages = self.messages()
         state = self.store.get(self.id)["data"]
         cutoff = state.get("compacted_through", 0)
-        recent = self.project_tool_results(
-            [m for m in messages if m["seq"] > cutoff and m.get("kind") != "task"]
-        )
         initial = next((m for m in messages if m.get("kind") == "task"), None)
         summary = state.get("summary", "")
         base = (initial or {}).get("content", "") + summary
+        recent = self.project_tool_results(
+            [m for m in messages if m["seq"] > cutoff and m.get("kind") != "task"],
+            input_limit, base,
+        )
         prefix = (
             compaction.select_prefix(base, recent, input_limit) if summarize else []
         )
+        compacted = False
         if prefix:
             # Only closed assistant/tool or question/reply pairs can leave the live tail.
             while prefix and prefix[-1]["role"] == "assistant":
@@ -408,9 +433,23 @@ class NodeSession:
                     {"session_id": self.id, "through": prefix[-1]["seq"]},
                     self.record["id"],
                 )
+                fingerprint = digest(json.dumps([prefix, summary], ensure_ascii=False, sort_keys=True))
                 try:
-                    replacement = await summarize(prefix, summary)
-                except BaseException:
+                    if state.get("failed_compaction") == fingerprint:
+                        replacement = (
+                            "此前摘要：\n" + summary + "\n压缩失败后的历史记录索引（片段不代表完整结论，必要时回查原会话）：\n"
+                            + f"原会话 {self.id}，消息 {prefix[0]['seq']}–{prefix[-1]['seq']}。\n"
+                            + "\n".join(
+                                f"消息 {message['seq']} {message.get('kind', message['role'])}："
+                                + message["content"][:400]
+                                for message in prefix[-6:]
+                            )
+                        )
+                    else:
+                        replacement = await summarize(prefix, summary)
+                except BaseException as error:
+                    if isinstance(error, DomainError):
+                        self.store.patch(self.id, {"failed_compaction": fingerprint})
                     self.store.event(
                         self.run_id,
                         "node.session_compaction_failed",
@@ -419,9 +458,14 @@ class NodeSession:
                     )
                     raise
                 if replacement:
+                    compacted = True
                     cutoff = prefix[-1]["seq"]
                     self.store.patch(
-                        self.id, {"summary": replacement, "compacted_through": cutoff}
+                        self.id, {
+                            "summary": replacement, "compacted_through": cutoff,
+                            "failed_compaction": None,
+                            "compaction_count": state.get("compaction_count", 0) + 1,
+                        }
                     )
                     summary = replacement
                     recent = recent[len(prefix) :]
@@ -432,6 +476,7 @@ class NodeSession:
                         self.record["id"],
                     )
                 else:
+                    self.store.patch(self.id, {"failed_compaction": fingerprint})
                     self.store.event(
                         self.run_id,
                         "node.session_compaction_failed",
@@ -471,4 +516,32 @@ class NodeSession:
             raise DomainError(
                 "节点会话超过输入预算，压缩未能释放足够空间；原会话已保留", 409
             )
+        if compacted and (
+            state.get("compaction_count", 0) >= 2
+            or state.get("failed_compaction") == fingerprint
+        ):
+            old_id = self.id
+            new_id = "session-" + uid()
+            saved = self.store.get(old_id)["data"]
+            self.store.create("node_session", {
+                "identity": [self.run_id, self.record["id"], self.record["data"].get("team_slot", "")],
+                "node_id": self.record["id"],
+                **({"system": saved["system"]} if "system" in saved else {}),
+                "previous_session_id": old_id, "read_cache": saved.get("read_cache", {}),
+            }, id=new_id, parent_id=self.run_id, project_id=self.record.get("project_id"))
+            self.id = new_id
+            self.start((initial or {}).get("content", "继续当前任务"))
+            self.append("user", f"源会话 {old_id} 的交接摘要：\n" + summary, kind="handoff")
+            for message in messages:
+                if message.get("kind") == "human_reply" and message["seq"] <= cutoff:
+                    self.append("user", message["content"], kind="human_reply", decision_id=message.get("decision_id"))
+            for message in recent:
+                self.append(message["role"], message["content"], **{
+                    key: message[key] for key in ("kind", "images", "decision_id", "call_id") if key in message
+                })
+            self.store.patch(self.record["id"], {"session_id": new_id})
+            self.store.event(self.run_id, "node.session_renewed", {
+                "old_session_id": old_id, "session_id": new_id,
+                "message": "已带入摘要、确认答复和近期记录，继续当前节点",
+            }, self.record["id"])
         return projected

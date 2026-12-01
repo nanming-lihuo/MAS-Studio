@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { countWorkspaceFiles } from "./fileScopes";
 import {
   ref,
   computed,
@@ -36,6 +37,10 @@ import {
   Trash2,
 } from "lucide-vue-next";
 import GraphCanvas from "./components/GraphCanvas.vue";
+import ArtifactReviewTargets from "./components/ArtifactReviewTargets.vue";
+import FeedbackLoops from "./components/FeedbackLoops.vue";
+import RunHistoryPager from "./components/RunHistoryPager.vue";
+import { mergeRunHistory } from "./runHistory";
 import { renderMarkdown } from "./markdown";
 import ResizeHandle from "./components/ResizeHandle.vue";
 import { panelSize } from "./panelSizes";
@@ -122,6 +127,8 @@ const graph = ref<Graph>(),
   selected = ref(""),
   run = ref<RunDetail>(),
   files = ref<FileEntry[]>([]),
+  fileTotal = ref(0),
+  fileListTruncated = ref(false),
   openPath = ref(""),
   rightTab = ref("assistant"),
   proposal = ref<any>(),
@@ -261,6 +268,14 @@ const canRunDelivery = computed(() => !!run.value?.delivery?.can_run && !project
 const canRepairDelivery = computed(() => !!run.value?.run.data.candidate_version && !projectActive.value
   && ["delivery_pending", "waiting_provider", "needs_input", "failed", "limit_reached"].includes(run.value.run.data.status)
   && !!run.value.run.data.delivery_check && !run.value.run.data.delivery_check.passed);
+const deliveryRepairToolBudget = computed(() => {
+  const detail = run.value;
+  const round = detail?.delivery?.blocked_by_repair_round;
+  const node = detail?.nodes.find(item => item.data.stage_id === `fix_${round}`);
+  const limit = detail?.run.data.budget?.max_node_steps ?? 10;
+  return node ? { used: node.data.tool_steps?.length ?? 0, limit } : undefined;
+});
+const continueSavedDeliveryDraft = ref(false);
 const canPrepareDelivery = computed(() => !projectActive.value && (!published.value || canRunDelivery.value));
 const deliveryDraft = ref<Pick<ProjectDraft, "delivery_entry" | "delivery_outputs" | "execution_config">>({});
 const deliveryDraftValid = ref(true);
@@ -296,6 +311,11 @@ const stageRun = computed(() =>
   run.value?.nodes.filter((n) => n.data.stage_id === selected.value).at(-1),
 );
 const deliveryCheck = computed<DeliveryCheck | undefined>(() => run.value?.run.data.delivery_check);
+const deliveryEvidenceScope = computed(() => {
+  const checked = deliveryCheck.value?.code_version;
+  const current = run.value?.run.data.candidate_version;
+  return !checked || !current ? "unknown" : checked === current ? "current" : "historical";
+});
 const projectRequest = latestRequest();
 const runRequest = latestRequest();
 const navigationRequest = latestRequest();
@@ -449,6 +469,9 @@ async function choose(id: string) {
   const current = projectRequest.begin();
   runRequest.begin();
   run.value = undefined;
+  files.value = [];
+  fileTotal.value = 0;
+  fileListTruncated.value = false;
   runtimeMode.value = false;
   callView.value = undefined;
   selected.value = "";
@@ -506,8 +529,17 @@ async function reloadProject() {
 async function refreshFiles() {
   const id = project.value?.id;
   if (!id) return;
-  const updated = await api<FileEntry[]>("/projects/" + id + "/files");
-  if (project.value?.id === id) files.value = updated;
+  let total: number | undefined, truncated = false;
+  const updated = await api<FileEntry[]>("/projects/" + id + "/files", {}, (headers) => {
+    const value = headers.get("X-MAS-Files-Total");
+    if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
+    truncated = headers.get("X-MAS-Files-Truncated") === "true";
+  });
+  if (project.value?.id === id) {
+    files.value = updated;
+    fileTotal.value = total ?? updated.length;
+    fileListTruncated.value = truncated;
+  }
 }
 async function chooseRun(id: string) {
   events?.close();
@@ -1016,6 +1048,15 @@ async function start(developmentOnly = false) {
     tell("后台任务已启动，关闭页面不会终止运行。");
   });
 }
+function openDeliveryRepair() {
+  if (awaitingInput.value && numberedDecisions.value.length) {
+    modal.value = "resume";
+    return;
+  }
+  instruction.value = run.value?.run.data.instruction || "根据当前实跑日志修复交付问题，保留已确认的验收要求。";
+  continueSavedDeliveryDraft.value = !!run.value?.delivery?.blocked_by_repair_round;
+  modal.value = "repair-delivery";
+}
 function openDeliveryRun() {
   const config = run.value?.delivery?.config;
   if (!config) return;
@@ -1139,6 +1180,7 @@ async function control(action: string) {
       instruction: instruction.value,
       node_id: stageRun.value?.id,
       ...(["correct_tests", "repair_delivery"].includes(action) ? { confirm: true } : {}),
+      ...(action === "repair_delivery" ? { use_confirmed_fix_scope: continueSavedDeliveryDraft.value } : {}),
       ...(action === "resume" && numberedDecisions.value.length ? { answers: submittedReplies.value } : {}),
       ...(humanReply && !numberedDecisions.value.length && legacyReplyFiles.value.length
         ? { attachment_ids: legacyReplyFiles.value.map((file) => file.id) }
@@ -1787,8 +1829,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 ><button class="danger quiet" @click="modal = 'cancel'">
                   <Square :size="14" />终止
                 </button></template
-              ><button
-                v-if="run && !deliveryWaiting && ((!projectActive && currentStatus !== 'passed') || (currentStatus === 'running' && awaitingInput))"
+              ><button v-if="awaitingInput && numberedDecisions.length" class="primary" :disabled="!!busy" @click="modal = 'resume'">
+                <RefreshCw :size="15" />回答待确认事项
+              </button><button v-else-if="canRepairDelivery" class="primary" :disabled="!!busy" @click="openDeliveryRepair">
+                <RefreshCw :size="15" />继续修复交付
+              </button><button
+                v-else-if="run && !deliveryWaiting && ((!projectActive && currentStatus !== 'passed') || (currentStatus === 'running' && awaitingInput))"
                 class="primary"
                 @click="modal = 'resume'"
               >
@@ -1802,17 +1848,18 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           </div>
           <p v-if="detail?.delivery_gap && !deliveryWaiting && !active" class="field-hint">{{ detail.delivery_gap }}</p>
           <div
-            v-if="run || detail?.archived_runs?.length"
+            v-if="run || detail?.archived_runs?.length || detail?.runs?.length || detail?.runs_page?.has_more"
             class="selected-run-banner"
           >
-            <label v-if="run"
+            <label v-if="detail?.runs?.length"
               >当前查看的运行<select
                 aria-label="选择运行记录"
-                :value="run.run.id"
+                :value="run?.run.id || ''"
                 @change="
                   (e: any) => task('切换运行', () => chooseRun(e.target.value))
                 "
               >
+                <option v-if="!run" value="" disabled>选择要查看的运行</option>
                 <option v-for="r in detail!.runs" :key="r.id" :value="r.id">
                   {{ r.id.slice(0, 8) }} ·
                   {{ statusNames[r.data.status] || r.data.status }} ·
@@ -1820,6 +1867,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 </option>
               </select></label
             >
+            <RunHistoryPager v-if="detail?.runs_page?.has_more && detail.runs_page.next_cursor"
+              :key="project!.id" :project-id="project!.id" :cursor="detail.runs_page.next_cursor"
+              @loaded="(value) => detail = mergeRunHistory(detail, value.projectId, value.page)" />
             <span v-if="run">已执行 {{ completed }} 个节点</span>
             <span v-if="runModelBinding?.provider_id" :title="run?.run.data.runtime_model_override ? '本次后续调用统一使用此配置' : '运行启动时的默认配置，节点可单独指定'">运行模型 · {{ providerName(runModelBinding.provider_id) }} / {{ runModelBinding.model }}</span>
             <div v-if="active" class="run-live-status" aria-live="polite">
@@ -1906,13 +1956,15 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               >
                 {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
               </span>
-              <span v-if="deliveryCheck" class="status-chip" :class="deliveryCheck.passed ? 'passed' : 'tests_failed'">
-                {{ deliveryCheck.passed ? "成果实跑通过" : "成果实跑未通过" }}
+              <span v-if="deliveryCheck" class="status-chip" :class="deliveryEvidenceScope !== 'current' ? '' : deliveryCheck.passed ? 'passed' : 'tests_failed'">
+                {{ deliveryEvidenceScope === 'historical' ? '历史候选实跑记录' : deliveryEvidenceScope === 'unknown' ? '实跑记录归属未知' : deliveryCheck.passed ? '成果实跑通过' : '成果实跑未通过' }}
+              </span>
+              <span v-if="run.delivery?.blocked_by_repair_round" class="status-chip">
+                第 {{ run.delivery.blocked_by_repair_round }} 轮修复草稿待验收
               </span>
             </div>
             <div class="button-row">
               <button v-if="canRunDelivery && run.delivery?.required" class="primary small" :disabled="!!busy" @click="openDeliveryRun">补跑交付成果</button>
-              <button v-if="canRepairDelivery" class="small" :disabled="!!busy" @click="instruction = ''; modal = 'repair-delivery'">继续修复交付</button>
               <button
                 v-if="
                   run.has_acceptance_entry &&
@@ -1952,7 +2004,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             @click="tab.id === 'brief' ? editBrief() : (view = tab.id)"
           >
             {{ tab.label
-            }}<span v-if="tab.id === 'files'" title="当前开发版本的文件数">{{ files.length }}</span></button
+            }}<span v-if="tab.id === 'files'" title="当前工作区文件数；运行记录在文件页单独查看">{{ countWorkspaceFiles(files) }}</span></button
           ><a
             :href="'/api/projects/' + project.id + '/export'"
             class="export-link"
@@ -2115,7 +2167,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     <span>{{
                       project.data.profile === "standard"
                         ? "完整工程文档"
-                        : project.data.profile === "patch" ? "小修复" : project.data.profile === "adaptive" ? "按任务规划" : "轻量文档"
+                        : project.data.profile === "direct" ? "直达实跑" : project.data.profile === "patch" ? "小修复" : project.data.profile === "adaptive" ? "按任务规划" : "轻量文档"
                     }}</span><span>{{
                       project.data.execution_mode === "trusted_local"
                         ? "可信本地执行"
@@ -2607,6 +2659,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   {{ line }}
                 </p>
               </div>
+              <FeedbackLoops v-if="canvasGraph && (project?.data.profile === 'adaptive' || canvasGraph.loops?.length)"
+                :graph="runtimeMode ? run!.run.data.graph : canvasGraph" :states="runtimeMode ? run?.run.data.loop_states : undefined"
+                :readonly="graphReadonly" @change="changeGraph" />
               <GraphCanvas
                 v-if="canvasGraph"
                 :key="
@@ -2648,6 +2703,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               :key="project.id"
               :project-id="project.id"
               :files="files"
+              :total-files="fileTotal"
+              :truncated="fileListTruncated"
               :open-path="openPath"
               :running="active"
               :parent-version="parentFileVersion?.number"
@@ -2754,7 +2811,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                         />{{ n.title }}</label
                       >
                     </div></label
-                  ><label
+                  >
+                  <ArtifactReviewTargets v-if="node.kind === 'artifact_review'" :node="node" :nodes="graph!.nodes"
+                    @change="(value) => { Object.assign(node!, value); changeNode(); }" />
+                  <label
                     >协作方式<select v-model="node.mode" @change="changeNode">
                       <option value="single">单智能体</option>
                       <option value="parallel">两个实现者按文件并行</option>
@@ -3293,7 +3353,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 max="20"
             /></label>
             <label>每个执行节点的累计工具步骤
-              <input v-model.number="budgetDraft.max_node_steps" type="number" min="2" max="30" />
+              <input v-model.number="budgetDraft.max_node_steps" type="number" min="2" max="60" />
             </label>
             <label>资料读取轮次
               <input v-model.number="budgetDraft.max_resource_rounds" type="number" min="1" max="12" />
@@ -3370,6 +3430,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             ><label
               >工程文档<select v-model="creationDraft.profile">
                 <option value="adaptive">按任务规划（默认）</option>
+                <option value="direct">直达实跑（代码预检 → 运行出图 → 总结）</option>
                 <option value="standard">完整工程文档</option>
                 <option value="light">轻量（合并设计）</option>
                 <option value="patch">小修复（复用已有契约）</option>
@@ -3604,9 +3665,25 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           />
         </template>
         <template v-if="modal === 'repair-delivery'">
-          <p>{{ deliveryCheck?.error || run?.run.data.message }}</p>
+          <p v-if="run?.run.data.message"><strong>当前运行状态：</strong>{{ run.run.data.message }}</p>
+          <p v-if="deliveryCheck?.error">
+            <strong>{{ deliveryEvidenceScope === 'current' ? '当前候选的交付记录：' : deliveryEvidenceScope === 'historical' ? '历史候选的交付记录（仅供参考，当前候选未由此记录验证）：' : '交付记录（候选归属未知）：' }}</strong>
+            {{ deliveryCheck.error }}
+          </p>
+          <p v-if="currentStatus === 'waiting_provider'" class="risk-note">
+            {{ run?.run.data.message }}
+            <button v-if="run?.can_switch_model" class="small" type="button" @click="openRunModel">切换本次运行模型</button>
+          </p>
+          <p v-if="run?.delivery?.blocked_by_repair_round">第 {{ run.delivery.blocked_by_repair_round }} 轮已有未验收的修复草稿。平台会继续该轮的修复。</p>
+          <p v-if="deliveryRepairToolBudget">
+            本节点已用 {{ deliveryRepairToolBudget.used }} / {{ deliveryRepairToolBudget.limit }} 个工具步骤。
+            <button v-if="deliveryRepairToolBudget.limit - deliveryRepairToolBudget.used <= 1" class="small" type="button" @click="openBudget">追加运行预算</button>
+          </p>
           <p>沿用当前冻结候选和已完成阶段，从交付失败处继续开发。</p>
           <label>交付修复要求<textarea v-model="instruction" rows="5" placeholder="填写需要修复的入口、产物路径或验收失败项" /></label>
+          <label v-if="run?.delivery?.blocked_by_repair_round">
+            <input v-model="continueSavedDeliveryDraft" type="checkbox" />按上述要求直接继续已保存的修复草稿
+          </label>
         </template>
         <template v-if="modal === 'resume'"
           ><p v-if="run">
@@ -3687,6 +3764,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             <h3>交付入口实跑</h3>
             <p><code>{{ deliveryCheck.entry }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
             <p v-if="deliveryCheck.error">{{ deliveryCheck.error }}</p>
+            <p v-if="(deliveryCheck.consecutive_failures ?? 0) > 1">同类失败连续出现 {{ deliveryCheck.consecutive_failures }} 次。</p>
             <dl v-if="Object.keys(deliveryCheck.path_suggestions || {}).length">
               <template v-for="(actual, expected) in deliveryCheck.path_suggestions" :key="expected">
                 <dt>要求 <code>{{ expected }}</code></dt>
@@ -3776,7 +3854,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <p>执行环境 {{ run.delivery.config.executor }} · {{ run.delivery.config.execution_mode === 'trusted_local' ? '可信本地执行' : '隔离环境' }}</p>
           <section v-if="deliveryCheck && !deliveryCheck.passed" class="risk-note">
             <p>{{ deliveryCheck.error || `上次实跑缺少 ${deliveryCheck.missing.length} 项必交成果` }}</p>
-            <button v-if="canRepairDelivery" class="small" :disabled="!!busy" @click="instruction = ''; modal = 'repair-delivery'">继续修复交付</button>
+            <p v-if="deliveryCheck.next_action">{{ deliveryCheck.next_action }}</p>
+            <button v-if="canRepairDelivery" class="small" :disabled="!!busy" @click="openDeliveryRepair">继续修复交付</button>
           </section>
           <OperationProgress v-if="deliveryPlanJob" :job-id="deliveryPlanJob" :show-output="false" @completed="completeDeliveryPlan" @failed="deliveryPlanFailed" />
           <p v-else-if="deliveryPlanPending" role="status">正在请领航读取冻结候选并准备实跑配置…</p>

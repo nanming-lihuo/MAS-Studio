@@ -12,7 +12,7 @@ from mas.security import protect
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    store = Store(tmp_path / "api.sqlite3")
+    store = Store(tmp_path / "api.sqlite3", pool_size=4)
     providers = Providers(store)
     store.create(
         "provider",
@@ -33,6 +33,18 @@ def client(tmp_path, monkeypatch):
         result = client.get("/api/bootstrap")
         client.headers["X-CSRF-Token"] = result.json()["csrf"]
         yield client
+
+
+def test_revision_overflow_rejects_without_truncating_the_original_task(client):
+    original = "original requirement\n" + "x" * 29900
+    response = client.post('/api/projects', json={'name': 'Long requirement', 'task': original, 'provider_id': 'fixture'})
+    assert response.status_code == 200
+    project = response.json()
+    assert project['data']['profile'] == 'adaptive'
+    response = client.post('/api/projects/' + project['id'] + '/revise', json={'feedback': 'new requirement ' * 30})
+    assert response.status_code == 422
+    assert '未截断原始需求' in response.text
+    assert module.store.get(project['id'])['data']['task'] == original
 
 
 def test_legacy_required_unread_exposes_local_pdf_recovery(client, monkeypatch):
@@ -393,6 +405,59 @@ def make_project(client, name="Control fixture"):
     )
     response.raise_for_status()
     return response.json()
+
+
+def test_delivery_supplement_waits_for_a_newer_saved_repair_draft(client, monkeypatch):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    project = make_project(client)
+    run = module.store.create("run", {
+        "status": "delivery_pending", "sealed_round": 5,
+        "budget": {"max_rounds": 8},
+        "candidate_version": "old-candidate", "candidate_bytes_hash": "old-bytes",
+        "candidate_snapshot": "old-snapshot",
+        "delivery_check": {"passed": False, "code_version": "old-candidate"},
+        "project_snapshot": {**project["data"], "profile": "adaptive"},
+        "adaptive_accepted_candidate": "old-candidate",
+    }, project_id=project["id"])
+    node = module.store.create("node", {
+        "round": 6, "status": "needs_input", "stage_id": "fix_6",
+        "definition": {"kind": "implementation"},
+        "draft_checkpoint": {"revision": 2, "paths": ["service.py"]},
+    }, parent_id=run["id"], project_id=project["id"])
+    url = f"/api/runs/{run['id']}"
+    state = client.get(url).raise_for_status().json()["delivery"]
+    assert state["blocked_by_repair_round"] == 6
+    assert not state["can_run"]
+    response = client.post(url + "/run-delivery", json={
+        "confirm": True, "candidate_version": "old-candidate",
+        "delivery_entry": "service.py", "delivery_outputs": ["results.csv"],
+    })
+    assert response.status_code == 409 and "第 6 轮已有修复草稿" in response.json()["detail"]
+    queued = client.post(url + "/control", json={
+        "action": "repair_delivery", "confirm": True, "instruction": "继续已保存的第 6 轮修复",
+    }).raise_for_status().json()["data"]
+    assert queued["status"] == "queued" and queued["repair_delivery_until_round"] == 6
+    assert module.store.get(node["id"])["data"]["draft_checkpoint"]["revision"] == 2
+
+
+def test_delivery_repair_waits_for_an_answer_to_the_existing_question(client, monkeypatch):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    project = make_project(client)
+    run = module.store.create("run", {
+        "status": "needs_input", "sealed_round": 5, "budget": {"max_rounds": 8},
+        "candidate_version": "old", "delivery_check": {"passed": False},
+    }, project_id=project["id"])
+    node = module.store.create("node", {
+        "status": "needs_input", "stage_id": "fix_6", "round": 6,
+        "decision_request": {"id": "formal-proof", "question": "Which evidence?"},
+        "draft_checkpoint": {"revision": 4, "paths": ["experiment.py"]},
+    }, parent_id=run["id"], project_id=project["id"])
+    url = f"/api/runs/{run['id']}/control"
+    response = client.post(url, json={"action": "repair_delivery", "confirm": True, "instruction": "continue"})
+    assert response.status_code == 409
+    result = client.post(url, json={"action": "resume", "answers": {"formal-proof": "review.md"}})
+    assert result.raise_for_status().json()["data"]["status"] == "queued"
+    assert module.store.get(node["id"])["data"]["draft_checkpoint"]["revision"] == 4
 
 
 @pytest.mark.parametrize("legacy", [False, True])
