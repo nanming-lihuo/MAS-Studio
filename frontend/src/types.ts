@@ -16,6 +16,7 @@ export interface RecordData<T = any> {
   data: T;
 }
 export interface Stage {
+  review_of?: string[];
   id: string;
   kind: string;
   title: string;
@@ -32,11 +33,29 @@ export interface Stage {
   work_packages?: { scope: string; files: string[] }[];
 }
 export interface Graph {
+  loops?: FeedbackLoop[];
   complexity: string;
   rationale: string;
   uses_database: boolean;
   engineering_standards: string;
   nodes: Stage[];
+}
+export interface FeedbackLoop {
+  id: string;
+  driver: string;
+  reviewers: string[];
+  max_rounds: number;
+  max_tokens?: number;
+  exit_condition?: "all_reviewers_pass";
+  carry?: ("issues" | "decisions")[];
+  on_nonconvergence?: "needs_input";
+}
+export interface FeedbackLoopState {
+  status?: string;
+  round?: number;
+  max_rounds?: number;
+  open_issues?: number;
+  reason?: string;
 }
 export interface FileEntry {
   category?: string;
@@ -87,6 +106,7 @@ export interface Project {
   parent_project_id?: string;
 }
 export interface ExecutionConfig {
+  evidence_directories?: string[];
   cwd?: string;
   args?: string[];
   dependencies?: string[];
@@ -116,6 +136,7 @@ export type ProjectDraft = Omit<Project, "root" | "status" | "graph_id"> & {
 };
 export interface DeliveryCheck {
   entry: string;
+  code_version?: string;
   passed: boolean;
   missing: string[];
   outputs: { path: string; artifact: string; bytes: number; sha256: string; download?: boolean }[];
@@ -123,6 +144,8 @@ export interface DeliveryCheck {
   exit_codes?: number[];
   error?: string;
   path_suggestions?: Record<string, string>;
+  next_action?: string;
+  consecutive_failures?: number;
   unexpected_outputs?: string[];
   modified_candidate_paths?: string[];
   log?: string;
@@ -148,6 +171,7 @@ export interface ProjectDetail {
   graph: RecordData<{ graph: Graph; approved: boolean; signature: string }>;
   documents: RecordData[];
   runs: RecordData[];
+  runs_page?: { has_more: boolean; next_cursor: string | null; limit: number };
   archived_runs?: Pick<RecordData, "id" | "created_at" | "data">[];
   versions: RecordData[];
 }
@@ -157,6 +181,7 @@ export interface RunDetail {
     code_accepted: boolean;
     delivery_passed: boolean;
     can_run: boolean;
+    blocked_by_repair_round?: number | null;
     config: {
       delivery_entry?: string;
       delivery_outputs?: string[];
@@ -212,6 +237,7 @@ export const stageNames: Record<string, string> = {
   database: "数据库设计",
   implementation: "代码实现",
   review: "代码评审",
+  artifact_review: "产物审阅",
   tests: "测试验收",
   document: "专项设计",
   report: "汇总报告",

@@ -606,6 +606,10 @@ def run_browser(url, storage):
         assert len(store.get(runs[0])["data"]["confirmed_decisions"]) == 1
         assert store.get(runs[0])["data"]["status"] == "queued"
         check_node_conversation(page, store, ids, graph, data["budget"])
+        from feedback_loops_browser import check_feedback_loops
+        check_feedback_loops(page, url, store, headers)
+        from file_scopes_browser import check_file_scopes
+        check_file_scopes(page, url, headers)
         assert not errors, errors
         browser.close()
 

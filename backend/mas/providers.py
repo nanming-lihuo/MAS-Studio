@@ -12,6 +12,7 @@ from .config import DomainError
 from .security import protect, reveal, redact
 from .store import now
 from .model_options import validate_effort, request_parameters
+from .generation_guard import repeated_closing_tail
 
 operation_context = ContextVar("mas_assistant_operation", default=None)
 image_context = ContextVar("mas_assistant_images", default=None)
@@ -19,6 +20,10 @@ image_context = ContextVar("mas_assistant_images", default=None)
 
 class ProviderFailure(DomainError):
     pass
+
+
+class RepeatedOutput(ProviderFailure):
+    category = "output_repetition"
 
 
 def public(record):
@@ -326,7 +331,7 @@ class Providers:
             + 16000 * len(images)
         )
         if run_id:
-            self.store.reserve_call(run_id, reservation)
+            self.store.reserve_call(run_id, reservation, node_id=node_id)
         secrets = self.secrets()
         system = redact(system, secrets)
         # Keep binary payloads only in the request, never in persisted messages.
@@ -582,6 +587,10 @@ class Providers:
                         finished = True
             if len(text) > 1_500_000:
                 raise ProviderFailure("单次输出超出平台处理规模", 502)
+            if repeated_closing_tail(text):
+                error = RepeatedOutput("模型输出陷入闭合字符重复生成，已停止接收并保留原文；没有执行这次工具请求", 502)
+                error.call_id = call_id
+                raise error
             flush()
 
         total_timeout = 900 if stream else 240
@@ -639,6 +648,7 @@ class Providers:
                     run_id,
                     reservation,
                     int(actual) if actual is not None else reservation,
+                    node_id=node_id,
                 )
                 self.store.event(
                     run_id,
@@ -686,6 +696,7 @@ class Providers:
                         else "failed"
                     ),
                     "error": message,
+                    "error_category": getattr(e, "category", None),
                     "ended_at": now(),
                     "seconds": round(time.monotonic() - started, 2),
                     "usage_known": False,
@@ -734,6 +745,7 @@ def json_output(
     on_read_footer=None,
     allow_extra_data=False,
     allow_fenced_object=False,
+    allow_plain_answer=False,
 ):
     clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     if allow_fenced_object:
@@ -743,6 +755,61 @@ def json_output(
     try:
         value = json.loads(clean)
     except json.JSONDecodeError as error:
+        if on_read_footer and error.msg == "Extra data":
+            def readonly_request(value):
+                if (isinstance(value, dict) and isinstance(value.get("find"), str)
+                        and set(value) <= {"find", "index_offset"}
+                        and type(value.get("index_offset", 0)) is int
+                        and value.get("index_offset", 0) >= 0):
+                    return True
+                return isinstance(value, dict) and len(value) == 1 and (
+                    (isinstance(value.get("read"), list) and bool(value["read"]))
+                    or (isinstance(value.get("search"), dict) and isinstance(value["search"].get("query"), str))
+                    or isinstance(value.get("find"), str)
+                )
+
+            sequence, position = [], 0
+            try:
+                while position < len(clean) and len(sequence) < 8:
+                    item, position = json.JSONDecoder().raw_decode(clean, position)
+                    sequence.append(item)
+                    while position < len(clean) and clean[position].isspace():
+                        position += 1
+            except json.JSONDecodeError:
+                sequence = []
+            if position == len(clean) and len(sequence) > 1 and readonly_request(sequence[0]):
+                following = sequence[1:]
+                if all(
+                    readonly_request(item) or (
+                        index == len(following) - 1 and isinstance(item, dict)
+                        and item.get("status") == "needs_input"
+                        and not set(item) - {"status", "decision_request", "files", "summary", "required_unread"}
+                        and isinstance(item.get("files", {}), dict)
+                        and isinstance(item.get("decision_request"), dict)
+                        and not item["decision_request"].get("permission")
+                    )
+                    for index, item in enumerate(following)
+                ):
+                    # Subsequent requests/conclusions guessed tool results that
+                    # do not exist yet. Execute only the first read-only request.
+                    on_read_footer()
+                    return sequence[0]
+        if on_read_footer and clean.endswith("}"):
+            try:
+                readonly = json.loads(clean + "}")
+            except json.JSONDecodeError:
+                readonly = None
+            if isinstance(readonly, dict) and len(readonly) == 1:
+                key = next(iter(readonly))
+                if (
+                    (key == "read" and isinstance(readonly[key], list) and readonly[key])
+                    or (key == "search" and isinstance(readonly[key], dict) and isinstance(readonly[key].get("query"), str))
+                ):
+                    on_read_footer()
+                    return readonly
+        if allow_plain_answer and clean and not clean.startswith(('{', '[', '```')):
+            # Prose can be displayed, but must never be interpreted as actions.
+            return {"answer": clean, "actions": []}
         suffix = clean[error.pos :].strip()
         if on_read_footer and error.msg == "Extra data" and suffix.startswith("{"):
             try:

@@ -83,6 +83,13 @@ def run_evidence(project, run, nodes):
     data = run["data"]
     version = data.get("candidate_version")
     stage_nodes = [n["data"] for n in nodes if not n["data"].get("member_of")]
+    sealed_round = data.get("sealed_round") or 1
+    draft_round = max((
+        node.get("round", 1) for node in stage_nodes
+        if node.get("definition", {}).get("kind") == "implementation"
+        and (node.get("draft_checkpoint") or {}).get("paths")
+        and node.get("round", 1) > sealed_round
+    ), default=None)
 
     def existing(path):
         try:
@@ -158,6 +165,7 @@ def run_evidence(project, run, nodes):
         "overall": existing(data.get("report") or f"runs/{run['id']}/report.md"),
         "delivery_overview": existing(f"runs/{run['id']}/delivery.md"),
         "delivery_check": data.get("delivery_check"),
+        "unsealed_repair_round": draft_round,
         "summary": report,
         "usage": usage,
         "test_log": logs,
@@ -209,12 +217,17 @@ def delivery_state(project, run, evidence):
         and check.get("code_version") == data.get("candidate_version")
     )
     required = delivery_required(config)
+    draft_round = evidence.get("unsealed_repair_round") if (
+        check and not check.get("passed") and check.get("code_version") == version
+    ) else None
     return {
         "required": required,
         "code_accepted": tested,
         "delivery_passed": delivery_complete(data, project["data"]),
+        "blocked_by_repair_round": draft_round,
         "can_run": bool(
             tested
+            and not draft_round
             and (not passed or data.get("status") != "passed")
             and data.get("candidate_bytes_hash")
             and data.get("candidate_snapshot")

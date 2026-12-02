@@ -24,8 +24,9 @@ from .config import DomainError
 from .files import IGNORE, TEXT_EXTS, copy_text, file_entries, root_for
 from .git_objects import manifest
 from .security import digest, redact, safe_path
-from .run_config import ExperimentBatch, config_for, entry_program
+from .run_config import ExperimentBatch, config_for, config_identity, entry_program
 from .batch_recovery import process_identity, reconcile
+from .execution_workspace import execution_workspace
 
 OUTPUT_LIMIT = 32_000_000
 BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".npy", ".npz", ".parquet", ".bin"}
@@ -161,6 +162,60 @@ def check_csv(path, text, rule):
     return {"rows": count, "groups": len(groups), "mean": means}
 
 
+def output_path_suggestions(expected_paths, actual_paths):
+    def filename_key(path):
+        name = Path(path)
+        return ("".join(ch for ch in name.stem.casefold() if ch.isalnum()), name.suffix.casefold())
+
+    suggestions = {}
+    for expected in expected_paths:
+        matches = [path for path in actual_paths if filename_key(path) == filename_key(expected)]
+        if len(matches) == 1:
+            suggestions[expected] = matches[0]
+    return suggestions
+
+
+def resolve_output_file(scratch, expected_path, actual_paths=()):
+    if (scratch / expected_path).is_file():
+        return expected_path
+    def filename_key(path):
+        name = Path(path)
+        return ("".join(ch for ch in name.stem.casefold() if ch.isalnum()), name.suffix.casefold())
+    key = filename_key(expected_path)
+    for p in actual_paths:
+        if filename_key(p) == key and (scratch / p).is_file():
+            return p
+    for f in scratch.rglob("*" + Path(expected_path).suffix):
+        if f.is_file() and filename_key(f) == key:
+            return f.relative_to(scratch).as_posix()
+    return None
+
+
+def diagnose_failure(evidence, previous, configuration):
+    if evidence["passed"]:
+        return
+    kind = evidence.setdefault("failure_kind", evidence.get("blocking", "validation_error"))
+    if kind == "path_mismatch":
+        evidence["blocking"] = "output_paths"
+        evidence["next_action"] = "请核对实际路径。可修正交付配置补跑同一候选，或继续修复导出路径。"
+        return
+    if kind not in {"no_outputs", "missing_outputs", "unexpected_outputs", "candidate_modified"}:
+        return
+    fingerprint = digest(json.dumps({
+        "configuration": configuration,
+        "kind": kind,
+        "batch": evidence.get("failed_batch"),
+        **{key: sorted(evidence.get(key, [])) for key in (
+            "missing", "unexpected_outputs", "modified_candidate_paths"
+        )},
+    }, ensure_ascii=False, sort_keys=True))
+    count = previous.get("consecutive_failures", 1) + 1 if previous.get("failure_fingerprint") == fingerprint else 1
+    evidence.update(failure_fingerprint=fingerprint, consecutive_failures=count)
+    if count >= 2:
+        evidence["blocking"] = "repeated_delivery_failure"
+        evidence["next_action"] = "连续实跑出现相同的交付问题，已暂停自动返工。请核对日志与验收要求后继续。"
+
+
 async def run_batches(
     runner,
     record,
@@ -183,7 +238,7 @@ async def run_batches(
             [
                 "fresh-batch-outputs-v1",
                 data.get("candidate_bytes_hash", data["candidate_version"]),
-                config.model_dump(),
+                config_identity(config),
                 project["delivery_entry"],
                 project["delivery_outputs"],
             ],
@@ -256,6 +311,8 @@ async def run_batches(
         argv = entry_program(scratch, project, [*config.args, *batch.args])
         before = time.monotonic()
         job = experiment_jobs.begin(runner, record, batch.id)
+        if evidence.get("workspace_ref"):
+            job["workspace_ref"] = evidence["workspace_ref"]
         runner.event(
             "experiment.job_prepared",
             "实验批次已分配任务 ID",
@@ -320,6 +377,7 @@ async def run_batches(
                     program=argv,
                     protect_workspace=True,
                     permitted_outputs=batch.outputs,
+                    permitted_directories=config.evidence_directories,
                     allow_unlisted_results=explicit,
                     working_directory=config.cwd,
                     on_spawn=record_process,
@@ -327,34 +385,56 @@ async def run_batches(
             )
             evidence["exit_codes"].extend(result["exit_codes"])
             job["exit_codes"] = result["exit_codes"]
+            process_failed = any(result["exit_codes"]) or not result["exit_codes"]
+            if process_failed:
+                evidence.update(
+                    failure_kind="process_error", failed_batch=batch.id,
+                    error="交付入口执行失败，请查看退出码和该批次原始日志。",
+                )
+            modified = []
+            unexpected = []
+            missing = [path for path in batch.outputs if not (scratch / path).is_file()]
             if result.get("integrity_changes"):
                 changes = result["integrity_changes"]
                 source_paths = set(file_entries(Path(data["candidate_snapshot"])))
                 modified = [path for path in changes if path in source_paths]
                 unexpected = [path for path in changes if path not in source_paths]
-                missing = [path for path in batch.outputs if not (scratch / path).is_file()]
-                evidence["missing"].extend(missing)
+                missing = [
+                    path for path in batch.outputs if not (scratch / path).is_file()
+                    or any(path.casefold() == actual.casefold() for actual in unexpected)
+                ]
+                unauthorized_unexpected = [
+                    p
+                    for p in unexpected
+                    if not (
+                        p.startswith("results/")
+                        or "/results/" in p
+                        or Path(p).suffix.lower()
+                        in {".svg", ".csv", ".png", ".md", ".json", ".txt"}
+                    )
+                ]
                 evidence["unexpected_outputs"] = unexpected
                 evidence["modified_candidate_paths"] = modified
-                def filename_key(path):
-                    name = Path(path)
-                    return ("".join(ch for ch in name.stem.casefold() if ch.isalnum()), name.suffix.casefold())
-
-                suggestions = {}
-                for expected in batch.outputs:
-                    matches = [path for path in unexpected if filename_key(path) == filename_key(expected)]
-                    if len(matches) == 1:
-                        suggestions[expected] = matches[0]
+                suggestions = output_path_suggestions(missing, unexpected)
                 evidence["path_suggestions"] = suggestions
-                details = []
-                if modified:
-                    details.append("实跑修改了候选文件：" + "、".join(modified))
-                if unexpected:
-                    details.append("实跑写出了未声明的路径：" + "、".join(unexpected))
-                if missing:
-                    details.append("缺少配置中的 " + str(len(missing)) + " 项必交成果")
-                evidence["error"] = "。".join(details)
-            if not result["passed"]:
+                if not process_failed and (modified or unauthorized_unexpected or missing):
+                    mismatch = (
+                        missing and not modified and len(suggestions) == len(missing)
+                        and len(set(suggestions.values())) == len(missing) == len(unexpected)
+                    )
+                    evidence.update(
+                        failure_kind=("candidate_modified" if modified else "path_mismatch" if mismatch else "unexpected_outputs"),
+                        failed_batch=batch.id,
+                    )
+                    details = []
+                    if modified:
+                        details.append("实跑修改了候选文件：" + "、".join(modified))
+                    if unauthorized_unexpected:
+                        details.append("实跑写出了未声明的路径：" + "、".join(unauthorized_unexpected))
+                    if missing:
+                        details.append("缺少配置中的 " + str(len(missing)) + " 项必交成果")
+                    evidence["error"] = "。".join(details)
+            if modified or process_failed:
                 return
             outputs = []
             total_size = 0
@@ -373,6 +453,12 @@ async def run_batches(
                     raise DomainError("必交产物含凭据，请修复导出程序后重新验收")
                 outputs.append((info, content))
             if evidence["missing"]:
+                kind = evidence.get("failure_kind") or ("missing_outputs" if outputs else "no_outputs")
+                evidence.update(failure_kind=kind, failed_batch=batch.id)
+                evidence["error"] = (
+                    "入口已正常退出，但本批次没有有效必交成果。" if kind == "no_outputs"
+                    else "入口已正常退出，但本批次仍缺少有效必交成果。"
+                )
                 return
             saved = []
             for item, content in outputs:
@@ -472,8 +558,10 @@ async def verify(runner):
         )
 
     try:
-        with TemporaryDirectory(prefix=".delivery-", dir=runner.root) as temporary:
-            scratch = Path(temporary)
+        with execution_workspace(runner.root, preserve=bool(config_for(project).evidence_directories)) as scratch:
+            if config_for(project).evidence_directories:
+                evidence["workspace_ref"] = scratch.relative_to(root_for(runner.project)).as_posix()
+                evidence["evidence_directories"] = config_for(project).evidence_directories
             copy_text(Path(data["candidate_snapshot"]), scratch)
             expected = project["delivery_outputs"]
             published = root_for(runner.project) / "workspace"
@@ -536,6 +624,12 @@ async def verify(runner):
             evidence["log"] = runner.artifact(
                 record, "logs/delivery-execution.txt", payload
             )
+        if not interrupted:
+            diagnose_failure(evidence, data.get("delivery_check") or {}, {
+                "entry": entry, "outputs": project["delivery_outputs"],
+                "execution": project.get("execution_config"),
+                "mode": data.get("execution_mode"),
+            })
         runner.update(delivery_check=evidence)
     message = (
         "交付入口运行成功，已归档本次生成的必交产物"
@@ -544,6 +638,8 @@ async def verify(runner):
             "交付成果验收未通过。" + evidence.get("error", "请查看运行日志和缺失产物。")
         )
     )
+    if evidence.get("next_action"):
+        message += " " + evidence["next_action"]
     runner.store.patch(
         record["id"],
         {

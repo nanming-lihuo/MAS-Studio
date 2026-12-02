@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryFile
 from .config import DomainError
-from .security import redact
+from .security import redact, safe_path
 from .files import IGNORE
 
 IMAGES = {
@@ -308,6 +308,7 @@ async def execute(
     program=None,
     protect_workspace=False,
     permitted_outputs=(),
+    permitted_directories=(),
     allow_unlisted_results=True,
     working_directory="",
     on_spawn=None,
@@ -318,6 +319,10 @@ async def execute(
             "隔离执行当前禁止联网，MySQL 任务请选择明确授权的可信本地模式"
         )
     work = Path(workspace)
+    directory_prefixes = tuple(
+        safe_path(work, name).relative_to(work.resolve()).as_posix() + "/"
+        for name in permitted_directories
+    )
     cwd = (work / working_directory).resolve()
     if not cwd.is_relative_to(work.resolve()) or not cwd.is_dir():
         raise DomainError("执行工作目录不存在或超出工作区")
@@ -464,7 +469,19 @@ async def execute(
                 path
                 for path in before.keys() | after.keys()
                 if before.get(path) != after.get(path)
-                and not (allow_unlisted_results and path.startswith("results/") and path not in before)
+                and not (
+                    path not in before and path.startswith(directory_prefixes)
+                )
+                and not (
+                    allow_unlisted_results
+                    and path not in before
+                    and (
+                        path.startswith("results/")
+                        or "/results/" in path
+                        or Path(path).suffix.lower()
+                        in {".csv", ".svg", ".png", ".jpg", ".json", ".md", ".txt"}
+                    )
+                )
             )
         if code or integrity_changes:
             break

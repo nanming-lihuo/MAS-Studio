@@ -31,6 +31,7 @@ const selectedEdge = ref<{ source: string; target: string } | null>(null);
 const icons: any = {
   implementation: Code2,
   review: ShieldCheck,
+  artifact_review: ShieldCheck,
   tests: FlaskConical,
   database: Database,
   architecture: Layers,
