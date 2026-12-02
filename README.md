@@ -88,27 +88,25 @@ python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 
 平台在**第 11 轮**完成交付：3,000 组独立重复、30,000,000 次真实求值，13 项必交产物全部通过交付校验并归档。
 
-**交付总览** —— 状态显示「验收通过 · 已交付」，四项验收（评审、测试、成果实跑）均为绿色：
-
-![项目交付总览](docs/screenshots/02-delivery-overview.png)
-
-**项目概览** —— 运行条显示当前查看的运行、执行节点数、使用模型，以及「查看运行总报告」「项目交付总览」入口：
+**项目概览** —— 可看到项目、当前运行和任务摘要。截图拍摄时仍显示运行中，是历史界面状态；最终完成状态以运行记录和下方核验报告为准。
 
 ![项目概览与运行状态](docs/screenshots/01-project-overview.png)
 
-**运行总报告** —— 汇总各阶段的验证结论、证据引用与产物链接，可逐项回查：
+**交付记录与文档区域** —— 顶部的运行栏、状态标记、报告入口和右侧领航助手构成项目导航。截图中间处于文件加载状态，不据此宣称已经显示报告正文或完整文件清单。
 
-![运行总报告](docs/screenshots/03-run-report.png)
+![项目交付记录界面](docs/screenshots/02-delivery-overview.png)
 
-**文档与代码** —— 交付的源码、十张收敛曲线 SVG、统计 CSV 和总结报告，可按节点/尝试追溯：
+**交付总览正文** —— 实际文件预览可显示运行状态、候选版本与成果引用；截图中展示的是 `delivery.md`。
 
-![文档与代码产物](docs/screenshots/04-files.png)
+![交付总览正文](docs/screenshots/04-files.png)
+
+详见[真实实验案例与复核方法](docs/optimization-case-study.md)，含汇总图、独立曲线与完整证据边界。
 
 **交付的十张收敛曲线之一（Levy 函数）**：
 
 ![Levy 收敛曲线](docs/screenshots/levy-convergence.png)
 
-数据来源与统计口径在[交付总结报告](docs/current-status.md)中说明：曲线是 100 次重复的逐求值历史最优均值，终点取第 10,000 次求值的历史最优值；独立复算脚本可从原始记录重算统计与图表。
+数据来源与统计口径在[真实实验案例](docs/optimization-case-study.md)中说明：曲线是 100 次重复的逐求值历史最优均值，终点取第 10,000 次求值的历史最优值；独立复算脚本可从原始记录重算统计与图表。
 
 ---
 
@@ -118,7 +116,8 @@ python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 - [平台演进路线图与实测复盘](docs/roadmap.md)：基于真实运行审计的系统性瓶颈分析与技术攻坚路线
 - [存储升级、运行历史与连接复用](docs/storage-upgrades.md)：数据库迁移、分页、Worker 轮询与固定回放的验证范围
 - [跨轮 Token 与读取核查](docs/iteration-cost-audit.md)：实际用量、未知额度和会话历史重放的诊断方法
-- [当前交接状态](docs/current-status.md)：实验进度、已完成验证、剩余验收和继续入口
+- [真实实验案例与复核方法](docs/optimization-case-study.md)：平台截图、实验结果、独立验证与现有功能
+- [当前交接状态](docs/current-status.md)：实验最终状态、成果位置与剩余待办
 - [能力矩阵与验证范围](docs/requirements.md)：当前支持的多语言、执行隔离与产物验证边界
 - [模型与运行预算设置](docs/model-settings.md)：多级思考强度、单次输出放宽与 Token 治理策略
 - [执行验收与回归操作](docs/platform-validation.md)：自动化测试套件与浏览器端到端测试运行指南
