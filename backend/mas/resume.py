@@ -1,0 +1,81 @@
+"""Resume a run, its interrupted nodes and its queue entry in one transaction."""
+
+import json
+
+from .config import DomainError
+from .store import now
+
+
+ACTIVE = {'queued', 'running', 'paused'}
+RETRYABLE = {'failed', 'interrupted', 'waiting_provider', 'environment_required',
+             'budget_exhausted', 'needs_input'}
+
+
+def resume_run(store, original, updates, instruction, retry_steps):
+    run_id = original['id']
+    with store.connect(transaction=True) as db:
+        row = db.execute("SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)).fetchone()
+        if not row or row['version'] != original['version']:
+            raise DomainError('运行已变化，请刷新后继续', 409)
+        data = json.loads(row['data'])
+        if data.get('archived_at') or data.get('status') == 'passed':
+            raise DomainError('当前运行不能原地恢复，请刷新后检查', 409)
+        if db.execute(
+            "SELECT 1 FROM objects WHERE kind='run' AND project_id=? AND id<>? "
+            "AND json_extract(data,'$.status') IN ('queued','running','paused') LIMIT 1",
+            (row['project_id'], run_id),
+        ).fetchone():
+            raise DomainError('本项目已有其他活动运行', 409)
+        job = db.execute('SELECT * FROM jobs WHERE run_id=?', (run_id,)).fetchone()
+        queue_repaired = data.get('status') == 'queued' and (not job or job['state'] not in {'queued', 'running'})
+        requeue = data.get('status') not in ACTIVE or queue_repaired
+        if requeue and job and job['state'] == 'running':
+            raise DomainError('工作进程仍持有此运行，请等待收尾后继续', 409)
+        if retry_steps and data.get('status') in ACTIVE:
+            raise DomainError('请在运行停止后核对工具结果', 409)
+
+        nodes = [store.decode(node) for node in db.execute(
+            "SELECT * FROM objects WHERE kind='node' AND parent_id=? AND "
+            "(json_extract(data,'$.status') IN ('failed','interrupted','waiting_provider',"
+            "'environment_required','budget_exhausted','needs_input') "
+            "OR json_extract(data,'$.interrupted_tool_step') IS NOT NULL)", (run_id,),
+        )]
+        if data.get('status') == 'needs_input' and any(
+            node['data'].get('status') == 'needs_input' and not node['data'].get('member_of')
+            and (node['data'].get('decision_request') or {}).get('id') for node in nodes
+        ):
+            raise DomainError('请在运行界面分别答复有编号的节点问题', 409)
+        interrupted = {(node['data'].get('interrupted_tool_step') or {}).get('id'): node['id'] for node in nodes}
+        if set(retry_steps) - interrupted.keys():
+            raise DomainError('部分工具记录已变化，请刷新', 409)
+        at = now()
+        for node in nodes:
+            state = node['data']
+            changed = False
+            step = state.get('interrupted_tool_step') or {}
+            if step.get('id') in retry_steps:
+                state['interrupted_tool_step'] = None
+                changed = True
+                db.execute('INSERT INTO events(run_id,node_id,type,at,data) VALUES(?,?,?,?,?)',
+                           (run_id, node['id'], 'node.tool_retry_authorized', at,
+                            json.dumps({'message': '用户核查后允许重试工具', 'id': step['id']}, ensure_ascii=False)))
+            if requeue and state.get('status') in RETRYABLE:
+                state.update(status='pending', interrupt_requested=False, error='')
+                changed = True
+            if changed:
+                db.execute('UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?',
+                           (json.dumps(state, ensure_ascii=False), at, node['id']))
+        data.update(updates)
+        if requeue:
+            data['status'] = 'queued'
+        elif data.get('status') == 'paused':
+            data['status'] = 'running'
+        db.execute('UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?',
+                   (json.dumps(data, ensure_ascii=False), at, run_id))
+        if requeue:
+            db.execute("INSERT INTO jobs(run_id,state) VALUES(?,'queued') ON CONFLICT(run_id) "
+                       "DO UPDATE SET state='queued',owner=NULL,lease_until=0", (run_id,))
+        db.execute('INSERT INTO events(run_id,node_id,type,at,data) VALUES(?,NULL,?,?,?)',
+                   (run_id, 'run.resume', at, json.dumps({'message': '用户继续执行', 'instruction': instruction,
+                                                         'queue_repaired': queue_repaired}, ensure_ascii=False)))
+    return store.get(run_id)

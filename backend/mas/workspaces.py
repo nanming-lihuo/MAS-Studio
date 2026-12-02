@@ -23,7 +23,7 @@ def family_id(project, records):
 
 
 def family(store, id, include_deleted=False, include_archived=False):
-    records = {p["id"]: p for p in store.list("project", limit=10000)}
+    records = {p["id"]: p for p in store.iter_all("project")}
     if id not in records:
         raise DomainError("项目不存在", 404)
     root = family_id(records[id], records)
@@ -51,7 +51,7 @@ def revision_number(store, id):
 
 
 def grouped(store, deleted=False):
-    records = {p["id"]: p for p in store.list("project", limit=10000)}
+    records = {p["id"]: p for p in store.iter_all("project")}
     groups = {}
     for p in records.values():
         if bool(p["data"].get("deleted")) != deleted:

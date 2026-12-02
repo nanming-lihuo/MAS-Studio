@@ -103,6 +103,8 @@ def prepare(store, project_id, run_id, *, draft=False):
     prefix = "mas_draft_" if draft else "mas_"
     schema = prefix + project_id + "_" + run_id[:8]
     user = prefix + run_id
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", schema) or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", user):
+        raise DomainError("数据库 schema 或账号标识不合法，未发送管理语句")
     if not existing:
         existing = store.create(
             "database_binding",

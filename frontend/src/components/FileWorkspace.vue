@@ -23,6 +23,7 @@ import { readDraft, writeDraft, clearDraft } from "../drafts";
 import ResizeHandle from "./ResizeHandle.vue";
 import { panelSize } from "../panelSizes";
 import { fileTree, flattenTree } from "../fileTree";
+import { matchesFileScope } from "../fileScopes";
 const fileListWidth = ref(panelSize("mas.files.width", 211, 150, 560));
 const props = defineProps<{
   projectId: string;
@@ -30,6 +31,8 @@ const props = defineProps<{
   openPath?: string;
   running?: boolean;
   parentVersion?: number;
+  totalFiles?: number;
+  truncated?: boolean;
 }>();
 const emit = defineEmits<{
   (e: "notice", message: string): void;
@@ -80,12 +83,19 @@ const visible = computed(() =>
       (f.path + " " + (f.display_path || ""))
         .toLowerCase()
         .includes(filter.value.toLowerCase()) &&
-      (!category.value || f.category === category.value),
+      matchesFileScope(f, category.value),
   ),
 );
 const category = ref(""),
   physical = ref(false),
   collapsed = ref(new Set<string>());
+let initialScopeSelected = false;
+watch(() => props.files, (items) => {
+  if (!initialScopeSelected && items.length) {
+    category.value = items.some((item) => item.path.startsWith("workspace/")) ? "workspace" : "";
+    initialScopeSelected = true;
+  }
+}, { immediate: true });
 const tree = computed(() => fileTree(visible.value, physical.value));
 const rows = computed(() =>
   flattenTree(tree.value, collapsed.value, !!filter.value),
@@ -206,6 +216,8 @@ async function copyPath(path: string, absolute = false) {
   menu.value = null;
 }
 async function open(path: string) {
+  const entry = props.files.find((item) => item.path === path);
+  if (entry && !matchesFileScope(entry, category.value)) category.value = entry.category || "";
   if (props.files.some((file) => file.path === path && file.download)) {
     window.location.assign(`/api/projects/${props.projectId}/delivery-file?path=${encodeURIComponent(path)}`);
     return;
@@ -417,7 +429,8 @@ defineExpose({ open });
       </div>
       <div class="file-navigation-tools">
         <select v-model="category" aria-label="文件分类">
-          <option value="">全部文件</option>
+          <option value="workspace">当前工作区</option>
+          <option value="">全部（含运行记录）</option>
           <option value="reports">报告中心</option>
           <option value="code">交付代码</option>
           <option value="documents">设计与文档</option>
@@ -432,8 +445,9 @@ defineExpose({ open });
         ><button class="quiet small" @click="collapseAll">折叠</button>
       </div>
       <div class="files-count">
-        显示 {{ visible.length }} / {{ files.length }} 个本版本文件<br />
-        工作副本 {{ workingFileCount }} · 本版运行文件 {{ runFileCount }}
+        当前显示 {{ visible.length }} 项 · 已载入 {{ files.length }} / {{ totalFiles ?? files.length }} 项<br />
+        工作区文件 {{ workingFileCount }} · 已载入运行记录 {{ runFileCount }}
+        <small v-if="truncated">运行记录较多，列表已截断；当前工作区优先保留，完整记录仍在本机。</small>
       </div>
       <div v-if="parentVersion !== undefined" class="files-count">
         上一基线版本的过程文档和报告保存在 v{{ parentVersion }}。

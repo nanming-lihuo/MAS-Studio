@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import DATA, DomainError
+from .loops import scope as loop_scope, LoopBudgetExceeded
+from .schema import migrate
+from . import pagination
+from .sqlite_pool import Connections
 
 
 def now():
@@ -19,42 +23,56 @@ def uid():
     return uuid.uuid4().hex[:16]
 
 
+def budget_loop(db, run, run_id, node_id):
+    seen = set()
+    while node_id and node_id not in seen and len(seen) < 32:
+        seen.add(node_id)
+        row = db.execute("SELECT data,parent_id FROM objects WHERE id=? AND kind='node'", (node_id,)).fetchone()
+        if not row or row['parent_id'] != run_id:
+            return None
+        state = json.loads(row['data'])
+        if loop := loop_scope(run.get('graph', {}), state):
+            return loop
+        node_id = state.get('member_of') or state.get('rework_of')
+    return None
+
+
 class Store:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, pool_size=0):
         self.path = Path(path or DATA / "studio.sqlite3")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
-            db.executescript("""
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS objects (
-              id TEXT PRIMARY KEY, kind TEXT NOT NULL, project_id TEXT, parent_id TEXT,
-              version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS objects_kind ON objects(kind,project_id,created_at);
-            CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,
-              node_id TEXT,type TEXT NOT NULL,at TEXT NOT NULL,data TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS events_run ON events(run_id,seq);
-            CREATE TABLE IF NOT EXISTS jobs(run_id TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'queued',owner TEXT,
-              lease_until REAL NOT NULL DEFAULT 0,heartbeat REAL NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-            INSERT OR IGNORE INTO meta VALUES('schema_version','1');
-            """)
+        self._connections = Connections(self.path, pool_size)
+        try:
+            with self.connect() as db:
+                migrate(db)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self._connections.close()
 
     @contextmanager
     def connect(self, transaction=False):
-        db = sqlite3.connect(self.path, timeout=20)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=20000")
-        db.execute("PRAGMA foreign_keys=ON")
+        db = self._connections.take()
+        reusable = False
         try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=20000")
+            db.execute("PRAGMA foreign_keys=ON")
             if transaction:
                 db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
+            reusable = True
         except BaseException:
-            db.rollback()
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
             raise
         finally:
-            db.close()
+            self._connections.release(db, reusable)
 
     @staticmethod
     def decode(row):
@@ -94,6 +112,21 @@ class Store:
             raise DomainError("记录不存在", 404)
         return self.decode(row)
 
+    def has_active_run(self, project_id, *, exclude_id=None):
+        with self.connect() as db:
+            return bool(db.execute(
+                "SELECT 1 FROM objects WHERE kind='run' AND project_id=? "
+                "AND json_extract(data,'$.status') IN ('queued','running','paused') "
+                "AND id<>? LIMIT 1", (project_id, exclude_id or ''),
+            ).fetchone())
+
+    def first_call_started_at(self, run_id):
+        with self.connect() as db:
+            return db.execute(
+                "SELECT MIN(NULLIF(json_extract(data,'$.started_at'),'')) FROM objects "
+                "WHERE kind='call' AND parent_id=?", (run_id,),
+            ).fetchone()[0]
+
     def list(self, kind, project_id=None, parent_id=None, limit=200):
         sql, args = "SELECT * FROM objects WHERE kind=?", [kind]
         if project_id is not None:
@@ -106,6 +139,40 @@ class Store:
         args.append(limit)
         with self.connect() as db:
             return [self.decode(r) for r in db.execute(sql, args).fetchall()]
+
+    def page(self, kind, project_id=None, parent_id=None, *, limit=200, cursor=None):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise DomainError('每页记录数量须为 1–1000')
+        if (not isinstance(kind, str) or not kind
+                or any(value is not None and not isinstance(value, str) for value in (project_id, parent_id))):
+            raise DomainError('分页查询范围无效')
+        scope = [kind, project_id, parent_id]
+        boundary = pagination.decode(cursor, scope)
+        sql, args = 'SELECT * FROM objects WHERE kind=?', [kind]
+        for field, value in [('project_id', project_id), ('parent_id', parent_id)]:
+            if value is not None:
+                sql += ' AND ' + field + '=?'
+                args.append(value)
+        if boundary:
+            sql += ' AND (created_at,id)<(?,?)'
+            args.extend(boundary)
+        sql += ' ORDER BY created_at DESC,id DESC LIMIT ?'
+        args.append(limit+1)
+        with self.connect() as db:
+            rows = db.execute(sql, args).fetchall()
+        more = len(rows) > limit
+        rows = rows[:limit]
+        return {'items': [self.decode(row) for row in rows], 'has_more': more,
+                'next_cursor': pagination.encode(scope, rows[-1]) if more else None, 'limit': limit}
+
+    def iter_all(self, kind, project_id=None, parent_id=None, *, page_size=200):
+        cursor = None
+        while True:
+            page = self.page(kind, project_id, parent_id, limit=page_size, cursor=cursor)
+            yield from page['items']
+            cursor = page['next_cursor']
+            if cursor is None:
+                return
 
     def update(self, id, data, version):
         with self.connect(transaction=True) as db:
@@ -294,6 +361,32 @@ class Store:
                 (time.time() + 30, time.time(), run_id, owner),
             ).rowcount
 
+    def poll_active(self, ids, owner):
+        """Read cancellation and renew only this worker's running leases atomically."""
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        if len(ids) > 1000:
+            raise DomainError('活动任务轮询一次最多 1000 条')
+        marks = ','.join('?' for _ in ids)
+        with self.connect(transaction=True) as db:
+            rows = db.execute(
+                "SELECT objects.id,objects.kind,json_extract(objects.data,'$.cancel_requested') AS cancelled,"
+                "jobs.owner,jobs.state FROM objects LEFT JOIN jobs ON jobs.run_id=objects.id "
+                f"WHERE objects.id IN ({marks})", ids,
+            ).fetchall()
+            result = {row['id']: {'kind': row['kind'], 'cancel_requested': bool(row['cancelled']),
+                                 'lease_owned': row['owner'] == owner and row['state'] == 'running'}
+                      for row in rows}
+            owned = [id for id, state in result.items() if state['lease_owned']]
+            if owned:
+                at = time.time()
+                db.execute(
+                    f"UPDATE jobs SET lease_until=?,heartbeat=? WHERE run_id IN ({','.join('?' for _ in owned)}) "
+                    "AND owner=? AND state='running'", [at + 30, at, *owned, owner],
+                )
+        return result
+
     def finish(self, run_id, owner):
         with self.connect() as db:
             db.execute(
@@ -338,7 +431,7 @@ class Store:
                 recovered = reconcile(checkpoint)
                 if recovered != checkpoint:
                     self.patch(row[0], {"delivery_batches": recovered})
-            for node in self.list("node", parent_id=row[0], limit=1000):
+            for node in self.iter_all("node", parent_id=row[0]):
                 if node["data"].get("pending_context_compaction"):
                     from . import compaction
 
@@ -356,7 +449,7 @@ class Store:
                             "ended_at": now(),
                         },
                     )
-            for call in self.list("call", parent_id=row[0], limit=1000):
+            for call in self.iter_all("call", parent_id=row[0]):
                 if call["data"].get("status") == "running":
                     self.patch(
                         call["id"],
@@ -377,13 +470,18 @@ class Store:
             )
             self.event(row[0], "interrupted", {"message": "租约已过期，等待用户恢复"})
 
-    def reserve_call(self, run_id, estimated_tokens):
+    def reserve_call(self, run_id, estimated_tokens, node_id=None):
         with self.connect(transaction=True) as db:
             row = db.execute(
                 "SELECT data FROM objects WHERE id=?", (run_id,)
             ).fetchone()
             data = json.loads(row[0])
             budget = data["budget"]
+            loop = budget_loop(db, data, run_id, node_id)
+            if loop and loop.get("max_tokens") is not None:
+                charged = data.get("loop_tokens", {}).get(loop["id"], 0)
+                if charged + estimated_tokens > loop["max_tokens"]:
+                    raise LoopBudgetExceeded("循环 " + loop["id"] + " 的 token 预算不足以预留本次输入与输出；已停止且保留证据")
             if (
                 budget.get("max_calls") is not None
                 and data.get("calls_reserved", 0) >= budget["max_calls"]
@@ -397,17 +495,22 @@ class Store:
                 raise DomainError("剩余 token 预算不足以预留本次输入及输出")
             data["calls_reserved"] = data.get("calls_reserved", 0) + 1
             data["tokens_charged"] = data.get("tokens_charged", 0) + estimated_tokens
+            if loop:
+                data["loop_tokens"] = {**data.get("loop_tokens", {}), loop["id"]: data.get("loop_tokens", {}).get(loop["id"], 0) + estimated_tokens}
             db.execute(
                 "UPDATE objects SET data=?,version=version+1 WHERE id=?",
                 (json.dumps(data, ensure_ascii=False), run_id),
             )
 
-    def settle_tokens(self, run_id, reservation, actual):
+    def settle_tokens(self, run_id, reservation, actual, node_id=None):
         with self.connect(transaction=True) as db:
             row = db.execute(
                 "SELECT data FROM objects WHERE id=?", (run_id,)
             ).fetchone()
             data = json.loads(row[0])
+            loop = budget_loop(db, data, run_id, node_id)
+            if loop:
+                data["loop_tokens"] = {**data.get("loop_tokens", {}), loop["id"]: max(0, data.get("loop_tokens", {}).get(loop["id"], 0) - reservation + actual)}
             data["tokens_charged"] = max(
                 0, data.get("tokens_charged", 0) - reservation + actual
             )

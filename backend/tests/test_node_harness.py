@@ -6,9 +6,42 @@ from mas import compaction, public_search
 from mas.assistant import Assistant
 from mas.config import DomainError
 from mas.decisions import answer
-from mas.resources import Resources
 from mas.providers import Providers
+from mas.resources import Resources
 from mas.store import Store
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_last_steps_are_available_for_draft_work_even_after_a_repeated_read(corrected):
+    resources = Resources()
+    read = {"read": [{"ref": "file:service.py"}]}
+    edit = {"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}
+    final = {"summary": "saved", "files": {}, "use_checkpoint": True}
+    responses = iter([read, edit if corrected else read, final])
+    requested = []
+    changes = []
+
+    async def call(prompt):
+        requested.append(prompt)
+        return next(responses)
+
+    async def draft(action):
+        changes.append(action)
+        return {"revision": 1}
+
+    def unexpected_read(*args):
+        pytest.fail("A reserved edit step was consumed by a read")
+
+    value = asyncio.run(resources.complete(
+        call, "repair task", unexpected_read, rounds=1,
+        on_draft=draft, reserve_edit_steps=2,
+    ))
+    assert "用于保存草稿或执行自检" in requested[1]
+    assert changes == ([edit["draft"]] if corrected else [])
+    if corrected:
+        assert value == final
+    else:
+        assert value["status"] == "needs_input"
 
 
 def test_assistant_reuses_saved_summary_in_its_own_scope(tmp_path):

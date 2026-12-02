@@ -39,6 +39,70 @@ def test_older_long_tool_result_is_projected_as_readable_artifact(tmp_path):
     assert any(old in message["content"] for message in session.messages())
 
 
+def test_source_stays_visible_until_context_pressure_requires_archiving(tmp_path):
+    store = Store(tmp_path / "visible.sqlite3")
+    runner = build_runner(store, tmp_path)
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    session = NodeSession(store, node)
+    session.start("Read and edit the source")
+    path = f"runs/{runner.id}/artifacts/{node['id']}/attempt-1/tools/first.json"
+    for marker in ("first", "second", "third"):
+        session.tool_result([{"ref": "file:source.py", "text": marker * 1500}], path)
+    visible = json.dumps(asyncio.run(session.project(input_limit=128000)))
+    assert all(marker * 1500 in visible for marker in ("first", "second", "third"))
+    pressured = session.project_tool_results(session.messages(), input_limit=10000)
+    assert "omitted_characters" in json.dumps(pressured)
+    assert "first" * 1500 in json.dumps(session.messages())
+
+
+def test_status_and_cache_pointers_do_not_evict_source_when_pressure_is_bounded(tmp_path):
+    store = Store(tmp_path / "pointer.sqlite3")
+    runner = build_runner(store, tmp_path)
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    session = NodeSession(store, node)
+    path = f"runs/{runner.id}/artifacts/{node['id']}/attempt-1/tools/first.json"
+    session.tool_result([{"ref": "file:needed.py", "text": "SOURCE" * 1000}], path)
+    session.tool_result([{"text": "OLDER" * 10000}], path)
+    session.tool_result([{"already_read": True, "cached_ref": "read-cache:one"}], path)
+    session.tool_result([{"draft": {"revision": 0}}], path)
+    projected = session.project_tool_results(session.messages(), 15000)
+    assert "SOURCE" * 1000 in json.dumps(projected)
+    assert "OLDER" * 10000 not in json.dumps(projected)
+
+
+def test_literal_search_explains_unsupported_alternatives():
+    resources = Resources()
+    resources.add("file:main.py", "main.py", lambda: "def first(): pass\ndef second(): pass")
+    result = resources.search("first|second", "", ())
+    assert result["matches"] == []
+    assert "字面匹配" in result["note"]
+
+
+@pytest.mark.parametrize("read_current", [True, False])
+def test_review_requires_reading_the_current_candidate_before_a_verdict(tmp_path, monkeypatch, read_current):
+    store = Store(tmp_path / "review-proof.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    snapshot = tmp_path / "candidate"
+    write_batch(snapshot, {"service.py": "def add(a, b): return a + b\n"})
+    runner.update(candidate_version="new-version", candidate_snapshot=str(snapshot))
+    runner.providers.save("fixture", {"base_url": "https://example.com", "protocol": "responses", "model": "fixture", "api_key": "fixture"})
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "review")
+    node = runner.ensure_node(definition, 1)
+    store.patch(node["id"], {"context_documents": [{"ref": "candidate-file:service.py", "candidate_version": "old-version", "characters": 100}]})
+    final = {"verdict": "changes_requested", "issues": [{"file": "service.py"}], "summary": "checked", "files": {}}
+    responses = iter([{"read": [{"ref": "candidate-file:service.py"}]}, final] if read_current else [final])
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps(next(responses)), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    if read_current:
+        assert asyncio.run(runner.model(node, "system", "review"))["summary"] == "checked"
+    else:
+        with pytest.raises(DomainError, match="尚未读取本次冻结候选"):
+            asyncio.run(runner.model(node, "system", "review"))
+
+
 def test_nodes_share_locations_for_the_same_frozen_candidate(tmp_path, monkeypatch):
     store = Store(tmp_path / "shared-locations.sqlite3")
     runner = build_runner(store, tmp_path, Runner)
@@ -118,6 +182,153 @@ def test_active_model_switch_applies_to_next_call_in_same_node(tmp_path, monkeyp
     assert value["summary"] == "done"
     assert seen == [("fixture", 2048), ("replacement-model", 4096)]
     assert runner.data()["status"] == "running"
+
+
+def test_failed_compaction_is_not_sent_twice_and_session_is_renewed(tmp_path):
+    store = Store(tmp_path / "renew.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    session.start("Keep all agreed outputs")
+    session.append("user", "Confirmed seed 42", kind="human_reply", decision_id="seed")
+    for i in range(10):
+        session.append("user", str(i) + "x" * 1800, kind="tool_result")
+    old_id = session.id
+    calls = []
+
+    async def summarize(prefix, previous):
+        calls.append(prefix)
+        return None
+
+    with pytest.raises(DomainError):
+        asyncio.run(session.project(summarize, input_limit=6000))
+    projection = asyncio.run(session.project(summarize, input_limit=6000))
+    assert len(calls) == 1
+    assert session.id != old_id
+    assert store.get(node["id"])["data"]["session_id"] == session.id
+    with store.connect() as db:
+        count = db.execute(
+            "SELECT count(*) FROM events WHERE type='node.session_message' "
+            "AND json_extract(data,'$.session_id')=?", (old_id,),
+        ).fetchone()[0]
+    assert count == 12
+    assert "Confirmed seed 42" in json.dumps(projection)
+    assert "Keep all agreed outputs" in json.dumps(projection)
+
+
+def test_third_successful_compaction_renews_without_losing_the_task(tmp_path):
+    store = Store(tmp_path / "three-compactions.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    session.start("Preserve output contract")
+    store.patch(session.id, {"compaction_count": 2})
+    for i in range(10):
+        session.append("user", str(i) + "x" * 1800, kind="tool_result")
+    old_id = session.id
+
+    async def summarize(prefix, previous):
+        return "Verified handoff. Read old evidence if needed."
+
+    asyncio.run(session.project(summarize, input_limit=6000))
+    assert old_id != session.id
+    restored = NodeSession(store, store.get(node["id"]))
+    assert restored.id == session.id
+    projected = json.dumps(asyncio.run(restored.project()))
+    assert "Verified handoff" in projected and "Preserve output contract" in projected
+    assert store.get(session.id)["data"]["previous_session_id"] == old_id
+
+
+def test_read_cache_reuses_same_version_but_rereads_changed_content(tmp_path):
+    store = Store(tmp_path / "reads.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    text = ["ORIGINAL_CONTENT"]
+    observed = []
+
+    async def read_once(ref):
+        session.append("user", "Read the current version", kind="continuation")
+        resources = Resources()
+        resources.add(ref, "service.py", lambda: text[0])
+        replies = iter([{"read": [{"ref": ref}]}, {"summary": "done"}])
+
+        async def call(prompt):
+            return next(replies)
+
+        def capture(result):
+            observed.extend(result)
+
+        return await resources.complete(call, "task", lambda *args: None,
+                                        rounds=2, session=session, on_tool_result=capture)
+
+    asyncio.run(read_once("file:service.py"))
+    asyncio.run(read_once("candidate-file:service.py"))
+    text[0] = "CHANGED_CONTENT"
+    asyncio.run(read_once("file:service.py"))
+    assert any(item.get("already_read") for item in observed)
+    assert any(item.get("text") == "ORIGINAL_CONTENT" for item in observed)
+    assert any(item.get("text") == "CHANGED_CONTENT" for item in observed)
+
+
+def test_large_configured_window_is_used_for_the_node_session(tmp_path, monkeypatch):
+    store = Store(tmp_path / "window.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    runner.update(context_input_tokens=128000)
+    record = runner.new_node(next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"))
+    limits = []
+    project = NodeSession.project
+
+    async def capture(self, summarize=None, input_limit=None):
+        limits.append(input_limit)
+        return await project(self, summarize, input_limit)
+
+    async def generate(*args, **kwargs):
+        return {"text": '{"summary":"done","files":{"service.py":"VALUE=1"}}', "call_id": "window-call"}
+
+    monkeypatch.setattr(NodeSession, "project", capture)
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.model(record, "system", "task"))
+    assert limits[0] == 128000 - 2048 - 4096
+
+
+def test_python_outline_and_symbol_return_only_the_requested_definition():
+    resources = Resources()
+    resources.add("file:module.py", "module.py", lambda: (
+        "HEADER = 1\nclass Solver:\n    def run(self):\n        return 42\nTAIL = 9\n"
+    ))
+    replies = iter([
+        {"read": [{"ref": "file:module.py", "outline": True}]},
+        {"read": [{"ref": "file:module.py", "symbol": "Solver.run"}]},
+        {"files": {}, "summary": "done"},
+    ])
+    observed = []
+
+    async def call(prompt):
+        return next(replies)
+
+    def capture(items):
+        observed.extend(items)
+
+    asyncio.run(resources.complete(call, "task", lambda *args: None,
+                                   rounds=3, on_tool_result=capture))
+    assert observed[0]["symbols"][1]["symbol"] == "Solver.run"
+    assert observed[1]["lines"] == [3, 4]
+    assert "return 42" in observed[1]["text"] and "TAIL" not in observed[1]["text"]
+
+
+def test_pending_session_only_replays_unprocessed_model_responses(tmp_path):
+    store = Store(tmp_path / "pending.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    result = {"status": "needs_input", "decision_request": {"question": "Which input?"}}
+    session.response(result)
+    assert session.pending() == result
+    session.human_question({"id": "scope", "question": "Which input?"})
+    assert session.pending() is None
+    session.append("assistant", "Preserved error pointer", kind="invalid_response")
+    assert session.pending() is None
 
 
 def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monkeypatch):
