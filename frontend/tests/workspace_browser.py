@@ -61,6 +61,14 @@ def check_node_conversation(page, store, project_ids, graph, budget):
                                         'source_refs': ['session:fixture:1']},
         'call_id': 'fixture-answer',
     }, project_id=project_id, parent_id=run['id'])
+    unknown_call = store.create('call', {
+        'node_id': nodes[0]['id'], 'status': 'interrupted', 'output': 'partial',
+        'usage_known': False, 'reservation_tokens': 128,
+    }, project_id=project_id, parent_id=run['id'])
+    unknown = store.create('clarification', {
+        'node_id': nodes[0]['id'], 'target_id': nodes[1]['id'],
+        'question': '核查未知响应', 'status': 'unknown', 'call_ids': [unknown_call['id']],
+    }, project_id=project_id, parent_id=run['id'])
     requests = []
     page.on("request", lambda request: requests.append(request.url)
             if "/session?" in request.url else None)
@@ -84,7 +92,12 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     page.unroute(question_pattern)
     clarification.get_by_role('button', name='重试加载', exact=True).click()
     expect(clarification.get_by_text('澄清距离单位', exact=True)).to_be_visible()
-    expect(clarification.get_by_text('向上游提问', exact=True)).to_be_visible()
+    unknown_article = clarification.locator('article').filter(has_text='核查未知响应')
+    unknown_article.get_by_role('button', name='核查未知调用').click()
+    expect(unknown_article.get_by_text('部分响应', exact=False)).to_be_visible()
+    expect(unknown_article.get_by_text('用量未知', exact=False)).to_be_visible()
+    assert store.get(unknown['id'])['data']['status'] == 'unknown'
+    expect(clarification.get_by_text('向上游提问', exact=True).first).to_be_visible()
     expect(clarification.get_by_text('来源：session:fixture:1', exact=True)).to_be_visible()
     expect(clarification.locator('script')).to_have_count(0)
     expect(clarification.get_by_text('单位为米 <script>not executable</script>', exact=True)).to_be_visible()
@@ -137,7 +150,7 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     expect(clarification.get_by_text('此节点暂无内部澄清记录。', exact=True)).to_be_visible()
     page.unroute(incoming_pattern)
     clarification.get_by_role('button', name='刷新澄清记录', exact=True).click()
-    expect(clarification.get_by_text('收到下游提问', exact=True)).to_be_visible()
+    expect(clarification.get_by_text('收到下游提问', exact=True).first).to_be_visible()
     expect(clarification.get_by_text('澄清距离单位', exact=True)).to_be_visible()
 
     message(1, "assistant", "旧项目延迟消息不得串入", "response")

@@ -1447,6 +1447,37 @@ async def node_clarifications(run_id: str, node_id: str):
     ], 'truncated': len(rows) > 100}
 
 
+@app.get("/api/runs/{run_id}/nodes/{node_id}/clarifications/{question_id}/inspection")
+async def inspect_clarification(run_id: str, node_id: str, question_id: str):
+    run = store.get(run_id, "run")
+    project(run["project_id"])
+    node = store.get(node_id, "node")
+    question = store.get(question_id, "clarification")
+    data = question["data"]
+    if (node["parent_id"] != run_id or node["project_id"] != run["project_id"]
+            or question["parent_id"] != run_id or question["project_id"] != run["project_id"]
+            or node_id not in (data.get("node_id"), data.get("target_id"))):
+        raise DomainError("澄清记录不属于该运行或节点", 404)
+    if data.get("status") != "unknown":
+        raise DomainError("仅可核查结果未知的澄清", 409)
+    ids = list(dict.fromkeys([*(data.get("call_ids") or []), *([data["call_id"]] if data.get("call_id") else [])]))
+    calls = []
+    for call_id in ids:
+        call = store.get(call_id, "call")
+        if (call["parent_id"] != run_id or call["project_id"] != run["project_id"]
+                or call["data"].get("node_id") != data.get("node_id")):
+            raise DomainError("调用记录与澄清归属不一致", 409)
+        value = call["data"]
+        output = value.get("output") or ""
+        status = value.get("status")
+        calls.append({"id": call_id, "status": status,
+                      "response": "complete" if status == "completed" else "partial" if output else "none",
+                      "characters": len(output), "usage_known": value.get("usage_known", False),
+                      "reservation_tokens": value.get("reservation_tokens")})
+    return {"status": "unknown", "calls": calls,
+            "note": "只读核查不会重试调用、改变澄清状态或释放未知用量。"}
+
+
 @app.get("/api/calls/{id}")
 async def call_content(
     id: str, part: str = "output", offset: int = 0, limit: int = 20000

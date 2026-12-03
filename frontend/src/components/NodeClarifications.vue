@@ -15,7 +15,7 @@ let generation = 0;
 let controller: AbortController | undefined;
 watch(() => [props.runId, props.nodeId], () => {
   generation++; controller?.abort(); expanded.value = false;
-  loading.value = false; items.value = []; error.value = ""; truncated.value = false;
+  loading.value = false; items.value = []; error.value = ""; truncated.value = false; inspection.value = {};
 });
 onBeforeUnmount(() => { generation++; controller?.abort(); });
 const statuses: Record<string, string> = {
@@ -41,6 +41,19 @@ async function load() {
   } finally { if (current === generation) loading.value = false; }
 }
 function toggle() { expanded.value = !expanded.value; if (expanded.value) void load(); }
+const inspection = ref<Record<string, any>>({});
+async function inspectUnknown(item: Question) {
+  const current = generation;
+  error.value = "";
+  try {
+    const result = await api(
+      `/runs/${encodeURIComponent(props.runId)}/nodes/${encodeURIComponent(props.nodeId)}/clarifications/${encodeURIComponent(item.id)}/inspection`,
+    );
+    if (current === generation) inspection.value[item.id] = result;
+  } catch (cause) {
+    if (current === generation) error.value = cause instanceof Error ? cause.message : "核查失败";
+  }
+}
 </script>
 
 <template>
@@ -55,9 +68,18 @@ function toggle() { expanded.value = !expanded.value; if (expanded.value) void l
         <p class="text">{{ item.data.question }}</p>
         <template v-if="item.data.answer">
           <strong>{{ answers[item.data.answer.status] || item.data.answer.status }}</strong>
+          <p v-if="item.data.answer.status === 'upstream_error'" class="field-hint">上游报告可能存在错误；引用有效不代表错误已独立证实。平台需核查及重验后才能交付。</p>
           <p class="text">{{ item.data.answer.answer }}</p>
           <p v-for="ref in item.data.answer.source_refs" :key="ref">来源：{{ ref }}</p>
         </template>
+        <button v-if="item.data.status === 'unknown'" class="small" @click="inspectUnknown(item)">核查未知调用</button>
+        <div v-if="inspection[item.id]">
+          <p>{{ inspection[item.id].note }}</p>
+          <p v-for="call in inspection[item.id].calls" :key="call.id">
+            {{ call.id }} · {{ { complete: '完整响应', partial: '部分响应', none: '未收到响应' }[call.response as 'complete' | 'partial' | 'none'] }} · {{ call.usage_known ? '用量已确认' : '用量未知' }}
+          </p>
+          <p v-if="!inspection[item.id].calls.length">没有关联调用记录，无法判断是否收到响应。</p>
+        </div>
         <p v-if="item.data.invalid_reason">{{ item.data.invalid_reason }}</p>
         <p v-for="callId in (item.data.call_ids?.length ? item.data.call_ids : item.data.call_id ? [item.data.call_id] : [])" :key="callId">模型调用：{{ callId }}</p>
       </article>

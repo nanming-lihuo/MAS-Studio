@@ -24,6 +24,42 @@ def setup(tmp_path):
     return store, runner, source, node
 
 
+def test_upstream_error_blocks_delivery_even_after_reopen(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    report = request(store, runner.id, node['id'], source['id'], 'Is upstream correct?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered',
+                'answer': {'status': 'upstream_error', 'answer': 'possible error',
+                           'source_refs': ['session:source:1']}})
+    assert asyncio.run(runner.deliver()) is False
+    assert runner.data()['status'] == 'needs_input'
+    assert report['id'] in runner.data()['message']
+    reopened = Store(store.path)
+    restored = Runner(reopened, runner.id, 'restored')
+    assert restored.upstream_error_blocked()
+    assert reopened.get(report['id'])['data']['status'] == 'answered'
+
+
+def test_non_error_clarification_does_not_block(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    for status in ('answered', 'unknown'):
+        item = request(store, runner.id, node['id'], source['id'], f'{status} question?', ['doc:a'])
+        store.patch(item['id'], {'status': 'answered',
+                    'answer': {'status': status, 'answer': 'response', 'source_refs': []}})
+    assert not runner.upstream_error_blocked()
+
+
+def test_stale_upstream_error_does_not_block_new_source_version(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    report = request(store, runner.id, node['id'], source['id'], 'Is upstream correct?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered',
+                'answer': {'status': 'upstream_error', 'answer': 'old error',
+                           'source_refs': ['session:source:1']}})
+    assert runner.upstream_error_blocked()
+    store.patch(source['id'], {'attempt': 2})
+    assert not runner.upstream_error_blocked()
+    assert store.get(report['id'])['data']['status'] == 'stale'
+
+
 def test_question_is_durable_idempotent_and_bound_to_attempt(tmp_path):
     store, runner, source, node = setup(tmp_path)
     args = (runner.id, node['id'], source['id'])
@@ -144,6 +180,66 @@ def test_failed_dispatch_is_not_automatically_replayed(tmp_path, monkeypatch):
         assert 'unknown' in result['error']
     asyncio.run(run())
     assert len(calls) == 1
+
+
+def test_preflight_budget_rejection_can_retry_without_unknown_call(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+    store.patch(source['id'], {'session_id': 'source-session'})
+    seq = store.event(runner.id, 'node.session_message',
+                      {'session_id': 'source-session', 'content': 'metres'}, source['id'])
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise DomainError('已达到模型调用预算上限')
+        return {'text': json.dumps({'status': 'answered', 'answer': 'metres',
+                                    'source_refs': [f'session:source-session:{seq}']}),
+                'call_id': 'valid-call'}
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:requirements']}
+    first = asyncio.run(dispatch(runner, node, resources, arguments))
+    record = store.list('clarification', parent_id=runner.id)[0]
+    assert '尚未发出' in first['error']
+    assert record['data']['status'] == 'queued'
+    assert not record['data'].get('call_ids')
+    assert runner.data().get('calls_reserved', 0) == 0
+    second = asyncio.run(dispatch(runner, node, resources, arguments))
+    assert second['answer'] == 'metres' and len(calls) == 2
+    assert store.get(record['id'])['data']['status'] == 'answered'
+
+
+def test_second_format_call_rejected_before_send_resumes_one_remaining_try(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+    store.patch(source['id'], {'session_id': 'source-session'})
+    seq = store.event(runner.id, 'node.session_message',
+                      {'session_id': 'source-session', 'content': 'metres'}, source['id'])
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            return {'text': '{', 'call_id': 'invalid-call'}
+        if len(calls) == 2:
+            raise DomainError('剩余 token 预算不足以预留本次输入及输出')
+        return {'text': json.dumps({'status': 'answered', 'answer': 'metres',
+                                    'source_refs': [f'session:source-session:{seq}']}),
+                'call_id': 'valid-call'}
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:requirements']}
+    first = asyncio.run(dispatch(runner, node, resources, arguments))
+    record = store.list('clarification', parent_id=runner.id)[0]
+    assert '尚未发出' in first['error']
+    assert record['data']['status'] == 'queued' and record['data']['call_ids'] == ['invalid-call']
+    second = asyncio.run(dispatch(runner, node, resources, arguments))
+    assert second['answer'] == 'metres' and len(calls) == 3
+    assert store.get(record['id'])['data']['call_ids'] == ['invalid-call', 'valid-call']
 
 
 def test_completed_invalid_answer_gets_one_bounded_format_retry(tmp_path, monkeypatch):
