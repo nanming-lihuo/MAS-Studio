@@ -149,6 +149,12 @@ class NodeDraft:
             if isinstance(request, dict) and request.get("action") == "edit":
                 return self.edit(request)
             if isinstance(request, dict) and request.get("action") == "run":
+                if set(request) - {"action", "check", "target"}:
+                    raise DomainError(
+                        '草稿 run 不接受 command 或其他额外参数，未执行检查。'
+                        '请用 {"action":"run","check":"short"} 运行已配置短测，'
+                        '或指定 check=syntax/regression；不会执行任意命令。'
+                    )
                 return await self.runner.check_development_draft(
                     self.record,
                     {

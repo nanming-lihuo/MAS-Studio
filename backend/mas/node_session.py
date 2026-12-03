@@ -9,6 +9,20 @@ from .security import digest, redact
 from .store import now, uid
 
 
+def project_evidence_body(value):
+    """Omit long bodies at any depth while preserving status, errors and provenance."""
+    if isinstance(value, dict):
+        return {
+            key: ({"omitted_characters": len(item)}
+                  if key in {"text", "excerpt"} and isinstance(item, str) and len(item) > 500
+                  else project_evidence_body(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [project_evidence_body(item) for item in value]
+    return value
+
+
 def append_message(
     db, session_id, run_id, node_id, role, content, *, key=None, **details
 ):
@@ -386,19 +400,7 @@ class NodeSession:
                 path, payload = archived
                 entries = payload.get("result")
                 if len(message["content"]) > 4000 and isinstance(entries, list):
-                    entries = [
-                        {
-                            **item,
-                            **{
-                                key: {"omitted_characters": len(item[key])}
-                                for key in ("text", "excerpt")
-                                if isinstance(item.get(key), str) and len(item[key]) > 500
-                            },
-                        }
-                        if isinstance(item, dict)
-                        else item
-                        for item in entries
-                    ]
+                    entries = project_evidence_body(entries)
                     content = "历史工具结果（原文可用 read 回读）：\n" + json.dumps(
                         {"ref": "artifact:" + path, "result": entries}, ensure_ascii=False
                     )
@@ -427,10 +429,16 @@ class NodeSession:
             while prefix and prefix[-1]["role"] == "assistant":
                 prefix.pop()
             if prefix:
+                estimated_input = compaction.estimate(base) + sum(
+                    compaction.message_tokens(message) for message in recent
+                )
                 self.store.event(
                     self.run_id,
                     "node.session_compaction_started",
-                    {"session_id": self.id, "through": prefix[-1]["seq"]},
+                    {"session_id": self.id, "through": prefix[-1]["seq"],
+                     "reason": "window_pressure" if estimated_input >= (input_limit or 16000) * 0.75 else "rolling_history",
+                     "input_limit": input_limit, "estimated_input_tokens": estimated_input,
+                     "history_messages": len(recent)},
                     self.record["id"],
                 )
                 fingerprint = digest(json.dumps([prefix, summary], ensure_ascii=False, sort_keys=True))

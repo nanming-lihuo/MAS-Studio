@@ -743,6 +743,7 @@ def json_output(
     *,
     on_extra_closing_brace=None,
     on_read_footer=None,
+    on_missing_edit_outer_brace=None,
     allow_extra_data=False,
     allow_fenced_object=False,
     allow_plain_answer=False,
@@ -755,6 +756,25 @@ def json_output(
     try:
         value = json.loads(clean)
     except json.JSONDecodeError as error:
+        if (on_missing_edit_outer_brace and error.pos == len(clean)
+                and clean.endswith("}")):
+            # Only the outer object may be incomplete. Never fill strings,
+            # arrays, code, permission decisions, or multiple tool requests.
+            try:
+                repaired = json.loads(clean + "}")
+            except json.JSONDecodeError:
+                repaired = None
+            draft = repaired.get("draft") if isinstance(repaired, dict) else None
+            replacements = draft.get("replace") if isinstance(draft, dict) else None
+            if (isinstance(repaired, dict) and set(repaired) == {"draft"}
+                    and isinstance(draft, dict) and set(draft) == {"action", "replace"}
+                    and draft["action"] == "edit"
+                    and isinstance(replacements, list) and 1 <= len(replacements) <= 100
+                    and all(isinstance(item, dict) and set(item) == {"path", "old", "new"}
+                            and all(isinstance(item[field], str) for field in ("path", "old", "new"))
+                            for item in replacements)):
+                on_missing_edit_outer_brace()
+                return repaired
         if on_read_footer and error.msg == "Extra data":
             def readonly_request(value):
                 if (isinstance(value, dict) and isinstance(value.get("find"), str)

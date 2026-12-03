@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 import { api } from "../api";
 import type { NodeSessionMessage, NodeSessionPage } from "../types";
+import NodeClarifications from "./NodeClarifications.vue";
 
 const props = defineProps<{
   projectId: string;
@@ -92,6 +93,7 @@ function messageLabel(message: NodeSessionMessage) {
       {{ expanded ? "收起节点会话" : "展开节点会话" }}
     </button>
     <template v-if="expanded">
+      <NodeClarifications :run-id="runId" :node-id="nodeId" />
       <p class="session-id">
         会话 ID：<code>{{ sessionId }}</code>
       </p>
