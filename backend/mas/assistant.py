@@ -1001,6 +1001,9 @@ increase_budget 的 args 为 {run_id,max_calls,max_tokens,max_rounds,resume:true
                 "current_run_evidence": evidence,
             }
             prompt = """你是领航，只为当前冻结候选准备交付实跑方案。返回合法 JSON，先写 answer（简述源码依据与限制），再写 actions。只允许一张 run_delivery 确认卡，格式 {kind,title,summary,args:{run_id,delivery_entry,delivery_outputs,execution_config}}。从 frozen_candidate_sources 核对可执行脚本、真实参数、工作目录、依赖文件和实际落盘路径。README 与源码不一致时以源码为准。逐个填写确定文件的相对路径，不能填写目录、通配符或库名。execution_config 可包含 cwd、args、dependencies、short_args、batch_timeout、max_seconds、max_evaluations、batches 和 output_checks。若源码缺少可用的命令入口，或有未满足的目录、环境、授权文件或产物路径前置条件，在 answer 中指出具体源码及阻碍，actions 留空。不要要求用户手填可以从源码确定的参数，不要提更新冻结配置、开发、运行或切换模型等其他操作，不要声称已经执行。"""
+        prompt += ("\nexecution_config.dependencies 仅填写工作区内需要随候选一起提供的文件相对路径，"
+                   "不能填写 torch、numpy、python-docx 等 Python 包名；软件包是环境前置条件。"
+                   "引用真实数据或指定模板时，未取得原件及可回读来源就要说明缺口，不能声称已核实。")
         self.phase(
             "正在核对冻结源码和交付要求"
             if delivery_setup

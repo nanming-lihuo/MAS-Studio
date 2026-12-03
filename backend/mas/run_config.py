@@ -206,7 +206,19 @@ def validate_config(root, project):
     if config.cwd:
         safe_path(root, config.cwd)
     for path in config.dependencies:
-        safe_path(root, path)
+        target = safe_path(root, path)
+        if "/" not in path and "." not in path and not target.is_file():
+            from importlib.metadata import PackageNotFoundError, distribution
+
+            try:
+                distribution(path)
+            except PackageNotFoundError:
+                pass
+            else:
+                raise DomainError(
+                    "执行依赖文件不能填写 Python 包名：" + path
+                    + "；此处需要工作区文件路径，软件环境应单独说明"
+                )
     outputs = set(project.get("delivery_outputs", []))
     if (
         config.batches
