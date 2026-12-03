@@ -205,6 +205,7 @@ onMounted(() => load().catch((e: any) => emit("notice", e.message)));
         >API 协议<select v-model="form.protocol">
           <option value="responses">OpenAI Responses（支持流式）</option>
           <option value="chat">OpenAI Chat Completions / 兼容网关</option>
+          <option value="anthropic">Anthropic Messages / 兼容网关</option>
           <option value="gemini">Gemini 原生 API</option>
         </select></label
       >

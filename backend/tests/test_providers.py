@@ -307,6 +307,112 @@ def test_protocol_streaming_ignores_hidden_reasoning_and_records_usage(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_anthropic_messages_preserves_visible_text_and_actual_usage(tmp_path, stream):
+    async def scenario():
+        received = []
+
+        async def handle(request):
+            received.append((dict(request.headers), await request.json()))
+            if not stream:
+                return web.json_response({
+                    "type": "message", "stop_reason": "end_turn",
+                    "content": [{"type": "thinking", "thinking": "hidden"},
+                                {"type": "text", "text": '{"ok":true}'}],
+                    "usage": {"input_tokens": 14, "output_tokens": 9},
+                })
+            result = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await result.prepare(request)
+            events = [
+                {"type": "ping"},
+                {"type": "message_start", "message": {"usage": {"input_tokens": 14, "output_tokens": 1}}},
+                {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hidden"}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": '{"ok":true}'}},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                 "usage": {"input_tokens": 14, "output_tokens": 9}},
+                {"type": "message_stop"},
+            ]
+            for event in events:
+                await result.write(("event: " + event["type"] + "\n"
+                                    + "data: " + json.dumps(event) + "\n\n").encode())
+            return result
+
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", handle)
+        server = web.AppRunner(app)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        store = Store(tmp_path / "anthropic.sqlite3")
+        providers = Providers(store)
+        providers.save("fixture", {
+            "name": "fixture", "base_url": f"http://127.0.0.1:{port}/v1",
+            "protocol": "anthropic", "model": "Xing4.1-Preview",
+            "api_key": "private-test-secret", "enabled": True, "stream": stream,
+        })
+        run = store.create("run", {"budget": {"max_calls": 3, "max_tokens": 50000}})
+        try:
+            result = await providers.generate("fixture", "Xing4.1-Preview", "system", "task",
+                                              run_id=run["id"], max_output=512)
+            assert result["text"] == '{"ok":true}'
+            headers, body = received[0]
+            assert headers["x-api-key"] == "private-test-secret"
+            assert "Authorization" not in headers
+            assert body["system"] == "system" and body["max_tokens"] == 512
+            assert body["messages"] == [{"role": "user", "content": "task"}]
+            assert store.get(result["call_id"])["data"]["usage_known"]
+            assert store.get(run["id"])["data"]["tokens_charged"] == 23
+        finally:
+            await server.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_teleai_anthropic_catalog_excludes_models_without_messages_support():
+    from mas.providers import supported_models_for_protocol
+
+    listed = ["xing4.1-preview", "Xing-Video2.1", "telechat3-438b-a24b"]
+    assert supported_models_for_protocol(
+        "anthropic", "https://api-maas.teleai.com.cn/v1", listed
+    ) == ["TeleChat3-438B-A24B", "Xing4.1-Preview"]
+    assert supported_models_for_protocol(
+        "anthropic", "https://other.example/v1", listed
+    ) == listed
+
+
+def test_anthropic_stream_error_event_without_type_is_not_a_success(tmp_path):
+    async def scenario():
+        async def handle(request):
+            result = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await result.prepare(request)
+            await result.write(b'event: error\ndata: {"code":"rate_limit","message":"try later"}\n\n')
+            return result
+
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", handle)
+        server = web.AppRunner(app)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        store = Store(tmp_path / "anthropic-error.sqlite3")
+        providers = Providers(store)
+        providers.save("fixture", {
+            "name": "fixture", "base_url": f"http://127.0.0.1:{port}/v1",
+            "protocol": "anthropic", "model": "Xing4.1-Preview",
+            "api_key": "private-test-secret", "enabled": True, "stream": True,
+        })
+        try:
+            with pytest.raises(ProviderFailure, match="流式返回错误"):
+                await providers.generate("fixture", "Xing4.1-Preview", "system", "task",
+                                         max_output=512, allow_fallback=False)
+        finally:
+            await server.cleanup()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("protocol", ["chat", "responses", "gemini"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_history_keeps_turns_images_redaction_and_usage(tmp_path, protocol, stream):

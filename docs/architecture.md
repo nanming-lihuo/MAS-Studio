@@ -51,7 +51,7 @@ flowchart TB
     end
 
     subgraph Infrastructure ["基础设施与执行环境"]
-        Providers[多模型协议适配 Chat / Responses / Gemini]
+        Providers[多模型协议适配 Chat / Responses / Anthropic / Gemini]
         Executor[执行器 Local Subprocess / Docker]
         DocEngine[直接 PDF 原页渲染 pypdfium2]
         GitStore[不可变 Git Loose-Object 快照库]
