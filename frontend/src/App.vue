@@ -1385,7 +1385,7 @@ function openDocument(d?: RecordData) {
   documentPage.value = 1;
   documentPageCount.value = 0;
   documentTextMode.value = true;
-  const sourceKind = d?.data.source_path?.toLowerCase().match(/\.(pdf|docx|pptx)$/)?.[1];
+  const sourceKind = d?.data.source_path?.toLowerCase().match(/\.(pdf|docx|pptx|png|jpe?g|webp)$/)?.[1];
   documentVisualKind.value = sourceKind ?? "";
   if (sourceKind && project.value) {
     const path = `/projects/${project.value.id}/documents/${d.id}/visual`;
@@ -1399,7 +1399,7 @@ function openDocument(d?: RecordData) {
 }
 const documentVisual = ref("");
 const documentVisualKind = ref("");
-const documentPageLabel = computed(() => documentVisualKind.value === "pptx" ? "幻灯片" : "页");
+const documentPageLabel = computed(() => documentVisualKind.value === "pptx" ? "幻灯片" : /^(png|jpe?g|webp)$/.test(documentVisualKind.value) ? "张" : "页");
 const documentPage = ref(1);
 const documentPageCount = ref(0);
 const documentTextMode = ref(true);
@@ -2552,9 +2552,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   <div>
                     <h3>参考资料与团队约定</h3>
                     <p class="field-hint">
-                      支持 DOCX、PDF、Markdown
-                      与文本；保留原文件和提取正文。DOCX
-                      可读取文字及表格，图片文字需先 OCR。每份最多 10 MB。
+                      支持现有的 DOCX、PPTX、PDF、Markdown、文本、代码等格式，另支持 PNG、JPEG、WebP 图片。保留原文件；图片可查看原图并按需让智能体描述，图表以原图为准。每份最多 10 MB。
                     </p>
                   </div>
                   <div class="button-row">
@@ -2564,7 +2562,6 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       ><Plus :size="15" />导入文件<input
                         type="file"
                         multiple
-                        accept=".md,.txt,.html,.json,.yaml,.yml,.docx,.pptx,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf"
                         :disabled="editLocked"
                         @change="upload"
                     /></label>
@@ -4003,7 +4000,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               <label>页码 <input type="number" :value="documentPage" min="1" :max="documentPageCount" @change="documentPage = Math.min(documentPageCount, Math.max(1, Number(($event.target as HTMLInputElement).value) || 1))" /></label>
               <span>共 {{ documentPageCount }} {{ documentPageLabel }}</span>
               <button type="button" :disabled="documentPage >= documentPageCount" @click="documentPage++">下一页</button>
-              <button type="button" :disabled="!!busy" title="使用项目的视觉模型，消耗模型额度" @click="transcribeDocumentPage">智能体转写本页</button>
+              <button type="button" :disabled="!!busy" title="使用项目的视觉模型，消耗模型额度" @click="transcribeDocumentPage">{{ /^(png|jpe?g|webp)$/.test(documentVisualKind) ? '智能体描述原图' : '智能体转写本页' }}</button>
             </div>
             <img v-if="documentPageCount" :src="'/api' + documentVisual + '?page=' + documentPage" :alt="`第 ${documentPage} ${documentPageLabel}原图`" style="display: block; max-width: 100%; margin: 10px auto; border: 1px solid #dfe5f0" />
             <section v-if="pdfTranscription?.key === pdfKey">

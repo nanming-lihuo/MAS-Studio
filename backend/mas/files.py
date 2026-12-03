@@ -328,7 +328,24 @@ def extract_document(name, content):
     suffix = Path(name).suffix.lower()
     if len(content) > 10_000_000:
         raise DomainError("单份资料最多 10 MB")
-    if suffix == ".docx":
+    from .pdf_pages import IMAGE_DOCUMENT_EXTS
+
+    if suffix in IMAGE_DOCUMENT_EXTS:
+        from PIL import Image, UnidentifiedImageError
+
+        expected = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}[suffix]
+        try:
+            with Image.open(io.BytesIO(content)) as image:
+                if (image.format != expected or image.width * image.height > 25_000_000
+                        or image.width < 1 or image.height < 1):
+                    raise ValueError("图像格式或尺寸无效")
+                width, height = image.size
+                image.verify()
+        except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+            raise DomainError("图像资料格式无效或内容损坏：" + name) from error
+        text = (f"[图像资料：{name}，{width}×{height} 像素。原图已保留。"
+                "文字与图表以原图为准；需要时查看原图或按需转写，不要仅凭此索引推断图中数据。]")
+    elif suffix == ".docx":
         # Some exported DOCX packages have an incorrect main-part relationship.
         # Read the standard body directly, preserving paragraph/table order.
         from lxml import etree
@@ -465,7 +482,7 @@ def extract_document(name, content):
         text = content.decode("utf-8-sig")
     else:
         raise DomainError(
-            "支持文本、Markdown、代码、DOCX、PPTX 和 PDF；旧版 DOC/PPT 请先另存为新版格式"
+            "支持文本、Markdown、代码、DOCX、PPTX、PDF、PNG、JPEG 和 WebP；旧版 DOC/PPT 请先另存为新版格式"
         )
     if len(text) > 300000:
         raise DomainError("提取正文超过 30 万字符，请拆分资料")

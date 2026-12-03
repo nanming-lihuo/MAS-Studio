@@ -1923,7 +1923,11 @@ async def upload_document(id: str, file: UploadFile = File(...)):
             "name": name,
             "text": text,
             "source_path": str(path),
-            "hash": digest(text),
+            "hash": (
+                digest(content)
+                if Path(name).suffix.lower() in pdf_pages.IMAGE_DOCUMENT_EXTS
+                else digest(text)
+            ),
             "revision": previous["data"].get("revision", 1) + 1 if previous else 1,
         },
         project_id=id,
@@ -2046,8 +2050,13 @@ async def transcribe_document_page(id: str, document_id: str, page: int):
             p["data"]["provider_id"],
             p["data"].get("model"),
             guide["content"]
-            + "\n本次仅作原页转写。只返回 JSON，字段 markdown 为转写。",
-            f"转写文档第 {page} 页，保留公式、文字顺序和图表位置。",
+            + "\n本次仅作原页转写或图片描述。只返回 JSON，字段 markdown 为 Markdown 文本。",
+            (
+                "描述这张原图。若为图表，说明标题、坐标、图例、趋势和可读数值；"
+                "保留文字与公式，无法辨认的部分明确标注，不要臆造数据。"
+                if path.suffix.lower() in pdf_pages.IMAGE_DOCUMENT_EXTS
+                else f"转写文档第 {page} 页，保留公式、文字顺序和图表位置。"
+            ),
             project_id=id,
             max_output=4096,
             reasoning_effort=p["data"].get("reasoning_effort"),
