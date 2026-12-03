@@ -69,6 +69,24 @@ def check_node_conversation(page, store, project_ids, graph, budget):
         'node_id': nodes[0]['id'], 'target_id': nodes[1]['id'],
         'question': '核查未知响应', 'status': 'unknown', 'call_ids': [unknown_call['id']],
     }, project_id=project_id, parent_id=run['id'])
+    from mas.upstream_error_audit import scope_hash_state
+    reported = store.create('clarification', {
+        'node_id': nodes[0]['id'], 'target_id': nodes[1]['id'],
+        'question': '原成果是否有误', 'status': 'answered',
+        'answer': {'status': 'upstream_error', 'answer': '可能有误',
+                   'source_refs': ['session:fixture:1']},
+    }, project_id=project_id, parent_id=run['id'])
+    scope = scope_hash_state(run['data'], store.get(project_id)['data'], reported)
+    auditor = store.create('node', {
+        'stage_id': 'upstream_audit_fixture', 'round': 1,
+        'definition': {'id': 'upstream_audit_fixture', 'kind': 'report',
+                       'title': '独立核查上游报告', 'agent_id': 'auditor', 'depends_on': []},
+        'status': 'completed', 'audited_scope': scope,
+    },
+                           project_id=project_id, parent_id=run['id'])
+    store.patch(run['id'], {'upstream_audits': {reported['id']: {
+        'classification': 'no_error', 'scope': scope, 'audit_node_id': auditor['id'],
+    }}})
     requests = []
     page.on("request", lambda request: requests.append(request.url)
             if "/session?" in request.url else None)
@@ -96,9 +114,10 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     unknown_article.get_by_role('button', name='核查未知调用').click()
     expect(unknown_article.get_by_text('部分响应', exact=False)).to_be_visible()
     expect(unknown_article.get_by_text('用量未知', exact=False)).to_be_visible()
+    expect(clarification.get_by_text('独立核查（当前范围）', exact=False)).to_be_visible()
     assert store.get(unknown['id'])['data']['status'] == 'unknown'
     expect(clarification.get_by_text('向上游提问', exact=True).first).to_be_visible()
-    expect(clarification.get_by_text('来源：session:fixture:1', exact=True)).to_be_visible()
+    expect(clarification.get_by_text('来源：session:fixture:1', exact=True).first).to_be_visible()
     expect(clarification.locator('script')).to_have_count(0)
     expect(clarification.get_by_text('单位为米 <script>not executable</script>', exact=True)).to_be_visible()
     expect(conversation.get_by_text("原问题：应使用哪个公开定义？", exact=True)).to_be_visible()

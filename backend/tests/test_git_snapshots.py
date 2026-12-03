@@ -82,6 +82,24 @@ def test_snapshot_object_corruption_prevents_checkout(tmp_path):
     assert not (tmp_path / "scratch" / "product.py").exists()
 
 
+def test_virtual_workspace_overlay_cannot_be_sealed_as_old_snapshot(tmp_path):
+    repo = tmp_path / OBJECT_STORE
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'product.py').write_text('value = 1\n')
+    frozen = tmp_path / 'frozen'
+    snapshot(source, frozen, repo)
+    (frozen / 'product.py').write_text('value = 2\n')
+    assert not archive_workspace(frozen, frozen, repo)
+    with pytest.raises(DomainError, match='未合并的本地文件'):
+        file_bytes(frozen, 'product.py')
+    with pytest.raises(DomainError, match='未合并的本地文件'):
+        workspace_hash(frozen, verify=True)
+    with pytest.raises(DomainError, match='未合并的本地文件'):
+        snapshot(frozen, tmp_path / 'wrong', repo)
+    assert not (tmp_path / 'wrong').exists()
+
+
 def test_archive_only_releases_exact_delivery_checkout(tmp_path):
     repository = tmp_path / OBJECT_STORE
     checkout = tmp_path / "run" / "workspace"

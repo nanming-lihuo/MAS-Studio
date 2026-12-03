@@ -185,9 +185,30 @@ class Runner:
             from .corrected_test_review import pending_legacy_correction
             legacy_correction = (None if data.get("test_correction")
                                  else pending_legacy_correction(self))
+            if data.get('upstream_repair'):
+                from .clarifications import validate_pending
+                from .upstream_error_audit import scope_hash
+                pending = data['upstream_repair']
+                if data.get('input_revision', 0) != pending.get('input_revision', 0):
+                    self.update(upstream_repair=None, status='needs_input',
+                                message='上游返工期间用户要求已变化，请重新核查当前候选与原报告')
+                    return
+                if data.get('sealed_round', 1) < pending['round']:
+                    report = validate_pending(self.store, pending['report_id'])
+                    if (report['data']['status'] != 'answered'
+                            or data.get('candidate_version') != pending.get('candidate_version')
+                            or scope_hash(self, report) != pending.get('scope')):
+                        self.update(upstream_repair=None, status='needs_input',
+                                    message='上游返工依据已失效，请重新核查当前候选与原报告')
+                        return
+                self.update(status='running', message='沿当前运行继续核查后的上游错误返工')
+                await self.repair()
+                return
             if data.get("delivery_supplement") and not (
                 data.get("test_correction") or legacy_correction
             ):
+                if await self.resolve_upstream_errors():
+                    return
                 self.update(status="running", message="正在执行冻结候选的交付入口")
                 if not await self.deliver() and self.data().get("status") != "needs_input":
                     self.update(status="delivery_pending")
@@ -371,7 +392,7 @@ class Runner:
                 if not self.running and not completed and not capacity:
                     raise DomainError("没有可调度节点")
                 await asyncio.sleep(0.25)
-            if self.upstream_error_blocked():
+            if await self.resolve_upstream_errors():
                 return
             if problem := artifact_reviews.acceptance_problem(self):
                 self.update(status="needs_input", message=problem)
@@ -678,12 +699,18 @@ class Runner:
             'evidence:original-task',
             '本运行冻结的完整原始任务和规范，不是模型需求摘要',
             lambda: json.dumps({
-                'task': self.project['data'].get('task', ''),
-                'standards': self.project['data'].get('standards', ''),
+                'task': (data.get('project_snapshot') or self.project['data']).get('task', ''),
+                'standards': (data.get('project_snapshot') or self.project['data']).get('standards', ''),
                 'scope': '本运行项目快照的原文；后续明确答复另见 evidence:runtime。'
                          '结构化需求为空不代表没有要求，测试断言与摘要不得覆盖原文。',
             }, ensure_ascii=False),
         )
+        if report_id := definition.get('clarification_report_id'):
+            from .upstream_error_audit import report_evidence
+            resources.add(
+                'evidence:clarification-report', '当前上游错误报告和其原会话引用',
+                lambda: report_evidence(self, self.store.get(report_id, 'clarification')),
+            )
         from .test_sources import test_sources
         resources.add(
             'evidence:test-sources', '原基线与新增测试的路径、哈希及来源记录（不授予纠正权限）',
@@ -2918,11 +2945,17 @@ class Runner:
         }
 
     async def repair(self):
+        if git_objects.manifest(self.work):
+            # Archived run workspaces are virtual snapshots. Restore the writable
+            # checkout before any repair draft or seal can observe its old index.
+            materialize_workspace(self.work)
         data = self.data()
         graph = data["graph"]
         adaptive = self.project["data"]["profile"] == "adaptive"
         loop = graph.get("feedback_loop") or {}
-        delivery_repair_round = data.get("repair_delivery_until_round")
+        upstream_repair = data.get('upstream_repair') or {}
+        upstream_repair_round = upstream_repair.get('round')
+        delivery_repair_round = data.get("repair_delivery_until_round") or upstream_repair_round
         max_rounds = data["budget"]["max_rounds"]
         if adaptive:
             max_rounds = min(max_rounds, max(loop.get("max_rounds", 1), delivery_repair_round or 1))
@@ -2941,6 +2974,10 @@ class Runner:
             if r["data"]["round"] == 1 and r["data"]["definition"]["kind"] == "tests"
         ]
         for round in range(1, max_rounds + 1):
+            if (upstream_repair_round and data.get('sealed_round', 1) < round
+                    < upstream_repair_round):
+                # A new audit supersedes an unfinished older repair plan.
+                continue
             if round > 1:
                 if round == data.get("sealed_round", 1) + 1:
                     verified = next(
@@ -3056,7 +3093,17 @@ class Runner:
                             "execution": config_for(self.project["data"]).model_dump(mode="json"),
                         }, ensure_ascii=False) + "\n"
                     decision = None
-                    if round == delivery_repair_round and data.get("repair_delivery_confirmed_scope"):
+                    if round == upstream_repair_round:
+                        decision = {
+                            'action': 'repair_code', 'mode': 'single',
+                            'reason': '独立核查确认上游成果有误：' + str(upstream_repair.get('reason', ''))[:1600],
+                            'focus': ('澄清记录 ' + str(upstream_repair.get('report_id', ''))
+                                      + '；独立核查 ' + str(upstream_repair.get('audit_node_id', ''))
+                                      + '；可复核反例：' + str(upstream_repair.get('counterexample', ''))[:1600]
+                                      + '。修复当前候选，保留原要求及全部受保护测试。'),
+                        }
+                    if (not decision and round == delivery_repair_round
+                            and data.get("repair_delivery_confirmed_scope")):
                         decision = {
                             "action": "repair_code", "reason": "已确认按追加指令修复本次交付缺陷",
                             "focus": guidance, "mode": "single",
@@ -3493,9 +3540,73 @@ class Runner:
             if not frozen.is_dir() or workspace_hash(frozen, verify=True) != recorded:
                 raise DomainError("冻结候选文件已变化，无法交付")
 
-    def upstream_error_blocked(self):
+    def active_upstream_errors(self):
         from .clarifications import unresolved_upstream_errors
+        from .upstream_error_audit import scope_hash
         reports = unresolved_upstream_errors(self.store, self.id)
+        decisions = self.data().get('upstream_audits') or {}
+        current = []
+        for report in reports:
+            decision = decisions.get(report['id']) or {}
+            if (decision.get('classification') == 'no_error'
+                    and decision.get('scope') == scope_hash(self, report)
+                    and decision.get('audit_node_id')):
+                audit = self.store.get(decision['audit_node_id'], 'node')
+                if (audit['parent_id'] == self.id and audit['data'].get('status') == 'completed'
+                        and audit['data'].get('audited_scope') == decision['scope']):
+                    continue
+            current.append(report)
+        return current
+
+    async def resolve_upstream_errors(self):
+        from .clarifications import validate_pending
+        from .upstream_error_audit import diagnose, scope_hash
+        for report in self.active_upstream_errors():
+            result = await diagnose(self, report)
+            if result is None:
+                continue
+            answer, audit = result
+            current_report = validate_pending(self.store, report['id'])
+            scope = scope_hash(self, current_report)
+            if (current_report['data']['status'] != 'answered'
+                    or scope != audit['data'].get('audited_scope')):
+                self.update(status='needs_input', message='上游核查完成后依据又发生变化，请按当前版本重新核查')
+                return True
+            decisions = self.data().get('upstream_audits') or {}
+            self.update(upstream_audits={**decisions, report['id']: {
+                'classification': answer['classification'], 'scope': scope,
+                'audit_node_id': audit['id'],
+            }})
+            self.event('run.upstream_error_audited', answer['reason'], audit['id'],
+                       clarification_id=report['id'], classification=answer['classification'])
+            if answer['classification'] == 'no_error':
+                continue
+            if answer['classification'] == 'uncertain':
+                self.update(status='needs_input', message=(
+                    '上游报告尚不能独立判定，原候选未放行。澄清记录：' + report['id']
+                    + '；核查记录：' + audit['id'] + '；缺少证据：' + answer['counterexample'][:1200]))
+                return True
+            data = self.data()
+            used_rounds = [r['data'].get('round', 1) for r in self.records()
+                           if r['data'].get('stage_id', '').startswith(('replan_', 'fix_'))]
+            round = max([data.get('sealed_round') or data.get('round', 1),
+                         *used_rounds]) + 1
+            if round > data['budget']['max_rounds']:
+                self.update(status='limit_reached', message=(
+                    '独立核查确认上游错误，但自动返工轮次已用尽。澄清记录：' + report['id']))
+                return True
+            self.update(upstream_repair={
+                'round': round, 'report_id': report['id'], 'audit_node_id': audit['id'],
+                'reason': answer['reason'], 'counterexample': answer['counterexample'],
+                'scope': scope, 'candidate_version': data.get('candidate_version'),
+                'input_revision': data.get('input_revision', 0),
+            }, status='running', message='独立核查确认错误，进入有界返工与重验')
+            await self.repair()
+            return True
+        return False
+
+    def upstream_error_blocked(self):
+        reports = self.active_upstream_errors()
         if not reports:
             return False
         report = reports[0]
@@ -3531,7 +3642,7 @@ class Runner:
             return False
         root = root_for(self.project)
         if (
-            data.get("delivery_supplement")
+            (data.get("delivery_supplement") or data.get('upstream_repair'))
             and not data.get("delivery_reuse_published")
             and (baseline := self.project["data"].get("workspace_hash"))
             and workspace_hash(root / "workspace", verify=True) != baseline
@@ -3549,6 +3660,7 @@ class Runner:
         if data.get("delivery_reuse_published"):
             self.update(
                 status="passed",
+                upstream_repair=None,
                 message="冻结候选的必交成果实跑通过并已归档",
                 finished_at=now(),
             )
@@ -3563,13 +3675,16 @@ class Runner:
         with TemporaryDirectory(prefix=".publish-", dir=dest.parent) as temporary:
             staged = Path(temporary) / "snapshot"
             self.copy_candidate_suite(frozen, staged)
+            snapshot_hash = workspace_hash(staged)
+            if dest.exists() and workspace_hash(dest, verify=True) != snapshot_hash:
+                snapshot_id += "-" + snapshot_hash[:16]
+                dest = root / "versions" / snapshot_id
             if not dest.exists():
-                snapshot_hash, _ = snapshot(staged, dest, self.object_store())
-            else:
-                snapshot_hash = workspace_hash(staged)
-                if workspace_hash(dest, verify=True) != snapshot_hash:
-                    raise DomainError("交付快照已存在且内容不同，无法覆盖")
-        if not self.store.list("version", parent_id=self.id, limit=1):
+                snapshot(staged, dest, self.object_store())
+            elif workspace_hash(dest, verify=True) != snapshot_hash:
+                raise DomainError("同名交付快照已存在且内容不同，无法覆盖")
+        if not any(v['data'].get('delivery_snapshot_id') == snapshot_id
+                   for v in self.store.iter_all("version", parent_id=self.id)):
             self.store.create(
                 "version",
                 {
@@ -3598,6 +3713,7 @@ class Runner:
         )
         self.update(
             status="passed",
+            upstream_repair=None,
             delivery_snapshot_id=snapshot_id,
             delivery_snapshot_sha256=snapshot_hash,
             message=("已通过确认拓扑中的验收并交付"
