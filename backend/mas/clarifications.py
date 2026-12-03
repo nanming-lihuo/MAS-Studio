@@ -9,6 +9,20 @@ from .security import digest, redact
 from .store import now, uid
 
 
+def unresolved_upstream_errors(store, run_id):
+    """Only current, still-bound upstream reports can block delivery."""
+    with store.connect() as db:
+        rows = db.execute(
+            "SELECT * FROM objects WHERE kind='clarification' AND parent_id=? "
+            "AND json_extract(data,'$.status')='answered' "
+            "AND json_extract(data,'$.answer.status')='upstream_error' "
+            "ORDER BY created_at,id",
+            (run_id,),
+        ).fetchall()
+    return [checked for row in rows
+            if (checked := validate_pending(store, row['id']))['data']['status'] == 'answered']
+
+
 def source_evidence_hash(db, target):
     """Fingerprint evidence identity without injecting its bodies into prompts."""
     state = target['data']
@@ -175,6 +189,9 @@ async def dispatch(runner, record, resources, arguments):
                 'call_id': data.get('call_id')}
     if data['status'] != 'queued':
         return {'id': item['id'], 'error': '澄清不可重放：' + data['status']}
+    calls_used = len(data.get('call_ids') or [])
+    if calls_used >= 2:
+        return {'id': item['id'], 'error': '这条澄清已达到两次调用上限，请核对原资料'}
     source = runner.store.get(data['target_id'], 'node')
     session_id = source['data'].get('session_id')
     with runner.store.connect() as db:
@@ -188,18 +205,24 @@ async def dispatch(runner, record, resources, arguments):
     refs = {entry['ref'] for entry in evidence}
     current = runner.data()
     binding = current.get('runtime_model_override') or source['data'].get('definition', {})
-    runner.store.update(item['id'], {**data, 'status': 'answering', 'answer_attempts': 1}, item['version'])
+    runner.store.update(item['id'], {**data, 'status': 'answering', 'answer_attempts': calls_used}, item['version'])
     payload = {'question': data['question'], 'upstream_summary': source['data'].get('summary', '')[:2000],
                'evidence': evidence}
-    correction = ''
+    correction = (
+        '\n上一答复已完整返回，但未通过结构或来源检查：'
+        + str(data.get('invalid_reason') or '格式无效')
+        + '。请重新依据同一批片段返回完整 JSON；不要编造来源。'
+        if calls_used else ''
+    )
+    reserved_before = None
     try:
-        for attempt in range(2):
+        for attempt in range(calls_used, 2):
             if attempt:
                 checked = validate_pending(runner.store, item['id'])
                 if checked['data']['status'] != 'answering':
                     return {'id': item['id'], 'error': '修正前依据已失效，不得继续调用模型'}
-                runner.store.update(item['id'], {**checked['data'], 'answer_attempts': 2}, checked['version'])
             async with runner.model_slots:
+                reserved_before = runner.data().get('calls_reserved', 0)
                 response = await runner.providers.generate(
                     binding.get('provider_id') or current['provider_id'],
                     binding.get('model') or current.get('model'),
@@ -241,6 +264,7 @@ async def dispatch(runner, record, resources, arguments):
             runner.store.update(item['id'], {**checked['data'], 'status': 'answered',
                                'answer': answer, 'call_id': response['call_id'],
                                'call_ids': [*checked['data'].get('call_ids', []), response['call_id']],
+                               'answer_attempts': attempt + 1,
                                'invalid_reason': None}, checked['version'])
             return {'id': item['id'], **answer, 'call_id': response['call_id']}
     except BaseException as error:
@@ -248,8 +272,17 @@ async def dispatch(runner, record, resources, arguments):
         if checked['data']['status'] == 'answering':
             failed_call = getattr(error, 'call_id', None)
             calls = checked['data'].get('call_ids', [])
+            if (not failed_call and reserved_before is not None
+                    and runner.data().get('calls_reserved', 0) == reserved_before
+                    and isinstance(error, DomainError)):
+                runner.store.update(item['id'], {**checked['data'], 'status': 'queued',
+                                   'answer_attempts': len(calls), 'preflight_error': str(error)},
+                                   checked['version'])
+                return {'id': item['id'], 'error': '澄清模型请求尚未发出：' + str(error)}
             runner.store.update(item['id'], {**checked['data'], 'status': 'unknown',
                                'call_id': failed_call or checked['data'].get('call_id'),
-                               'call_ids': [*calls, failed_call] if failed_call and failed_call not in calls else calls},
+                               'call_ids': [*calls, failed_call] if failed_call and failed_call not in calls else calls,
+                               'answer_attempts': max(len(calls) + bool(failed_call and failed_call not in calls),
+                                                      checked['data'].get('answer_attempts', 0))},
                                checked['version'])
         raise

@@ -189,7 +189,7 @@ class Runner:
                 data.get("test_correction") or legacy_correction
             ):
                 self.update(status="running", message="正在执行冻结候选的交付入口")
-                if not await self.deliver():
+                if not await self.deliver() and self.data().get("status") != "needs_input":
                     self.update(status="delivery_pending")
                 return
             if data.get("verification_pending"):
@@ -371,6 +371,8 @@ class Runner:
                 if not self.running and not completed and not capacity:
                     raise DomainError("没有可调度节点")
                 await asyncio.sleep(0.25)
+            if self.upstream_error_blocked():
+                return
             if problem := artifact_reviews.acceptance_problem(self):
                 self.update(status="needs_input", message=problem)
                 return
@@ -3491,8 +3493,23 @@ class Runner:
             if not frozen.is_dir() or workspace_hash(frozen, verify=True) != recorded:
                 raise DomainError("冻结候选文件已变化，无法交付")
 
+    def upstream_error_blocked(self):
+        from .clarifications import unresolved_upstream_errors
+        reports = unresolved_upstream_errors(self.store, self.id)
+        if not reports:
+            return False
+        report = reports[0]
+        self.update(
+            status="needs_input",
+            message=("上游澄清报告了可能的错误，尚需独立核实并重验；不能直接交付。"
+                     "澄清记录：" + report["id"]),
+        )
+        return True
+
     async def deliver(self):
         from .corrected_test_review import accepted
+        if self.upstream_error_blocked():
+            return False
         if not accepted(self):
             self.update(status="needs_input", message="测试纠正后缺少对应当前候选和测试集的独立复审，不能交付")
             return False
