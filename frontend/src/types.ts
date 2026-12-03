@@ -76,6 +76,7 @@ export interface Project {
   executor: string;
   profile: string;
   delivery_mode?: "auto" | "required" | "code";
+  auto_correct_added_tests?: boolean;
   delivery_entry?: string;
   allow_public_search?: boolean;
   public_search_permission?: "deny" | "ask" | "allow" | null;

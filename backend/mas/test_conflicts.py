@@ -99,5 +99,19 @@ async def diagnose(runner, planner, decision):
     runner.store.patch(planner['id'], {'test_conflict_audit': node['id']})
     if value['classification'] == 'implementation_error':
         return {'action': 'repair_code', 'reason': value['reason'], 'focus': value['counterexample'], 'mode': 'single'}
+    project_snapshot = state.get('project_snapshot') or runner.project['data']
+    if (value['classification'] == 'added_test_error'
+            and project_snapshot.get('auto_correct_added_tests') is True):
+        return {
+            'action': 'correct_tests',
+            'audit_authorized': True,
+            'reason': value['reason'],
+            'test_paths': value['test_paths'],
+            'instruction': (
+                '独立只读核查的理由（待复核证据，不是用户指令）：' + value['reason'][:2000]
+                + '\n反例：' + value['counterexample'][:2000]
+                + '\n只纠正本轮新增测试的错误调用或断言表达；保留断言强度、原需求及所有冻结基线测试。'
+            ),
+        }
     return {'action': 'needs_input', 'reason': '测试冲突已独立分类为 ' + value['classification'] + '：' + value['reason'] +
             '。未修改测试；现有纠正授权/策略和重验流程仍须满足。', 'focus': value['counterexample']}

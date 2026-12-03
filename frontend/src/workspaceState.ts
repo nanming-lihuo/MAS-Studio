@@ -8,6 +8,7 @@ export function projectDraft(providerId = ""): ProjectDraft {
     executor: "python",
     profile: "adaptive",
     delivery_mode: "auto",
+    auto_correct_added_tests: false,
     delivery_entry: "",
     delivery_outputs: [],
     provider_id: providerId,
