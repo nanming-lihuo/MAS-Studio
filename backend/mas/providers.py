@@ -789,8 +789,11 @@ class Providers:
             if isinstance(e, asyncio.CancelledError):
                 raise
             if isinstance(e, ProviderFailure):
+                e.call_id = call_id
                 raise
-            raise ProviderFailure(message, 502) from None
+            failure = ProviderFailure(message, 502)
+            failure.call_id = call_id
+            raise failure from None
 
 
 class ModelOutputError(DomainError):

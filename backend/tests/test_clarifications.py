@@ -8,6 +8,7 @@ from mas.clarifications import request, validate_pending, dispatch
 from mas.resources import Resources
 from mas.engine import Runner
 from mas.config import DomainError
+from mas.providers import ProviderFailure
 from mas.store import Store
 from test_core import build_runner
 
@@ -143,6 +144,74 @@ def test_failed_dispatch_is_not_automatically_replayed(tmp_path, monkeypatch):
         assert 'unknown' in result['error']
     asyncio.run(run())
     assert len(calls) == 1
+
+
+def test_completed_invalid_answer_gets_one_bounded_format_retry(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            return {'text': '{', 'call_id': 'invalid-call'}
+        return {'text': json.dumps({'status': 'answered', 'answer': 'metres',
+                                    'source_refs': ['session:source-session:1']}),
+                'call_id': 'valid-call'}
+
+    store.patch(source['id'], {'session_id': 'source-session'})
+    store.event(runner.id, 'node.session_message',
+                {'session_id': 'source-session', 'content': 'metres'}, source['id'])
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:requirements']}
+    result = asyncio.run(dispatch(runner, node, resources, arguments))
+    saved = store.list('clarification', parent_id=runner.id)[0]['data']
+    assert result['answer'] == 'metres'
+    assert saved['status'] == 'answered' and saved['answer_attempts'] == 2
+    assert saved['call_ids'] == ['invalid-call', 'valid-call']
+    assert len(calls) == 2 and '上一答复已完整返回' in calls[1][2]
+
+
+def test_two_invalid_answers_are_not_mislabeled_unknown_or_replayed(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(True)
+        return {'text': json.dumps({'status': 'upstream_error', 'answer': 'wrong',
+                                    'source_refs': []}), 'call_id': f'invalid-{len(calls)}'}
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:requirements']}
+    first = asyncio.run(dispatch(runner, node, resources, arguments))
+    second = asyncio.run(dispatch(runner, node, resources, arguments))
+    saved = store.list('clarification', parent_id=runner.id)[0]['data']
+    assert first['error'] and second['error'] and len(calls) == 2
+    assert saved['status'] == 'invalid_output' and saved['answer_attempts'] == 2
+    assert saved['call_ids'] == ['invalid-1', 'invalid-2']
+    assert not saved.get('answer')
+
+
+def test_provider_uncertainty_retains_failed_call_identity(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+
+    async def generate(*args, **kwargs):
+        error = ProviderFailure('connection lost after send', 502)
+        error.call_id = 'uncertain-call'
+        raise error
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:requirements']}
+    with pytest.raises(ProviderFailure):
+        asyncio.run(dispatch(runner, node, resources, arguments))
+    saved = store.list('clarification', parent_id=runner.id)[0]['data']
+    assert saved['status'] == 'unknown' and saved['call_id'] == 'uncertain-call'
+    assert saved['call_ids'] == ['uncertain-call']
 
 
 def test_resources_deliver_clarification_as_tool_result_then_continue():

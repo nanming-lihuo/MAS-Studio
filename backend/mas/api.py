@@ -1439,7 +1439,7 @@ async def node_clarifications(run_id: str, node_id: str):
             "ORDER BY created_at DESC,id DESC LIMIT 101", (run_id, node_id, node_id),
         ).fetchall()
     fields = {'node_id', 'target_id', 'question', 'evidence', 'status', 'answer',
-              'call_id', 'invalid_reason', 'source_attempt', 'source_round'}
+              'call_id', 'call_ids', 'invalid_reason', 'source_attempt', 'source_round'}
     return {'items': [
         {'id': row['id'], 'created_at': row['created_at'],
          'data': {k: v for k, v in json.loads(row['data']).items() if k in fields}}
