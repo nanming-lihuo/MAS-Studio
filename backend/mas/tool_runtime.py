@@ -10,7 +10,7 @@ from .node_session import append_message
 
 
 def effects(arguments):
-    actions = set(arguments) & {"check", "web_search"}
+    actions = set(arguments) & {"check", "web_search", "clarify"}
     draft = arguments.get("draft")
     if isinstance(draft, dict) and draft.get("action") in {"edit", "run"}:
         actions.add("draft:" + draft["action"])

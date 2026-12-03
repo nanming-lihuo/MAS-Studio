@@ -33,6 +33,7 @@ const props = defineProps<{
   parentVersion?: number;
   totalFiles?: number;
   truncated?: boolean;
+  loadingHistory?: boolean;
 }>();
 const emit = defineEmits<{
   (e: "notice", message: string): void;
@@ -49,6 +50,47 @@ const tabs = ref<any[]>([]),
   panel = ref<HTMLElement>(),
   loading = ref(false);
 const file = computed(() => tabs.value.find((t) => t.path === active.value));
+const isImagePath = (path: string) => /\.(svg|png)$/i.test(path);
+const svgZoom = ref(100);
+const svgError = ref(false);
+watch(active, (path) => {
+  svgZoom.value = 100;
+  svgError.value = false;
+  if (isImagePath(path)) preview.value = true;
+});
+async function cleanupCache() {
+  try {
+    const result = await api<any>(`/projects/${props.projectId}/cleanup-preview`);
+    if (!result.file_count) {
+      emit("notice", result.skipped.length ? "无可清理缓存；部分目录含其他文件，已跳过。" : "没有可清理的字节码缓存。");
+      return;
+    }
+    const examples = result.files.slice(0, 15).map((item: any) => item.path).join("\n");
+    const remainder = result.file_count > 15 ? `\n……另有 ${result.file_count - 15} 个` : "";
+    if (!confirm(`将清理 ${result.file_count} 个可重建字节码文件，约 ${result.bytes} 字节：\n${examples}${remainder}\n实验记录与交付文件不会清理。继续吗？`)) return;
+    const receipt = await post<any>(`/projects/${props.projectId}/cleanup`, { token: result.token });
+    emit("notice", `已清理 ${receipt.removed} 个缓存文件，释放 ${receipt.freed_bytes} 字节；失败 ${receipt.failures.length} 个。`);
+    emit("changed");
+  } catch (e: any) {
+    emit("notice", e.message);
+  }
+}
+async function cleanupTemporary() {
+  try {
+    const result = await api<any>(`/projects/${props.projectId}/temporary-cleanup-preview`);
+    if (!result.directory_count) {
+      emit("notice", result.skipped.length ? `没有可清理的遗留目录；${result.skipped.length} 项因引用或安全检查已跳过。` : "没有已登记的遗留临时目录。");
+      return;
+    }
+    const paths = result.candidates.map((item: any) => item.path).join("\n");
+    if (!confirm(`以下 ${result.directory_count} 个运行遗留临时目录已核对归属、引用和进程状态，共 ${result.file_count} 个文件、${result.bytes} 字节：\n${paths}\n确认清理？`)) return;
+    const receipt = await post<any>(`/projects/${props.projectId}/temporary-cleanup`, { token: result.token });
+    emit("notice", `已清理 ${receipt.removed_directories} 个遗留临时目录，释放 ${receipt.freed_bytes} 字节；失败 ${receipt.failures.length} 项。`);
+    emit("changed");
+  } catch (e: any) {
+    emit("notice", e.message);
+  }
+}
 watch(
   () =>
     tabs.value.map((t) => ({
@@ -218,7 +260,15 @@ async function copyPath(path: string, absolute = false) {
 async function open(path: string) {
   const entry = props.files.find((item) => item.path === path);
   if (entry && !matchesFileScope(entry, category.value)) category.value = entry.category || "";
-  if (props.files.some((file) => file.path === path && file.download)) {
+  if (/\.png$/i.test(path) || (entry?.download && path.toLowerCase().endsWith(".svg"))) {
+    if (!tabs.value.some((tab) => tab.path === path))
+      tabs.value.push({ path, content: "", saved: "", editable: false,
+        archive: !!entry?.download, raster: /\.png$/i.test(path) });
+    active.value = path;
+    preview.value = true;
+    return;
+  }
+  if (entry?.download) {
     window.location.assign(`/api/projects/${props.projectId}/delivery-file?path=${encodeURIComponent(path)}`);
     return;
   }
@@ -245,7 +295,7 @@ async function open(path: string) {
       conflictDraft: cached && cached.hash !== data.hash ? cached : null,
     });
     active.value = path;
-    preview.value = path.endsWith(".md");
+    preview.value = path.endsWith(".md") || path.toLowerCase().endsWith(".svg");
   } catch (e: any) {
     emit("notice", e.message);
   } finally {
@@ -443,10 +493,13 @@ defineExpose({ open });
           打开总体报告</button
         ><button class="quiet small" @click="collapsed = new Set()">展开</button
         ><button class="quiet small" @click="collapseAll">折叠</button>
+        <button class="quiet small" :disabled="running" @click="cleanupCache">清理缓存</button>
+        <button class="quiet small" :disabled="running" @click="cleanupTemporary">检查遗留临时目录</button>
       </div>
       <div class="files-count">
         当前显示 {{ visible.length }} 项 · 已载入 {{ files.length }} / {{ totalFiles ?? files.length }} 项<br />
         工作区文件 {{ workingFileCount }} · 已载入运行记录 {{ runFileCount }}
+        <small v-if="loadingHistory">完整运行记录正在后台载入，当前工作区可先使用。</small>
         <small v-if="truncated">运行记录较多，列表已截断；当前工作区优先保留，完整记录仍在本机。</small>
       </div>
       <div v-if="parentVersion !== undefined" class="files-count">
@@ -531,11 +584,19 @@ defineExpose({ open });
             >
               查看旧稿
             </button>
-            <button class="quiet small" @click="preview = !preview">
+            <a
+              v-if="file.archive || file.raster"
+              class="quiet small"
+              :href="file.archive
+                ? `/api/projects/${projectId}/delivery-file?path=${encodeURIComponent(file.path)}`
+                : `/api/projects/${projectId}/asset?path=${encodeURIComponent(file.path)}`"
+              :download="file.path.split('/').at(-1)"
+            >下载原文件</a>
+            <button v-if="!file.archive && !file.raster" class="quiet small" @click="preview = !preview">
               <Eye :size="14" />{{ preview ? "源码" : "预览" }}</button
             ><button
               class="quiet small"
-              :disabled="running"
+              :disabled="running || file.raster || file.archive"
               @click="asDocument"
             >
               <Copy :size="14" />存为资料</button
@@ -550,8 +611,28 @@ defineExpose({ open });
             </button>
           </div>
         </div>
+        <div v-if="preview && isImagePath(file.path)" class="svg-preview">
+          <div class="svg-controls">
+            <button class="quiet small" :disabled="svgZoom <= 25" @click="svgZoom = Math.max(25, svgZoom - 25)">缩小</button>
+            <span>{{ svgZoom }}%</span>
+            <button class="quiet small" :disabled="svgZoom >= 300" @click="svgZoom = Math.min(300, svgZoom + 25)">放大</button>
+            <button class="quiet small" :disabled="svgZoom === 100" @click="svgZoom = 100">适应宽度</button>
+          </div>
+          <p v-if="svgError" role="alert">图片加载失败。请检查文件是否仍存在，或下载原文件查看。</p>
+          <div v-else class="svg-canvas" :style="{ width: `${svgZoom}%` }">
+          <img
+            :key="file.path"
+            :src="file.archive
+              ? `/api/projects/${projectId}/delivery-file?path=${encodeURIComponent(file.path)}&preview=true`
+              : `/api/projects/${projectId}/asset?path=${encodeURIComponent(file.path)}`"
+            :alt="`${file.raster ? 'PNG' : 'SVG'} 预览：${file.path}`"
+            @load="svgError = false"
+            @error="svgError = true"
+          />
+          </div>
+        </div>
         <article
-          v-if="preview && file.path.endsWith('.md')"
+          v-else-if="preview && file.path.endsWith('.md')"
           ref="panel"
           class="markdown-body"
         ></article>
@@ -624,3 +705,20 @@ defineExpose({ open });
     >
   </div>
 </template>
+
+<style scoped>
+.svg-preview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px;
+  background: white;
+}
+.svg-controls { display: flex; align-items: center; justify-content: center; gap: 8px; margin-bottom: 16px; }
+.svg-canvas { min-width: 0; margin: 0 auto; }
+.svg-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+</style>

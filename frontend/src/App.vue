@@ -7,6 +7,7 @@ import {
   onBeforeUnmount,
   nextTick,
   watch,
+  defineAsyncComponent,
 } from "vue";
 import {
   Boxes,
@@ -36,10 +37,10 @@ import {
   LayoutDashboard,
   Trash2,
 } from "lucide-vue-next";
-import GraphCanvas from "./components/GraphCanvas.vue";
-import ArtifactReviewTargets from "./components/ArtifactReviewTargets.vue";
-import FeedbackLoops from "./components/FeedbackLoops.vue";
-import RunHistoryPager from "./components/RunHistoryPager.vue";
+const GraphCanvas = defineAsyncComponent(() => import("./components/GraphCanvas.vue"));
+const ArtifactReviewTargets = defineAsyncComponent(() => import("./components/ArtifactReviewTargets.vue"));
+const FeedbackLoops = defineAsyncComponent(() => import("./components/FeedbackLoops.vue"));
+const RunHistoryPager = defineAsyncComponent(() => import("./components/RunHistoryPager.vue"));
 import { mergeRunHistory } from "./runHistory";
 import { renderMarkdown } from "./markdown";
 import ResizeHandle from "./components/ResizeHandle.vue";
@@ -82,14 +83,14 @@ function newCreationConversation() {
   creationConversation.value = crypto.randomUUID();
   localStorage.setItem("mas.creation.conversation", creationConversation.value);
 }
-import FileWorkspace from "./components/FileWorkspace.vue";
-import ProviderSettings from "./components/ProviderSettings.vue";
-import ModelActivity from "./components/ModelActivity.vue";
+const FileWorkspace = defineAsyncComponent(() => import("./components/FileWorkspace.vue"));
+const ProviderSettings = defineAsyncComponent(() => import("./components/ProviderSettings.vue"));
+const ModelActivity = defineAsyncComponent(() => import("./components/ModelActivity.vue"));
 import LiveCallPreview from "./components/LiveCallPreview.vue";
-import NodeConversation from "./components/NodeConversation.vue";
+const NodeConversation = defineAsyncComponent(() => import("./components/NodeConversation.vue"));
 import PublicSearchPermission from "./components/PublicSearchPermission.vue";
 import ReplyAttachments from "./components/ReplyAttachments.vue";
-import SkillManager from "./components/SkillManager.vue";
+const SkillManager = defineAsyncComponent(() => import("./components/SkillManager.vue"));
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
@@ -108,7 +109,7 @@ import type {
 } from "./types";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import DatabaseSettings from "./components/DatabaseSettings.vue";
+const DatabaseSettings = defineAsyncComponent(() => import("./components/DatabaseSettings.vue"));
 import AssistantPanel from "./components/AssistantPanel.vue";
 import OperationProgress from "./components/OperationProgress.vue";
 import ModelPicker from "./components/ModelPicker.vue";
@@ -129,6 +130,9 @@ const graph = ref<Graph>(),
   files = ref<FileEntry[]>([]),
   fileTotal = ref(0),
   fileListTruncated = ref(false),
+  filesLoadedFor = ref(""),
+  filesFullFor = ref(""),
+  fileWorkspaceVisited = ref(false),
   openPath = ref(""),
   rightTab = ref("assistant"),
   proposal = ref<any>(),
@@ -470,6 +474,9 @@ async function choose(id: string) {
   runRequest.begin();
   run.value = undefined;
   files.value = [];
+  filesLoadedFor.value = "";
+  filesFullFor.value = "";
+  filesGeneration++;
   fileTotal.value = 0;
   fileListTruncated.value = false;
   runtimeMode.value = false;
@@ -496,8 +503,6 @@ async function choose(id: string) {
       )?.id || "";
   graph.value = clone(detail.value!.graph.data.graph);
   graphDirty.value = false;
-  await refreshFiles();
-  if (!current()) return;
   if (detail.value!.runs.length)
     await chooseRun(
       detail.value!.recommended_run_id || detail.value!.runs[0].id,
@@ -526,21 +531,71 @@ async function reloadProject() {
   graphDirty.value = false;
   projects.value = await api("/projects");
 }
-async function refreshFiles() {
+let filesGeneration = 0;
+let filesRequestId = "";
+let filesRequestGeneration = -1;
+let filesRequest: Promise<void> | undefined;
+let workspaceRequest: Promise<void> | undefined;
+let workspaceRequestId = "";
+async function loadWorkspaceFiles() {
+  const id = project.value?.id;
+  if (!id || filesLoadedFor.value === id) return;
+  if (workspaceRequestId === id && workspaceRequest) return workspaceRequest;
+  const generation = filesGeneration;
+  const request = (async () => {
+    const updated = await api<FileEntry[]>("/projects/" + id + "/files?scope=workspace");
+    if (filesGeneration === generation && project.value?.id === id && filesFullFor.value !== id) {
+      files.value = updated;
+      fileTotal.value = updated.length;
+      fileListTruncated.value = false;
+      filesLoadedFor.value = id;
+    }
+  })();
+  workspaceRequestId = id;
+  workspaceRequest = request;
+  try { await request; }
+  finally { if (workspaceRequest === request) { workspaceRequest = undefined; workspaceRequestId = ""; } }
+}
+async function refreshFiles(force = true) {
   const id = project.value?.id;
   if (!id) return;
-  let total: number | undefined, truncated = false;
-  const updated = await api<FileEntry[]>("/projects/" + id + "/files", {}, (headers) => {
-    const value = headers.get("X-MAS-Files-Total");
-    if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
-    truncated = headers.get("X-MAS-Files-Truncated") === "true";
-  });
-  if (project.value?.id === id) {
-    files.value = updated;
-    fileTotal.value = total ?? updated.length;
-    fileListTruncated.value = truncated;
+  if (!force && filesFullFor.value === id) return;
+  if (filesRequestId === id && filesRequestGeneration === filesGeneration && filesRequest) return filesRequest;
+  const generation = filesGeneration;
+  const request = (async () => {
+    let total: number | undefined, truncated = false;
+    const updated = await api<FileEntry[]>("/projects/" + id + "/files", {}, (headers) => {
+      const value = headers.get("X-MAS-Files-Total");
+      if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
+      truncated = headers.get("X-MAS-Files-Truncated") === "true";
+    });
+    if (filesGeneration === generation && project.value?.id === id) {
+      files.value = updated;
+      fileTotal.value = total ?? updated.length;
+      fileListTruncated.value = truncated;
+      filesLoadedFor.value = id;
+      filesFullFor.value = id;
+    }
+  })();
+  filesRequestId = id;
+  filesRequestGeneration = generation;
+  filesRequest = request;
+  try { await request; }
+  finally {
+    if (filesRequest === request) { filesRequest = undefined; filesRequestId = ""; }
   }
 }
+watch(() => [view.value, project.value?.id], () => {
+  if (view.value === "files" && project.value?.id) {
+    fileWorkspaceVisited.value = true;
+    (async () => {
+      try { await loadWorkspaceFiles(); }
+      catch (e: any) { tell(e.message); }
+      try { await refreshFiles(false); }
+      catch (e: any) { tell(e.message); }
+    })();
+  }
+});
 async function chooseRun(id: string) {
   events?.close();
   clearTimeout(refreshTimer);
@@ -1392,9 +1447,10 @@ async function readExperimentLog(id: string) {
 async function openFile(path: string) {
   openPath.value = "";
   view.value = "files";
+  if (path.startsWith("workspace/")) await loadWorkspaceFiles();
+  else await refreshFiles(false);
   await nextTick();
   openPath.value = path;
-  refreshFiles();
 }
 function openVersionDownload(projectId: string, versionId: string) {
   window.location.assign(`/api/projects/${projectId}/versions/${versionId}/download`);
@@ -1667,15 +1723,17 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <section class="environment-card">
             <div>
               <span class="section-eyebrow">RUNTIME & RECOVERY</span>
-              <h3>本地运行环境</h3>
+              <h3>平台宿主机运行环境</h3>
               <p>Python：{{ boot.capabilities.python?.path }}</p>
               <div class="button-row">
                 <span v-for="(cap, name) in boot.capabilities" class="tiny-tag"
                   >{{ name }} ·
-                  {{ (cap as any).available ? "已发现" : "未安装" }}</span
+                  {{ (cap as any).available ? "已发现" : "未检测到" }}</span
                 >
               </div>
               <p class="field-hint">
+                以下信息来自平台服务所在电脑，不代表浏览器所在电脑或容器内的环境。
+                检测到程序位置不等于已验证运行可用；未检测到也可能是程序不在搜索路径中。
                 可信本地模式直接执行生成项目；隔离模式需要配置容器环境。模型推理由所选
                 API 提供。
               </p>
@@ -2004,7 +2062,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             @click="tab.id === 'brief' ? editBrief() : (view = tab.id)"
           >
             {{ tab.label
-            }}<span v-if="tab.id === 'files'" title="当前工作区文件数；运行记录在文件页单独查看">{{ countWorkspaceFiles(files) }}</span></button
+            }}<span v-if="tab.id === 'files'" title="当前工作区文件数；运行记录在文件页单独查看">{{ filesLoadedFor === project?.id ? countWorkspaceFiles(files) : '…' }}</span></button
           ><a
             :href="'/api/projects/' + project.id + '/export'"
             class="export-link"
@@ -2699,12 +2757,14 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </div>
             </section>
             <FileWorkspace
+              v-if="fileWorkspaceVisited"
               v-show="view === 'files'"
               :key="project.id"
               :project-id="project.id"
               :files="files"
               :total-files="fileTotal"
               :truncated="fileListTruncated"
+              :loading-history="filesFullFor !== project.id"
               :open-path="openPath"
               :running="active"
               :parent-version="parentFileVersion?.number"

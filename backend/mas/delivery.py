@@ -90,6 +90,22 @@ def file_evidence(root, path, rule=None):
         }
         if not content.startswith(signatures.get(suffix, b"")):
             raise DomainError("二进制成果格式与扩展名不符：" + path)
+        if suffix == ".png":
+            from PIL import Image
+            try:
+                with Image.open(io.BytesIO(content)) as image:
+                    if image.format != "PNG":
+                        raise ValueError("not PNG")
+                    image.verify()
+                with Image.open(io.BytesIO(content)) as image:
+                    image.load()
+                    width, height = image.size
+                    if width <= 0 or height <= 0:
+                        raise ValueError("empty image")
+                info["validation"] = {"format": "PNG", "width": width, "height": height,
+                                      "decoded": True}
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+                raise DomainError("PNG 成果无法完整解码：" + path) from error
     else:
         try:
             decoded = content.decode("utf-8-sig")

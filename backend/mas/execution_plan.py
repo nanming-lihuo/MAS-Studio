@@ -6,6 +6,7 @@ def overall_plan(project, run, definition, round_number=None):
     nodes = graph.get("nodes", [])
     current = definition.get("id", "unknown")
     heading = "【总体计划】\n总目标：" + project.get("task", "")[:120]
+    heading += '\n以上仅为目标预览；完整原始要求见 evidence:original-task，已确认答复见 evidence:runtime。'
     heading += "\n规划说明：" + graph.get("rationale", "")[:160]
     # Descriptions shrink before identities. Every graph node remains listed.
     for width in (24, 12, 0):

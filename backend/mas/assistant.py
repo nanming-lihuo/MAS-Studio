@@ -570,6 +570,7 @@ class Assistant:
                 "budget": d["budget"],
                 "delivery_entry": d.get("delivery_entry", ""),
                 "delivery_outputs": d.get("delivery_outputs", []),
+                "delivery_gap": delivery_gap(d),
                 "execution_config": d.get("execution_config"),
                 "reference": template(d["profile"]),
                 "current_graph": graph,
@@ -609,6 +610,7 @@ class Assistant:
                 "profile": d["profile"],
                 "graph": graph,
                 "previous_summary": original,
+                "delivery_gap": delivery_gap(d),
                 "delivery_entry": d.get("delivery_entry", ""),
                 "delivery_outputs": d.get("delivery_outputs", []),
                 "execution_config": d.get("execution_config"),
@@ -974,6 +976,7 @@ create_project 的 args 遵循 project_settings，可另含 document_paths（资
 结合 materials、workspace_sources 与 frozen_candidate_sources 核实入口和参数，区分已存在入口与待实现入口。需求要求实际数据、图表或运行生成报告时，建议 delivery_mode=required，提出 delivery_entry、delivery_outputs 和 execution_config。若关键参数无法核实，只集中询问会影响交付的决定，不能编造现有脚本行为。若需要配置或仍有关键决定待答复，不要提出正式 start_run。用户明确同意先开发时可提出 start_run，args 为 {development_only:true}，后续用冻结候选补跑。
 当前运行的 delivery.can_run 为真且用户要求实跑或同意补跑时，可给出 run_delivery 确认卡，args 为 {run_id,delivery_entry,delivery_outputs,execution_config}。只能引用已核实的冻结源码里的入口和参数；若缺入口或另有阻碍，具体说明缺口。此操作复用已通过的代码评审和测试，不进入开发流程。
 实跑成果必须是脚本能实际生成的确定文件，delivery_outputs 逐个列出相对文件路径，不使用目录或通配符。README 和冻结源码不一致时以可执行源码为准。总 Token 预算不限与单次输出上限是两项设置，不将平台允许值当成供应商保证。
+用户明确要求 PNG 等格式时，必须在 update_project 的 delivery_outputs 中提出对应的确定文件路径，并让入口实际生成；不能用 SVG、报告中的图片链接或维护者后来补画的图片代替正式 PNG 交付。已有入口不支持时，应提出实现或修改入口的开发方案，不承诺直接补跑即可得到该格式。delivery_gap 非空时优先解释并提出补齐配置的动作，不能直接提出正式 start_run。
 import_documents 的 args 为 {paths:[明确的本地路径]}。用户提供文档路径时优先提导入操作，不能假称读过未导入文件；确实不存在时平台会返回错误。
 design_topology 的 args 为 {action:design|advise,question:用户希望的调整}。若用户提出简化流程、调整节点或针对拓扑提问，应在 answer 中分析并在 actions 给出 design_topology 动作；若 context 有 pending_proposal，应结合该方案与用户最新意见进行针对性增删微调，进行双向沟通共创，无需机械套用繁重模板。start_run 将确认当前拓扑并启动，确认卡会展示实际配置与拓扑，若缺设计应先建议设计操作。
 profile=adaptive 按任务决定节点和证据，适用于文档、数据分析、算法实验与优化迭代。依据目标、验收和失败类型决定是否加阶段，不能按复杂度套固定生命周期。profile=patch 是现有源码的小修复预设，完整或轻量文档模式用于明确需要工程阶段的项目。

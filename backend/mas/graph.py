@@ -253,6 +253,12 @@ def validate(graph, profile="standard"):
             for f in owned
         ):
             raise DomainError("文件归属需要安全的相对路径清单")
+        if n["kind"] == "tests" and any(
+            not (path.startswith(("tests/", "src/test/"))
+                 or path in {"docs/test-plan.md", "docs/test-cases.md"})
+            for path in owned
+        ):
+            raise DomainError("测试节点的文件归属须位于 tests/、src/test/ 或测试计划文档，不能声明产品源码或根目录测试")
         if n.get("mode") == "parallel":
             packages = n.get("work_packages", [])
             if not isinstance(packages, list) or len(packages) != 2:

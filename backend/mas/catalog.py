@@ -12,14 +12,24 @@ from .run_config import delivery_complete, delivery_required
 def test_correction_targets(project, run, nodes):
     data = run["data"]
     if data.get("archived_at") or data.get("status") not in {
-        "failed", "cancelled", "interrupted", "limit_reached", "waiting_provider",
+        "failed", "cancelled", "interrupted", "limit_reached", "waiting_provider", "needs_input",
     } or not data.get("candidate_version") or not data.get("source_baseline_snapshot"):
         return []
-    if not any(
+    failed_tests = any(
         n["data"].get("code_version") == data["candidate_version"]
         and (n["data"].get("test_result") or {}).get("passed") is False
         for n in nodes
-    ):
+    )
+    audits = []
+    if data.get('status') == 'needs_input':
+        audits = [n['data'] for n in nodes
+                  if n['data'].get('status') == 'completed'
+                  and n['data'].get('audited_candidate') == data['candidate_version']
+                  and n['data'].get('audited_scope')
+                  and n['data'].get('diagnosis', {}).get('classification') == 'added_test_error']
+        if not audits:
+            return []
+    elif not failed_tests:
         return []
     baseline = Path(data["source_baseline_snapshot"])
     work = root_for(project) / "runs" / run["id"] / "workspace"
@@ -27,6 +37,21 @@ def test_correction_targets(project, run, nodes):
         return []
     protected = file_entries(baseline)
     current = file_entries(work)
+    audited_paths = set()
+    if data.get('status') == 'needs_input':
+        from .test_sources import test_sources_for
+        from .test_conflicts import evidence_fingerprint
+        scope = evidence_fingerprint(data.get('project_snapshot') or project['data'], data,
+                                     test_sources_for(data, work, nodes))
+        for audit in audits:
+            diagnosis = audit.get('diagnosis', {})
+            if (audit.get('status') == 'completed'
+                    and audit.get('audited_candidate') == data['candidate_version']
+                    and audit.get('audited_scope') == scope
+                    and diagnosis.get('classification') == 'added_test_error'):
+                audited_paths.update(diagnosis.get('test_paths', []))
+        if not audited_paths:
+            return []
     return sorted({
         change["path"]
         for node in nodes
@@ -36,6 +61,7 @@ def test_correction_targets(project, run, nodes):
         and change.get("path", "").startswith(("tests/", "src/test/"))
         and change["path"] not in protected
         and change["path"] in current
+        and (data.get('status') != 'needs_input' or change['path'] in audited_paths)
     })
 
 
@@ -265,6 +291,12 @@ def navigation(store, project):
             category = "reports"
             display = "报告中心/报告总索引.md"
             report_type = "index"
+        elif parts[0] == "supplements":
+            category = "reports"
+            display = "补充成果/" + "/".join(parts[1:])
+        elif parts[0] == "reports" and name.lower().endswith(".png"):
+            category = "reports"
+            display = "报告图表/" + "/".join(parts[1:])
         elif parts[0] == "workspace":
             relative = "/".join(parts[1:])
             head = parts[1] if len(parts) > 1 else ""

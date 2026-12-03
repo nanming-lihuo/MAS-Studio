@@ -152,3 +152,22 @@ def test_completed_failure_does_not_prevent_other_task_cleanup(tmp_path):
     asyncio.run(check())
     with store.connect() as db:
         assert all(row[0] == 'done' for row in db.execute('SELECT state FROM jobs'))
+
+
+def test_successful_run_completion_queues_post_run_cleanup(tmp_path):
+    store = Store(tmp_path / 'worker.sqlite3')
+    run_id = queued(store)
+    store.claim('owner')
+    finished = []
+
+    async def check():
+        async def succeed():
+            return None
+        task = asyncio.create_task(succeed())
+        await task
+        active = {run_id: task}
+        worker.poll_active_tasks(store, active, 'owner', finished.append)
+        assert not active
+
+    asyncio.run(check())
+    assert finished == [run_id]

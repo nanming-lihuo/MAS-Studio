@@ -1,0 +1,259 @@
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
+import json
+
+import pytest
+
+from mas.clarifications import request, validate_pending, dispatch
+from mas.resources import Resources
+from mas.engine import Runner
+from mas.config import DomainError
+from mas.store import Store
+from test_core import build_runner
+
+
+def setup(tmp_path):
+    store = Store(tmp_path / 'questions.sqlite3')
+    runner = build_runner(store, tmp_path)
+    definitions = runner.data()['graph']['nodes']
+    source = runner.ensure_node(definitions[0], 1)
+    dependent = next(d for d in definitions if definitions[0]['id'] in d.get('depends_on', []))
+    node = runner.ensure_node(dependent, 1)
+    store.patch(node['id'], {'status': 'running'})
+    return store, runner, source, node
+
+
+def test_question_is_durable_idempotent_and_bound_to_attempt(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    args = (runner.id, node['id'], source['id'])
+    first = request(store, *args, 'Which unit?', ['doc:requirements'])
+    again = request(store, *args, '  WHICH   unit? ', ['doc:requirements'])
+    assert again['id'] == first['id']
+    reopened = Store(store.path)
+    assert reopened.get(first['id'])['data']['target_id'] == source['id']
+    reopened.close()
+    store.patch(first['id'], {'status': 'answered'})
+    store.patch(source['id'], {'attempt': 2})
+    changed = request(store, *args, 'Which unit?', ['doc:requirements'])
+    assert changed['id'] != first['id']
+    assert changed['data']['source_attempt'] == 2
+
+
+def test_concurrent_retries_create_one_question(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    def create(_):
+        return request(store, runner.id, node['id'], source['id'], 'Meaning?', ['doc:requirements'])['id']
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ids = list(pool.map(create, range(8)))
+    assert len(set(ids)) == 1
+
+
+def test_unrelated_targets_pending_and_question_limit(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    args = (runner.id, node['id'], source['id'])
+    with pytest.raises(DomainError, match='直接上游'):
+        request(store, runner.id, node['id'], node['id'], 'Why?', ['doc:requirements'])
+    first = request(store, *args, 'Question 0', ['doc:requirements'])
+    with pytest.raises(DomainError, match='已有'):
+        request(store, *args, 'Another', ['doc:requirements'])
+    store.patch(first['id'], {'status': 'answered'})
+    for number in (1, 2):
+        item = request(store, *args, f'Question {number}', ['doc:requirements'])
+        store.patch(item['id'], {'status': 'answered'})
+    with pytest.raises(DomainError, match='上限'):
+        request(store, *args, 'Fourth', ['doc:requirements'])
+    assert request(store, *args, 'Question 0', ['doc:requirements'])['id'] == first['id']
+
+
+def test_cancelled_run_cannot_accept_a_question(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    runner.update(status='cancelled')
+    with pytest.raises(DomainError, match='运行状态'):
+        request(store, runner.id, node['id'], source['id'], 'Why?', ['doc:requirements'])
+
+
+@pytest.mark.parametrize('change', ['attempt', 'artifact_version', 'candidate_version', 'source_baseline_hash'])
+def test_pending_question_is_invalidated_by_new_evidence_version(tmp_path, change):
+    store, runner, source, node = setup(tmp_path)
+    item = request(store, runner.id, node['id'], source['id'], 'Why?', ['doc:requirements'])
+    assert validate_pending(store, item['id'])['data']['status'] == 'queued'
+    identity = runner.id if change in {'candidate_version', 'source_baseline_hash'} else source['id']
+    store.patch(identity, {change: 'new-version'})
+    invalid = validate_pending(store, item['id'])
+    assert invalid['data']['status'] == 'stale'
+    assert invalid['data']['target_id'] == source['id']
+    version = invalid['version']
+    assert validate_pending(store, item['id'])['version'] == version
+    assert store.get(node['id'])['data']['status'] == 'running'
+
+
+def test_cancelled_run_cancels_pending_question_without_calling_upstream(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    item = request(store, runner.id, node['id'], source['id'], 'Why?', ['doc:requirements'])
+    runner.update(status='cancelled')
+    assert validate_pending(store, item['id'])['data']['status'] == 'cancelled'
+    assert store.get(source['id'])['data'] == source['data']
+
+
+def test_readonly_dispatch_reuses_answer_and_does_not_deadlock_one_slot(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    store.patch(source['id'], {'session_id': 'upstream-session', 'status': 'completed'})
+    seq = store.event(runner.id, 'node.session_message', {
+        'session_id': 'upstream-session', 'content': 'Distance is measured in metres.'
+    }, source['id'])
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {'text': json.dumps({'status': 'answered', 'answer': 'Metres',
+                                    'source_refs': [f'session:upstream-session:{seq}']}), 'call_id': 'answer-1'}
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    async def run():
+        runner.model_slots = asyncio.Semaphore(1)
+        arguments = {'target_id': source['id'], 'question': 'What unit?', 'evidence': ['doc:requirements']}
+        first = await asyncio.wait_for(dispatch(runner, node, resources, arguments), 2)
+        second = await dispatch(runner, node, resources, arguments)
+        assert first == second
+        assert first['answer'] == 'Metres'
+    asyncio.run(run())
+    assert len(calls) == 1
+    assert calls[0][0][5] == runner.id
+    assert calls[0][0][6] == node['id']
+    assert calls[0][1]['allow_fallback'] is False
+    assert store.get(source['id'])['data']['status'] == 'completed'
+
+
+def test_failed_dispatch_is_not_automatically_replayed(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:requirements', 'Requirements', lambda: 'unit?')
+    calls = []
+    async def generate(*args, **kwargs):
+        calls.append(True)
+        raise RuntimeError('connection lost after send')
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    async def run():
+        arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:requirements']}
+        with pytest.raises(RuntimeError):
+            await dispatch(runner, node, resources, arguments)
+        result = await dispatch(runner, node, resources, arguments)
+        assert 'unknown' in result['error']
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_resources_deliver_clarification_as_tool_result_then_continue():
+    resources = Resources()
+    seen = []
+    replies = []
+    async def call(prompt):
+        seen.append(prompt)
+        return ({'clarify': {'target_id': 'source', 'question': 'Unit?', 'evidence': ['doc:a']}}
+                if len(seen) == 1 else {'summary': 'continued'})
+    async def answer(arguments):
+        replies.append(arguments)
+        return {'status': 'answered', 'answer': 'metres'}
+    result = asyncio.run(resources.complete(call, 'task', lambda *args: None,
+                                           on_clarify=answer, rounds=2))
+    assert result == {'summary': 'continued'}
+    assert len(replies) == 1
+    assert 'metres' in seen[1]
+
+
+@pytest.mark.parametrize('kind', ['missing', 'self', 'bad_type', 'blank_question', 'bad_ref'])
+def test_invalid_question_returns_tool_feedback_without_a_model_call(tmp_path, monkeypatch, kind):
+    store, runner, source, node = setup(tmp_path)
+    resources = Resources()
+    resources.add('doc:a', 'A', lambda: 'content')
+    arguments = {'target_id': source['id'], 'question': 'Unit?', 'evidence': ['doc:a']}
+    if kind == 'missing':
+        arguments['target_id'] = 'nonexistent'
+    elif kind == 'self':
+        arguments['target_id'] = node['id']
+    elif kind == 'bad_type':
+        arguments['target_id'] = []
+    elif kind == 'blank_question':
+        arguments['question'] = ' '
+    else:
+        arguments['evidence'] = ['doc:unavailable']
+    async def forbidden(*args, **kwargs):
+        raise AssertionError('invalid request must not contact a provider')
+    monkeypatch.setattr(runner.providers, 'generate', forbidden)
+    result = asyncio.run(dispatch(runner, node, resources, arguments))
+    assert result['error']
+    assert not store.list('clarification', parent_id=runner.id)
+    assert store.get(node['id'])['data']['status'] == 'running'
+
+
+def test_runner_routes_question_answer_and_continuation_through_durable_tool(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'runner-clarification.sqlite3')
+    runner = build_runner(store, tmp_path, Runner)
+    runner.providers.save('fixture', {'base_url': 'https://example.com', 'protocol': 'responses',
+                                     'model': 'fixture', 'api_key': 'fixture'})
+    definitions = runner.data()['graph']['nodes']
+    source = runner.ensure_node(definitions[0], 1)
+    store.patch(source['id'], {'session_id': 'source-session', 'status': 'completed'})
+    seq = store.event(runner.id, 'node.session_message', {
+        'session_id': 'source-session', 'content': 'The quantity is in metres.'
+    }, source['id'])
+    node = runner.ensure_node(next(d for d in definitions if definitions[0]['id'] in d.get('depends_on', [])), 1)
+    store.patch(node['id'], {'status': 'running'})
+    calls = []
+    async def generate(*args, **kwargs):
+        calls.append(args)
+        if args[2].startswith('你是原上游的只读澄清分支'):
+            value = {'status': 'answered', 'answer': 'metres', 'source_refs': [f'session:source-session:{seq}']}
+        elif len(calls) == 1:
+            value = {'clarify': {'target_id': source['id'], 'question': 'Unit?',
+                                 'evidence': ['evidence:requirements']}}
+        else:
+            assert 'metres' in args[3]
+            value = {'summary': 'continued after clarification'}
+        return {'text': json.dumps(value), 'call_id': f'call-{len(calls)}'}
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    async def run():
+        runner.model_slots = asyncio.Semaphore(1)
+        return await asyncio.wait_for(runner.model(store.get(node['id']), 'system', 'task'), 5)
+    value = asyncio.run(run())
+    assert value['summary'] == 'continued after clarification'
+    assert len(calls) == 3
+    steps = store.get(node['id'])['data']['tool_steps']
+    assert len(steps) == 1 and steps[0]['status'] == 'succeeded'
+    assert steps[0]['effects'] == ['clarify']
+    assert store.list('clarification', parent_id=runner.id)[0]['data']['status'] == 'answered'
+    assert store.get(source['id'])['data']['status'] == 'completed'
+
+
+@pytest.mark.parametrize('change', ['summary', 'session', 'message', 'documents', 'session_context'])
+def test_source_evidence_change_invalidates_answer_even_without_attempt_change(tmp_path, change):
+    store, runner, source, node = setup(tmp_path)
+    session = store.create('node_session', {'context_sha256': 'old'}, parent_id=runner.id)
+    store.patch(source['id'], {'session_id': session['id'], 'summary': 'old summary'})
+    first = request(store, runner.id, node['id'], source['id'], 'Unit?', ['doc:a'])
+    store.patch(first['id'], {'status': 'answered', 'answer': {'answer': 'old'}})
+    if change == 'summary':
+        store.patch(source['id'], {'summary': 'corrected summary'})
+    elif change == 'session':
+        store.patch(source['id'], {'session_id': 'another-session'})
+    elif change == 'message':
+        store.event(runner.id, 'node.session_message', {'session_id': session['id'], 'content': 'new evidence'}, source['id'])
+    elif change == 'documents':
+        store.patch(source['id'], {'context_documents': [{'ref': 'file:a', 'sha256': 'new'}]})
+    else:
+        store.patch(session['id'], {'context_sha256': 'new'})
+    assert validate_pending(store, first['id'])['data']['status'] == 'stale'
+    second = request(store, runner.id, node['id'], source['id'], 'Unit?', ['doc:a'])
+    assert second['id'] != first['id']
+    assert second['data']['status'] == 'queued'
+
+
+def test_new_evidence_retires_pending_request_without_blocking_new_question(tmp_path):
+    store, runner, source, node = setup(tmp_path)
+    first = request(store, runner.id, node['id'], source['id'], 'Unit?', ['doc:a'])
+    store.patch(source['id'], {'summary': 'new evidence'})
+    second = request(store, runner.id, node['id'], source['id'], 'Unit?', ['doc:a'])
+    assert second['id'] != first['id']
+    assert store.get(first['id'])['data']['status'] == 'stale'

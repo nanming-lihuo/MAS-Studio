@@ -25,12 +25,28 @@ def message_tokens(message):
     return estimate(serialized(message)) + 1600 * len(images)
 
 
+def request_tokens(system, history, prompt, images=()):
+    """Estimate the model context, excluding image transport bytes from text."""
+    total = message_tokens({'role': 'system', 'content': system})
+    for message in [*(history or []), {'role': 'user', 'content': prompt, 'images': images}]:
+        pictures = message.get('images', message.get('image_refs', []))
+        total += message_tokens({
+            'role': message['role'], 'content': message['content'],
+            'image_refs': [{} for _ in pictures],
+        })
+    return total
+
+
 def select_prefix(base, history, input_limit=None):
     input_limit = input_limit or 16000
     measured = [message_tokens(step) for step in history]
-    if len(history) < 3 or estimate(base) + sum(measured) < input_limit * 0.75:
+    pressure = estimate(base) + sum(measured) >= input_limit * 0.75
+    # A large provider window should not replay an unbounded working history.
+    # Keep recent exchanges and summarize only a substantial older body.
+    rolling = len(history) >= 24 and sum(measured[:-6]) >= 8000
+    if len(history) < 3 or not (pressure or rolling):
         return []
-    split = len(history) - 2
+    split = len(history) - (6 if rolling and not pressure else 2)
     retained = sum(measured[split:])
     while split > 1 and retained < min(4000, input_limit // 4):
         split -= 1

@@ -15,6 +15,7 @@ from .dependency_records import DependencyIndex
 from .node_session import NodeSession
 from .run_config import config_for, delivery_gap, entry_program
 from tempfile import TemporaryDirectory
+from .tracked_temp import tracked_temporary
 
 from .config import DomainError
 from .files import (
@@ -447,7 +448,7 @@ class Runner:
         }
 
     async def execute_frozen(self, frozen, *, include_new_tests=False, **options):
-        with TemporaryDirectory(prefix=".verification-", dir=self.root) as temporary:
+        with tracked_temporary(self.store, self.id, self.run["project_id"], self.root, ".verification-") as temporary:
             scratch = Path(temporary)
             if include_new_tests:
                 self.copy_candidate_suite(frozen, scratch)
@@ -559,9 +560,11 @@ class Runner:
             issue_ledger.summary(self.store, self.id, data.get("candidate_version")), ensure_ascii=False,
         ))
         parts.append(
-            "平台证据入口：evidence:runtime（本次执行、预算和用户确认）、evidence:requirements（最新需求清单）、manifest:source（源基线文件清单）、manifest:candidate（当前候选文件清单）、manifest:delta（与上一候选的内容哈希差异；旧运行回退源基线）。"
+            "平台证据入口：evidence:original-task（本运行冻结的完整原始任务与规范）、evidence:runtime（本次执行、预算和用户确认）、evidence:requirements（最新需求清单）、manifest:source（源基线文件清单）、manifest:candidate（当前候选文件清单）、manifest:delta（与上一候选的内容哈希差异；旧运行回退源基线）。"
             "基线原始日志以 evidence: 开头注册，源码可按 source-file:/candidate-file: 范围读取。先读取这些证据，不要把提示词未带全文误判为文件不存在。"
             "历史摘要可能过时，以本次原始执行记录及明确用户答复为准；模型生成的需求摘要不是用户授权。"
+            "测试断言与任务疑似冲突时，读取 evidence:original-task、evidence:test-sources 和有关测试正文，"
+            "区分受保护基线与新增用例，不默认修改实现以迎合错误断言；来源清单不授予测试修改权限。"
             "平台供应商额度、管理凭据和内部授权账本不是实现前置资料；项目实验求值上限仍须遵守，运行时缺环境或额度由执行器返回。"
             "读取源码、核对原始文档、查日志、修复实现和运行已授权的自测由节点自行完成，不能要求用户代做。"
             "资料引用不可读时先 find 查索引及替代标识；不要把工具错误变成用户确认。"
@@ -643,6 +646,8 @@ class Runner:
             "budget": data.get("budget"),
             "calls_reserved": data.get("calls_reserved", 0),
             "tokens_charged": data.get("tokens_charged", 0),
+            "instruction": data.get("instruction", ""),
+            "input_revision": data.get("input_revision", 0),
             "confirmed_decisions": data.get("confirmed_decisions", []),
             "scope": "平台记录的运行事实，不是模型生成声明。平台调用预算与项目算法求值预算不同；平台缺环境或额度会由执行器明确返回，不需要项目节点索取供应商内部账本或管理凭据。",
         }
@@ -650,6 +655,21 @@ class Runner:
             "evidence:requirements",
             "本次运行最新需求与验收条目（来源见各条目）",
             lambda: json.dumps(data.get("requirements", []), ensure_ascii=False),
+        )
+        resources.add(
+            'evidence:original-task',
+            '本运行冻结的完整原始任务和规范，不是模型需求摘要',
+            lambda: json.dumps({
+                'task': self.project['data'].get('task', ''),
+                'standards': self.project['data'].get('standards', ''),
+                'scope': '本运行项目快照的原文；后续明确答复另见 evidence:runtime。'
+                         '结构化需求为空不代表没有要求，测试断言与摘要不得覆盖原文。',
+            }, ensure_ascii=False),
+        )
+        from .test_sources import test_sources
+        resources.add(
+            'evidence:test-sources', '原基线与新增测试的路径、哈希及来源记录（不授予纠正权限）',
+            lambda: json.dumps(test_sources(self), ensure_ascii=False),
         )
         resources.add(
             "evidence:runtime",
@@ -921,9 +941,10 @@ class Runner:
                         "stage_id": dep,
                         "summary": item["data"].get("summary", ""),
                         "code_version": item["data"].get("code_version"),
-                        **({"source_node": item["id"], "source_attempt": item["data"].get("attempt"),
-                            "artifact_version": item["data"].get("artifact_version")}
-                           if data.get("graph", {}).get("loops") else {}),
+                        "source_node": item["id"],
+                        "source_attempt": item["data"].get("attempt"),
+                        "source_round": item["data"].get("round"),
+                        "artifact_version": item["data"].get("artifact_version"),
                     }
                     for dep in upstream_index.latest
                     if dep in definition.get("depends_on", [])
@@ -1043,14 +1064,23 @@ class Runner:
                 reserved = output_tokens or min(output_reserve, window // 4)
                 if reserved >= window:
                     raise DomainError("上下文窗口不足以容纳单次输出预留，请调整运行模型配置", 409)
-                input_budget = max(1024, window - reserved - min(4096, window // 16))
+                system_tokens = compaction.message_tokens({
+                    "role": "system",
+                    "content": system + ("\n" + budget_notice if budget_notice else ""),
+                })
+                overhead = max(min(4096, window // 16), system_tokens + 256)
+                input_budget = window - reserved - overhead
+                if input_budget < 1024:
+                    raise DomainError(
+                        "系统上下文与单次输出预留已占满窗口，无法容纳任务；请增大上下文窗口或减少输出预留，原会话已保留", 409
+                    )
                 projection = await session.project(
                     compact_history,
                     input_budget,
                 )
                 if not projection or projection[-1]["role"] != "user":
                     session.append("user", message, kind="continuation")
-                    projection = await session.project()
+                    projection = await session.project(compact_history, input_budget)
                 for item in projection:
                     restored = []
                     for ref in item.pop("image_refs", []):
@@ -1128,30 +1158,31 @@ class Runner:
                 request_images = latest.get("images", [])
             else:
                 request_images = list(page_batch[0]) if page_batch else []
+            request_system = (
+                page_batch[1] if page_batch else
+                "你只负责忠实压缩历史资料，返回 JSON。" if compress else
+                system + ("\n" + budget_notice if budget_notice else "")
+            )
+            request_output = min(1800, output_reserve) if compress else output_tokens
+            request_window = context_tokens or 16000
+            reserved_output = request_output or min(output_reserve, request_window // 4)
+            estimated_input = compaction.request_tokens(request_system, history, message, request_images)
+            if estimated_input + reserved_output + 256 > request_window:
+                raise DomainError(
+                    "模型请求超过配置上下文窗口的估算预算，未发送请求；请减少当前请求内容或调整窗口与输出预留，原记录已保留", 409
+                )
             async with self.model_slots:
                 token = image_context.set(request_images)
                 try:
                     response = await self.providers.generate(
                         provider_id,
                         binding.get("model") or current.get("model"),
-                        (
-                            page_batch[1]
-                            if page_batch
-                            else (
-                                "你只负责忠实压缩历史资料，返回 JSON。"
-                                if compress
-                                else system + ("\n" + budget_notice if budget_notice else "")
-                            )
-                        ),
+                        request_system,
                         message,
                         self.project["id"],
                         self.id,
                         record["id"],
-                        max_output=(
-                            min(1800, output_reserve)
-                            if compress
-                            else output_tokens
-                        ),
+                        max_output=request_output,
                         reasoning_effort=binding.get("reasoning_effort")
                         or current.get("reasoning_effort")
                         or "auto",
@@ -1185,10 +1216,22 @@ class Runner:
                     call_id=response["call_id"],
                 )
 
+            def record_edit_closure_repair():
+                self.event(
+                    "output.format_repaired",
+                    "草稿局部编辑请求仅补齐最外层右花括号，补丁内容未改动，原始输出已保留",
+                    record["id"], call_id=response["call_id"],
+                )
+
             try:
                 return json_output(
                     response["text"],
                     allow_fenced_object=True,
+                    on_missing_edit_outer_brace=(
+                        record_edit_closure_repair
+                        if not compress and page_batch is None and draft is not None
+                        else None
+                    ),
                     on_read_footer=(
                         record_read_footer_repair
                         if not compress and page_batch is None
@@ -1615,6 +1658,17 @@ class Runner:
             ):
                 raise ModelOutputError("检查点交接须返回 use_checkpoint=true、空 files 和简短 summary；原始输出已保留")
         else:
+            async def clarify_upstream(arguments):
+                from .clarifications import dispatch
+                return await dispatch(self, record, resources, arguments)
+
+            if definition.get('depends_on') and not replan:
+                prompt += '\n可澄清的直接上游实例（target_id 使用 source_node）：\n' + json.dumps([
+                    {'stage_id': dep, 'source_node': source['id']}
+                    for dep in definition['depends_on']
+                    if (source := upstream_index.predecessor(record, dep))
+                ], ensure_ascii=False)
+
             value = await resources.complete(
                 call,
                 prompt,
@@ -1642,6 +1696,7 @@ class Runner:
                 reserve_edit_steps=2 if draft and draft.files and definition.get("fresh_rework_context") else 0,
                 allow_unread_repair_plan=replan,
                 on_web_search=(lookup_public if web_permission != "deny" else None),
+                on_clarify=clarify_upstream if definition.get('depends_on') and not replan else None,
             )
         if isinstance(request := value.get("decision_request"), dict):
             refs = request.get("source_refs")
@@ -1884,7 +1939,7 @@ class Runner:
                     program = ["node", "--check", "./" + targets[0]]
                 else:
                     raise DomainError("当前语言的语法检查入口不适用，可使用 regression")
-            with TemporaryDirectory(prefix=".development-", dir=self.root) as temporary:
+            with tracked_temporary(self.store, self.id, self.run["project_id"], self.root, ".development-") as temporary:
                 scratch = Path(temporary)
                 if current["definition"]["kind"] == "review":
                     copy_text(Path(data["candidate_snapshot"]), scratch)
@@ -2782,7 +2837,7 @@ class Runner:
                     "action", "reason", "focus", "mode", "required_unread",
                 }
                 if extra or value.get("action") not in (
-                    "repair_code", "review_candidate", "needs_input",
+                    "repair_code", "review_candidate", "audit_tests", "needs_input",
                 ):
                     raise ModelOutputError("返工规划须提交受支持的决策字段，不应提交源码")
                 return value
@@ -2969,7 +3024,7 @@ class Runner:
                     )
                     self.event("node.started", definition["title"], plan_node["id"])
                     guidance = data.get("instruction")
-                    prompt = overall_plan(self.project["data"], data, definition, round) + "\n根据真实证据决定 action=repair_code|needs_input，reason，focus，mode=single|challenge。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
+                    prompt = overall_plan(self.project["data"], data, definition, round) + "\n根据真实证据决定 action=repair_code|audit_tests|needs_input，reason，focus，mode=single|challenge。测试与原要求疑似冲突时选 audit_tests，由独立只读分支核查，不默认改实现迎合断言。尚未解决的需求/契约歧义必须 needs_input，禁止修改验收标准。\n"
                     if can_review_candidate:
                         prompt += "当前冻结候选已有通过的测试。如果新增证据足以复审，且没有需要先改代码的缺陷，选择 action=review_candidate。在原候选上复审和沿用同版通过的测试。用户已经明确允许暂缓的独立范围按约定记录。\n"
                     if delivery_check.get("candidate_conflicts"):
@@ -3064,6 +3119,9 @@ class Runner:
                     )
                 else:
                     decision = plan_node["data"]["decision"]
+                if decision.get('action') == 'audit_tests':
+                    from .test_conflicts import diagnose
+                    decision = await diagnose(self, plan_node, decision)
                 action = decision.get("action")
                 review_only = action == "review_candidate" and can_review_candidate
                 if action != "repair_code" and not review_only:

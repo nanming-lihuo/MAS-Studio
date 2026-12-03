@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .config import DomainError
 from .security import safe_path
 import os
+from pathlib import Path
 import re
 from typing import Literal
 
@@ -44,6 +45,15 @@ def delivery_gap(project):
         return (
             "需求要求实跑成果。请确认运行入口和必交产物，或明确选择先开发并验收代码。"
         )
+    if project.get("delivery_mode", "auto") != "code":
+        explicit_png = any(
+            re.search(r"(?:生成|输出|交付|提供|保存|导出|绘制|generate|export|deliver|save|produce).{0,40}(?<![A-Za-z])PNG(?![A-Za-z])", clause, re.I)
+            and not DELIVERY_NEGATION.search(clause)
+            for key in ("task", "standards")
+            for clause in re.split(r"[，,。；;\n]+", project.get(key) or "")
+        )
+        if explicit_png and not any(Path(path).suffix.lower() == ".png" for path in project.get("delivery_outputs", [])):
+            return "需求明确要求 PNG，但必交产物尚未包含 .png 文件；请由领航补齐实际生成路径后再正式运行。"
     return ""
 
 
@@ -53,7 +63,7 @@ def delivery_complete(run, project):
         **(run.get("delivery_supplement") or {}),
     }
     check = run.get("delivery_check") or {}
-    return run.get("status") == "passed" and (
+    return run.get("status") == "passed" and not delivery_gap(config) and (
         not delivery_required(config)
         or bool(
             check.get("passed")

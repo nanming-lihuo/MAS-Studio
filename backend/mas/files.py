@@ -40,6 +40,7 @@ TEXT_EXTS = {
     ".csv",
     ".gradle",
 }
+IMAGE_EXTS = {".png"}
 IGNORE = {
     "node_modules",
     "__pycache__",
@@ -56,8 +57,9 @@ def root_for(project):
     return Path(project["data"]["root"]).resolve()
 
 
-def text_files(root, *, omit_root_dirs=()):
+def text_files(root, *, omit_root_dirs=(), extensions=None):
     root = Path(root)
+    extensions = TEXT_EXTS if extensions is None else extensions
     result = []
     for base, directories, names in os.walk(root):
         folder = Path(base)
@@ -71,18 +73,19 @@ def text_files(root, *, omit_root_dirs=()):
             file = folder / name
             if (
                 not name.startswith(".")
-                and file.suffix.lower() in TEXT_EXTS
+                and file.suffix.lower() in extensions
                 and file.is_file()
             ):
                 result.append(file)
     return sorted(result)
 
 
-def file_entries(root):
+def file_entries(root, *, include_images=False):
     root = Path(root)
     if frozen := git_objects.manifest(root):
         return {name: entry["size"] for name, entry in frozen[1].items()}
-    return {p.relative_to(root).as_posix(): p.stat().st_size for p in text_files(root)}
+    extensions = TEXT_EXTS | IMAGE_EXTS if include_images else TEXT_EXTS
+    return {p.relative_to(root).as_posix(): p.stat().st_size for p in text_files(root, extensions=extensions)}
 
 
 def file_bytes(root, name, limit=500_000):
@@ -504,6 +507,7 @@ def export_project(root, delivery_paths=()):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         included = set()
+        total = 0
         for folder in (
             root,
             root / "workspace",
@@ -519,13 +523,18 @@ def export_project(root, delivery_paths=()):
                         prefix + name, git_objects.read_path(folder, name, frozen)
                     )
                     included.add(prefix + name)
-        for p in text_files(root, omit_root_dirs=("iterations",)):
-            if p.stat().st_size < 1_000_000:
+        for p in text_files(root, omit_root_dirs=("iterations",), extensions=TEXT_EXTS | IMAGE_EXTS):
+            image = p.suffix.lower() in IMAGE_EXTS
+            size = p.stat().st_size
+            if image or size < 1_000_000:
                 name = p.relative_to(root).as_posix()
                 if name not in included:
+                    if image:
+                        total += size
+                        if total > 128_000_000:
+                            raise DomainError("图片及归档产物超过 ZIP 导出上限，可单独下载")
                     archive.write(p, name)
                     included.add(name)
-        total = 0
         for name in delivery_paths:
             if name in included:
                 continue

@@ -215,6 +215,15 @@ class Store:
             ).fetchall()
         return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
 
+    def recent_visible_events(self, run_id, limit=24):
+        """Fetch the visible timeline from the tail without decoding historic tool output."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM events WHERE run_id=? AND type NOT IN ('test.output','call.delta') "
+                "ORDER BY seq DESC LIMIT ?", (run_id, limit),
+            ).fetchall()
+        return [{**dict(r), "data": json.loads(r["data"])} for r in reversed(rows)]
+
     def enqueue(self, run_id):
         with self.connect() as db:
             db.execute(

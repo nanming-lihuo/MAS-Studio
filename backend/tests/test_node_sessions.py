@@ -55,6 +55,29 @@ def test_source_stays_visible_until_context_pressure_requires_archiving(tmp_path
     assert "first" * 1500 in json.dumps(session.messages())
 
 
+def test_nested_old_check_logs_shrink_without_losing_status_and_provenance(tmp_path):
+    store = Store(tmp_path / "nested-projection.sqlite3")
+    runner = build_runner(store, tmp_path)
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    session = NodeSession(store, node)
+    path = f"runs/{runner.id}/artifacts/{node['id']}/attempt-1/tools/check.json"
+    log = "FAILURE LOG " * 1000
+    check = {"passed": False, "exit_codes": [1], "log": "logs/check.txt", "excerpt": log}
+    session.tool_result([{"draft": {"revision": 7, "last_check": check}}], path)
+    for marker in ("B", "C"):
+        session.tool_result([{"text": marker * 6000}], path.replace("check", marker))
+    projected = session.project_tool_results(session.messages())
+    first = json.loads(projected[0]["content"].split("\n", 1)[1])
+    saved = first["result"][0]["draft"]
+    assert saved["revision"] == 7
+    assert saved["last_check"]["passed"] is False
+    assert saved["last_check"]["exit_codes"] == [1]
+    assert saved["last_check"]["log"] == "logs/check.txt"
+    assert saved["last_check"]["excerpt"] == {"omitted_characters": len(log)}
+    assert first["ref"] == "artifact:" + path
+    assert log in json.dumps(session.messages())
+
+
 def test_status_and_cache_pointers_do_not_evict_source_when_pressure_is_bounded(tmp_path):
     store = Store(tmp_path / "pointer.sqlite3")
     runner = build_runner(store, tmp_path)
@@ -315,6 +338,30 @@ def test_python_outline_and_symbol_return_only_the_requested_definition():
     assert observed[0]["symbols"][1]["symbol"] == "Solver.run"
     assert observed[1]["lines"] == [3, 4]
     assert "return 42" in observed[1]["text"] and "TAIL" not in observed[1]["text"]
+
+
+def test_long_source_requires_a_located_range_before_returning_body():
+    resources = Resources()
+    resources.add("file:module.py", "module.py", lambda: "\n".join(
+        f"value_{index} = {index}" for index in range(1, 351)
+    ) + "\n")
+    replies = iter([
+        {"read": [{"ref": "file:module.py"}]},
+        {"search": {"query": "value_320", "scope": "module.py"}},
+        {"read": [{"ref": "file:module.py", "start_line": 320, "end_line": 322}]},
+        {"summary": "done"},
+    ])
+    observed = []
+
+    async def call(_prompt):
+        return next(replies)
+
+    asyncio.run(resources.complete(call, "task", lambda *args: None,
+                                   rounds=4, on_tool_result=observed.extend))
+    assert "超过 300 行" in observed[0]["error"]
+    assert "text" not in observed[0]
+    assert observed[-1]["lines"] == [320, 322]
+    assert "value_320" in observed[-1]["text"]
 
 
 def test_pending_session_only_replays_unprocessed_model_responses(tmp_path):

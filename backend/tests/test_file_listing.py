@@ -1,4 +1,7 @@
 from pathlib import Path
+from io import BytesIO
+from zipfile import ZipFile
+from PIL import Image
 
 from mas import api as module
 from test_api import client
@@ -12,11 +15,78 @@ def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
     source.write_text('print("current source")', encoding='utf-8')
     history = root / 'runs/old/artifacts'
     history.mkdir(parents=True)
+    deliverable = root / 'runs/old/artifacts/zz-delivery.svg'
+    deliverable.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding='utf-8')
+    module.store.create('run', {
+        'status': 'passed', 'delivery_check': {'outputs': [{
+            'artifact': deliverable.relative_to(root).as_posix(), 'download': False,
+        }]},
+    }, project_id=project['id'])
     for index in range(3001):
         (history / f'{index:04}.txt').write_text('history', encoding='utf-8')
+    quick = client.get(f'/api/projects/{project["id"]}/files?scope=workspace').raise_for_status()
+    assert [item['path'] for item in quick.json()] == ['workspace/main.py']
+    assert quick.headers['X-MAS-Files-Truncated'] == 'false'
     response = client.get(f'/api/projects/{project["id"]}/files').raise_for_status()
     rows = response.json()
     assert len(rows) == 3000
     assert rows[0]['path'] == 'workspace/main.py' and rows[0]['editable']
+    assert any(row['path'] == deliverable.relative_to(root).as_posix() for row in rows[:5])
     assert int(response.headers['X-MAS-Files-Total']) >= 3002
     assert response.headers['X-MAS-Files-Truncated'] == 'true'
+
+
+def test_archived_svg_can_be_previewed_without_changing_download(client):
+    project = client.post('/api/projects', json={
+        'name': 'svg archive', 'task': 'figure', 'provider_id': 'fixture',
+    }).json()
+    root = Path(project['data']['root'])
+    run = module.store.create('run', {'status': 'passed'}, project_id=project['id'])
+    relative = f'runs/{run["id"]}/artifacts/figure/attempt-1/outputs/results/curve.svg'
+    target = root / relative
+    target.parent.mkdir(parents=True)
+    payload = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'
+    target.write_bytes(payload)
+    url = f'/api/projects/{project["id"]}/delivery-file?path={relative}'
+    preview = client.get(url + '&preview=true')
+    assert preview.status_code == 200 and preview.content == payload
+    assert preview.headers['content-type'].startswith('image/svg+xml')
+    assert "sandbox" in preview.headers['content-security-policy']
+    assert client.get(url + '&preview=false').headers['content-disposition'].startswith('attachment;')
+    assert client.get(url.replace('.svg', '.txt') + '&preview=true').status_code == 404
+
+
+def test_png_listing_preview_download_and_binary_edit_protection(client):
+    project = client.post('/api/projects', json={
+        'name': 'PNG preview', 'task': 'Show generated chart images.', 'provider_id': 'fixture',
+    }).raise_for_status().json()
+    root = Path(project['data']['root'])
+    buffer = BytesIO()
+    Image.new('RGB', (12, 12), '#2563eb').save(buffer, format='PNG')
+    payload = buffer.getvalue()
+    source = root / 'workspace/chart.png'
+    source.write_bytes(payload)
+    quick = client.get(f'/api/projects/{project["id"]}/files?scope=workspace').raise_for_status().json()
+    entry = next(item for item in quick if item['path'] == 'workspace/chart.png')
+    assert not entry['editable']
+    asset = client.get(f'/api/projects/{project["id"]}/asset', params={'path': entry['path']}).raise_for_status()
+    assert asset.headers['content-type'].startswith('image/png') and asset.content == payload
+    metadata = client.get(f'/api/projects/{project["id"]}/file', params={'path': entry['path']}).raise_for_status().json()
+    assert metadata['binary'] and not metadata['editable'] and metadata['content'] == ''
+    assert client.put(f'/api/projects/{project["id"]}/file', json={
+        'path': entry['path'], 'hash': metadata['hash'], 'content': 'overwrite',
+    }).status_code == 403
+    assert source.read_bytes() == payload
+    run = module.store.create('run', {'status': 'passed'}, project_id=project['id'])
+    relative = f'runs/{run["id"]}/artifacts/plot/attempt-1/outputs/chart.png'
+    archived = root / relative
+    archived.parent.mkdir(parents=True)
+    archived.write_bytes(payload)
+    preview = client.get(f'/api/projects/{project["id"]}/delivery-file',
+                         params={'path': relative, 'preview': True}).raise_for_status()
+    assert preview.headers['content-type'].startswith('image/png') and preview.content == payload
+    download = client.get(f'/api/projects/{project["id"]}/delivery-file', params={'path': relative})
+    assert download.headers['content-disposition'].startswith('attachment;')
+    export = client.get(f'/api/projects/{project["id"]}/export').raise_for_status()
+    with ZipFile(BytesIO(export.content)) as archive:
+        assert archive.read('workspace/chart.png') == payload

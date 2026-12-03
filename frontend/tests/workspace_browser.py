@@ -55,6 +55,12 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     message(0, "user", "用户回答：确认采用公开定义 <img src=x onerror=alert(1)>",
             "human_reply", decision_id="session-definition")
     message(1, "assistant", "另一个节点的独立会话", "response")
+    store.create('clarification', {
+        'node_id': nodes[0]['id'], 'target_id': nodes[1]['id'], 'question': '澄清距离单位',
+        'status': 'answered', 'answer': {'status': 'answered', 'answer': '单位为米 <script>not executable</script>',
+                                        'source_refs': ['session:fixture:1']},
+        'call_id': 'fixture-answer',
+    }, project_id=project_id, parent_id=run['id'])
     requests = []
     page.on("request", lambda request: requests.append(request.url)
             if "/session?" in request.url else None)
@@ -70,6 +76,18 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     expect(conversation.get_by_role("button", name="展开节点会话")).to_be_visible()
     assert requests == [], requests
     conversation.get_by_role("button", name="展开节点会话").click()
+    clarification = page.get_by_role('region', name='节点间澄清', exact=True)
+    question_pattern = '**/nodes/' + nodes[0]['id'] + '/clarifications'
+    page.route(question_pattern, lambda route: route.fulfill(status=503, body='temporary failure'))
+    clarification.get_by_role('button', name='查看内部澄清').click()
+    expect(clarification.get_by_role('alert')).to_be_visible()
+    page.unroute(question_pattern)
+    clarification.get_by_role('button', name='重试加载', exact=True).click()
+    expect(clarification.get_by_text('澄清距离单位', exact=True)).to_be_visible()
+    expect(clarification.get_by_text('向上游提问', exact=True)).to_be_visible()
+    expect(clarification.get_by_text('来源：session:fixture:1', exact=True)).to_be_visible()
+    expect(clarification.locator('script')).to_have_count(0)
+    expect(clarification.get_by_text('单位为米 <script>not executable</script>', exact=True)).to_be_visible()
     expect(conversation.get_by_text("原问题：应使用哪个公开定义？", exact=True)).to_be_visible()
     expect(conversation.get_by_text("平台工具结果", exact=True)).to_be_visible()
     expect(conversation.locator("li")).to_have_count(50)
@@ -109,6 +127,18 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     expect(conversation.get_by_text("原问题：", exact=False)).to_have_count(0)
     expect(conversation.get_by_text("旧节点延迟消息不得串入", exact=True)).to_have_count(0)
     expect(conversation.locator("li")).to_have_count(1)
+
+    clarification = page.get_by_role('region', name='节点间澄清', exact=True)
+    expect(clarification.get_by_role('button', name='查看内部澄清')).to_be_visible()
+    incoming_pattern = '**/nodes/' + nodes[1]['id'] + '/clarifications'
+    page.route(incoming_pattern, lambda route: route.fulfill(
+        status=200, content_type='application/json', body='{"items":[],"truncated":false}'))
+    clarification.get_by_role('button', name='查看内部澄清').click()
+    expect(clarification.get_by_text('此节点暂无内部澄清记录。', exact=True)).to_be_visible()
+    page.unroute(incoming_pattern)
+    clarification.get_by_role('button', name='刷新澄清记录', exact=True).click()
+    expect(clarification.get_by_text('收到下游提问', exact=True)).to_be_visible()
+    expect(clarification.get_by_text('澄清距离单位', exact=True)).to_be_visible()
 
     message(1, "assistant", "旧项目延迟消息不得串入", "response")
     project_pattern = "**/nodes/" + nodes[1]["id"] + "/session?*"
