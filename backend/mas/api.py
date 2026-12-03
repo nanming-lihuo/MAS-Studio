@@ -2110,10 +2110,9 @@ def files(id: str, response: Response, scope: str = "all"):
         for item in delivery_outputs
         if item.get("download") and item.get("artifact")
     }
-    entries = {
-        path.relative_to(root).as_posix(): path.stat().st_size
-        for path in text_files(root, omit_root_dirs=("versions", "iterations"), extensions=TEXT_EXTS | IMAGE_EXTS)
-    }
+    entries = file_entries(
+        root, include_images=True, omit_root_dirs=("versions", "iterations")
+    )
     for workspace in (root / "workspace", *root.glob("runs/*/workspace")):
         if manifest(workspace):
             prefix = workspace.relative_to(root).as_posix() + "/"
