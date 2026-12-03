@@ -3051,7 +3051,7 @@ async def confirm_assistant_action(id: str, body: dict):
             result = {"project_id": pid, "run_id": rid, "message": "运行控制指令已提交"}
         else:
             raise DomainError("操作不受支持")
-        store.patch(id, {"status": "completed", "result": result, "applied_at": now()})
+        store.patch(id, {"status": "completed", "result": result, "error": "", "applied_at": now()})
         if pid:
             store.create(
                 "chat",

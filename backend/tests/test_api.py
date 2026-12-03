@@ -922,9 +922,11 @@ def test_assistant_creation_import_requires_confirmation_and_is_idempotent(
     action = result["actions"][0]
     url = "/api/assistant/actions/" + action["id"] + "/confirm"
     assert client.post(url, json={"confirm": False}).status_code == 422
+    module.store.patch(action["id"], {"error": "旧的确认错误"})
     applied = client.post(url, json={"confirm": True})
     applied.raise_for_status()
     pid = applied.json()["project_id"]
+    assert module.store.get(action["id"])["data"].get("error") == ""
     assert len(client.get("/api/projects/" + pid).json()["documents"]) == 1
     assert (
         client.post(url, json={"confirm": True}).json()["project_id"] == pid

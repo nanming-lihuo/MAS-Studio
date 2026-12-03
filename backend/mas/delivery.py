@@ -8,6 +8,7 @@ import math
 import os
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -29,7 +30,7 @@ from .batch_recovery import process_identity, reconcile
 from .execution_workspace import execution_workspace
 
 OUTPUT_LIMIT = 32_000_000
-BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".npy", ".npz", ".parquet", ".bin"}
+BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".docx", ".npy", ".npz", ".parquet", ".bin"}
 
 
 def validate_delivery(root, entry, outputs, executor):
@@ -53,12 +54,10 @@ def validate_delivery(root, entry, outputs, executor):
         raise DomainError("运行入口和产物须使用工作区相对路径")
     safe_path(root, entry)
     for path in outputs:
-        if (
-            Path(path).suffix.lower() not in TEXT_EXTS | BINARY_OUTPUTS
-            or path.casefold() == entry.casefold()
-            or any(character in path for character in "*?")
-        ):
+        if path.casefold() == entry.casefold() or any(character in path for character in "*?"):
             raise DomainError("必交产物须逐个填写文件路径，不能使用目录或通配符")
+        if Path(path).suffix.lower() not in TEXT_EXTS | BINARY_OUTPUTS:
+            raise DomainError("不支持的必交产物文件格式：" + path)
         safe_path(root, path)
 
 
@@ -106,6 +105,26 @@ def file_evidence(root, path, rule=None):
                                       "decoded": True}
             except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
                 raise DomainError("PNG 成果无法完整解码：" + path) from error
+        elif suffix == ".docx":
+            try:
+                with zipfile.ZipFile(io.BytesIO(content)) as package:
+                    if sum(item.file_size for item in package.infolist()) > 100_000_000:
+                        raise ValueError("解压后内容过大")
+                    if package.testzip() is not None:
+                        raise ValueError("压缩包内容损坏")
+                    package.getinfo("[Content_Types].xml")
+                    body = package.read("word/document.xml")
+                if len(body) > 10_000_000 or b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+                    raise ValueError("Word 正文无效")
+                document = ET.fromstring(body)
+                if document.tag not in {
+                    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document",
+                    "{http://purl.oclc.org/ooxml/wordprocessingml/main}document",
+                } or not any(child.tag.endswith("}body") for child in document):
+                    raise ValueError("缺少 Word 正文")
+                info["validation"] = {"format": "DOCX", "package_checked": True}
+            except (zipfile.BadZipFile, KeyError, ET.ParseError, ValueError, RuntimeError) as error:
+                raise DomainError("DOCX 成果格式无效或内容损坏：" + path) from error
     else:
         try:
             decoded = content.decode("utf-8-sig")
