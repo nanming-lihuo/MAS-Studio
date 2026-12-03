@@ -96,6 +96,60 @@ def test_run_job_continues_from_independent_audit_to_real_repair_and_regression(
     assert runner.latest()['fix_2']['data']['status'] == 'completed'
 
 
+def test_enabled_policy_corrects_only_independently_audited_added_test_and_retests(tmp_path):
+    class AutoCorrectRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            stage = record['data']['stage_id']
+            if stage.startswith('replan_'):
+                return {'action': 'audit_tests', 'reason': '核对新增测试是否符合原需求'}
+            if stage.startswith('test_audit_'):
+                refs = ['evidence:original-task', 'evidence:test-sources', 'file:tests/test_service.py']
+                self.store.patch(record['id'], {'context_documents': [
+                    {'ref': ref, 'characters': 20} for ref in refs
+                ]})
+                return {
+                    'classification': 'added_test_error', 'reason': '2+3 等于 5，测试期望写成 6',
+                    'counterexample': '实际 add(2,3)=5，但该新增测试断言为 6',
+                    'test_paths': ['tests/test_service.py'], 'source_refs': refs,
+                }
+            if stage.startswith('test_correction_'):
+                return {'files': {'tests/test_service.py': (
+                    'import unittest\nfrom service import add\n'
+                    'class TestAdd(unittest.TestCase):\n'
+                    ' def test_sum(self): self.assertEqual(add(2,3),5)\n'
+                )}, 'summary': 'corrected the added assertion'}
+            if record['data']['definition']['kind'] == 'tests' and not stage.startswith('test_correction_'):
+                return {
+                    'files': {'tests/test_service.py': (
+                        'import unittest\nfrom service import add\n'
+                        'class TestAdd(unittest.TestCase):\n'
+                        ' def test_sum(self): self.assertEqual(add(2,3),6)\n'
+                    ), 'docs/test-plan.md': '# Plan\nCheck addition',
+                        'docs/test-cases.md': '# Cases\n2+3=6'},
+                    'summary': 'added an incorrect expected value',
+                }
+            return await super().model(record, system, prompt)
+
+    store = Store(tmp_path / 'auto-correct.sqlite3')
+    runner = build_runner(store, tmp_path, AutoCorrectRunner)
+    project_data = {**runner.project['data'], 'auto_correct_added_tests': True}
+    store.patch(runner.project['id'], project_data)
+    runner.project = store.get(runner.project['id'], 'project')
+    runner.update(project_snapshot=project_data)
+    asyncio.run(runner.run_job())
+
+    corrections = [item for item in runner.records()
+                   if item['data'].get('stage_id', '').startswith('test_correction_')]
+    assert corrections, [(item['data'].get('stage_id'), item['data'].get('status'), item['data'].get('error'))
+                         for item in runner.records()]
+    assert corrections[-1]['data'].get('test_result'), (corrections[-1]['data'].get('status'), corrections[-1]['data'].get('error'), runner.data().get('status'), runner.data().get('message'))
+    assert corrections[-1]['data']['test_result']['passed']
+    assert corrections[-1]['data']['test_result']['total'] == 1
+    assert corrections[-1]['data']['definition']['test_correction_paths'] == ['tests/test_service.py']
+    assert runner.data()['status'] == 'needs_input'
+    assert '独立复审' in runner.data()['message']
+
+
 @pytest.mark.parametrize('candidate_version,source_ref', [
     ('old-candidate', 'candidate-file:service.py'),
     ('frozen', 'source-file:service.py'),

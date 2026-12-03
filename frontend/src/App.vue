@@ -716,6 +716,7 @@ function loadBrief(target: ProjectDetail["project"], restore = true) {
   draft.value = matching?.version === target.version
     ? matching : { ...clone(target.data), version: target.version };
   draft.value.delivery_mode ??= "auto";
+  draft.value.auto_correct_added_tests ??= false;
 }
 function editBrief() {
   if (!project.value) return;
@@ -2379,6 +2380,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 <label>交付验收方式<select v-model="draft.delivery_mode" :disabled="editLocked">
                   <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
                 </select></label>
+                <label class="budget-toggle"><input type="checkbox" v-model="draft.auto_correct_added_tests" :disabled="editLocked" />经独立核查确认后，自动纠正本轮新增的错误测试</label>
+                <p class="field-hint">只限有证据支持的本轮新增测试；冻结基线、产品代码和原断言不在自动修改范围内。纠正后会重跑完整测试，失败仍保留原记录。</p>
                 <div v-if="canPrepareDelivery" class="button-row">
                   <button class="small" :disabled="!!busy" title="使用已保存的需求和资料" @click="openProjectDeliveryPlan"><Sparkles :size="15" />让领航生成交付方案</button>
                 </div>
@@ -3500,6 +3503,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <label>交付验收方式<select v-model="creationDraft.delivery_mode">
             <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
           </select></label>
+          <details><summary>测试冲突处理</summary>
+            <label class="budget-toggle"><input type="checkbox" v-model="creationDraft.auto_correct_added_tests" />经独立核查确认后，自动纠正本轮新增的错误测试</label>
+            <p class="field-hint">只限有证据支持的本轮新增测试；冻结基线、产品代码和原断言不在自动修改范围内。纠正后会重跑完整测试，失败仍保留原记录。</p>
+          </details>
           <DeliveryFields v-if="creationDraft.executor !== 'java' || creationDraft.delivery_entry" v-model:entry="creationDraft.delivery_entry" v-model:outputs="creationDraft.delivery_outputs" v-model:config="creationDraft.execution_config" @valid="creationExecutionValid = $event" />
           <PublicSearchPermission v-model="creationDraft.public_search_permission" :legacy="creationDraft.allow_public_search" />
           <label

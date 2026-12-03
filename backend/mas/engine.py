@@ -3123,6 +3123,31 @@ class Runner:
                     from .test_conflicts import diagnose
                     decision = await diagnose(self, plan_node, decision)
                 action = decision.get("action")
+                if action == "correct_tests":
+                    policy = (self.data().get("project_snapshot") or self.project["data"]).get(
+                        "auto_correct_added_tests"
+                    ) is True
+                    if not decision.get("audit_authorized") or not policy:
+                        action = "needs_input"
+                        decision = {**decision, "reason": "自动纠正未获本运行策略与独立核查共同授权，测试未修改。"}
+                    else:
+                        self.update(status="needs_input", message="独立核查确认仅本轮新增测试存在错误，正在按项目策略纠正并重跑完整测试")
+                        from .catalog import test_correction_targets
+                        targets = test_correction_targets(
+                            self.project, self.store.get(self.id), self.records()
+                        )
+                        requested = decision.get("test_paths")
+                        if (not isinstance(requested, list) or not requested
+                                or not set(requested) <= set(targets)):
+                            self.update(status="needs_input", message="独立核查目标与当前新增测试来源不一致，未自动修改；请检查证据")
+                        else:
+                            await self.correct_tests({
+                                "id": uid(), "paths": sorted(set(requested)),
+                                "instruction": decision.get("instruction", ""),
+                                "candidate_version": self.data().get("candidate_version"),
+                                "require_independent_review": True,
+                            })
+                        return
                 review_only = action == "review_candidate" and can_review_candidate
                 if action != "repair_code" and not review_only:
                     self.update(
@@ -3316,6 +3341,13 @@ class Runner:
                 test_correction=None,
                 status="failed",
                 message="纠正后的完整回归未通过，请检查测试节点日志",
+            )
+            return
+        if request.get("require_independent_review"):
+            self.update(
+                test_correction=None,
+                status="needs_input",
+                message="新增测试已纠正且完整回归通过；原评审早于测试变更，须独立复审后再验收交付",
             )
             return
         reviews = current_reviews(self.records(), version)
