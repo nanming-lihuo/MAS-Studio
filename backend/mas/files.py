@@ -80,12 +80,30 @@ def text_files(root, *, omit_root_dirs=(), extensions=None):
     return sorted(result)
 
 
-def file_entries(root, *, include_images=False):
+def file_entries(root, *, include_images=False, omit_root_dirs=()):
     root = Path(root)
     if frozen := git_objects.manifest(root):
         return {name: entry["size"] for name, entry in frozen[1].items()}
     extensions = TEXT_EXTS | IMAGE_EXTS if include_images else TEXT_EXTS
-    return {p.relative_to(root).as_posix(): p.stat().st_size for p in text_files(root, extensions=extensions)}
+    result = {}
+    for base, directories, names in os.walk(root):
+        folder = Path(base)
+        excluded = IGNORE.union(omit_root_dirs) if folder == root else IGNORE
+        directories[:] = [
+            name for name in directories
+            if name not in excluded and not name.startswith(".")
+        ]
+        for name in names:
+            if name.startswith(".") or Path(name).suffix.lower() not in extensions:
+                continue
+            path = folder / name
+            try:
+                details = path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(details.st_mode):
+                result[path.relative_to(root).as_posix()] = details.st_size
+    return dict(sorted(result.items()))
 
 
 def file_bytes(root, name, limit=500_000):
