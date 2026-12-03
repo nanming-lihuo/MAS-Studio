@@ -10,6 +10,7 @@ from mas.engine import Runner
 from mas.config import DomainError
 from mas.providers import ProviderFailure
 from mas.store import Store
+from mas.upstream_error_audit import validate_result
 from test_core import build_runner
 
 
@@ -58,6 +59,171 @@ def test_stale_upstream_error_does_not_block_new_source_version(tmp_path):
     store.patch(source['id'], {'attempt': 2})
     assert not runner.upstream_error_blocked()
     assert store.get(report['id'])['data']['status'] == 'stale'
+
+
+def test_upstream_error_independent_audit_can_clear_unfounded_report(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    store.patch(runner.id, {'candidate_version': 'candidate-v1'})
+    report = request(store, runner.id, node['id'], source['id'], 'Is this wrong?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered',
+                'answer': {'status': 'upstream_error', 'answer': 'possibly wrong',
+                           'source_refs': ['session:source:1']}})
+    calls = []
+
+    async def model(record, system, prompt):
+        calls.append(record['id'])
+        resources = runner.resources(record, runner.data())
+        assert 'possibly wrong' in resources.items['evidence:clarification-report'][1]()
+        store.patch(record['id'], {'context_documents': [
+            {'ref': ref, 'characters': 50, 'candidate_version': runner.data()['candidate_version']} for ref in (
+                'evidence:clarification-report', 'evidence:original-task',
+                'evidence:runtime', 'candidate-file:solution.py')
+        ]})
+        return {'classification': 'no_error', 'reason': 'current candidate is correct',
+                'counterexample': 'source claim contradicts solution.py',
+                'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                'evidence:runtime', 'candidate-file:solution.py']}
+
+    monkeypatch.setattr(runner, 'model', model)
+    assert asyncio.run(runner.resolve_upstream_errors()) is False
+    assert not runner.upstream_error_blocked()
+    assert len(calls) == 1
+    assert asyncio.run(runner.resolve_upstream_errors()) is False
+    assert len(calls) == 1
+    store.patch(runner.id, {'input_revision': 1})
+    assert runner.upstream_error_blocked()
+
+
+def test_confirmed_upstream_error_routes_to_bounded_repair(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    store.patch(runner.id, {'candidate_version': 'candidate-v1'})
+    report = request(store, runner.id, node['id'], source['id'], 'Is this wrong?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered',
+                'answer': {'status': 'upstream_error', 'answer': 'wrong result',
+                           'source_refs': ['session:source:1']}})
+    called = []
+
+    async def model(record, system, prompt):
+        store.patch(record['id'], {'context_documents': [
+            {'ref': ref, 'characters': 50, 'candidate_version': runner.data()['candidate_version']} for ref in (
+                'evidence:clarification-report', 'evidence:original-task',
+                'evidence:runtime', 'candidate-file:solution.py')
+        ]})
+        return {'classification': 'confirmed_error', 'reason': 'wrong formula',
+                'counterexample': 'expected 2, got 3',
+                'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                'evidence:runtime', 'candidate-file:solution.py']}
+
+    async def repair():
+        called.append(runner.data()['upstream_repair'])
+
+    monkeypatch.setattr(runner, 'model', model)
+    monkeypatch.setattr(runner, 'repair', repair)
+    assert asyncio.run(runner.resolve_upstream_errors()) is True
+    assert len(called) == 1
+    assert called[0]['report_id'] == report['id'] and called[0]['round'] == 2
+    assert runner.data()['status'] == 'running'
+    store.patch(runner.id, {'input_revision': 1})
+    asyncio.run(runner.run_job())
+    assert len(called) == 1
+    assert runner.data()['status'] == 'needs_input'
+    assert runner.data().get('upstream_repair') is None
+
+
+def test_upstream_error_audit_rejects_author_claim_without_current_evidence():
+    value = {'classification': 'confirmed_error', 'reason': 'wrong formula',
+             'counterexample': 'expected 2, got 3',
+             'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                             'evidence:runtime']}
+    with pytest.raises(DomainError, match='相关原件'):
+        validate_result(value, set(value['source_refs']), set())
+
+
+def test_uncertain_upstream_report_stays_unpublished(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    store.patch(runner.id, {'candidate_version': 'candidate-v1'})
+    report = request(store, runner.id, node['id'], source['id'], 'Is this wrong?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered', 'answer': {
+        'status': 'upstream_error', 'answer': 'possibly wrong',
+        'source_refs': ['session:source:1'],
+    }})
+
+    async def model(record, system, prompt):
+        store.patch(record['id'], {'context_documents': [
+            {'ref': ref, 'characters': 50} for ref in (
+                'evidence:clarification-report', 'evidence:original-task', 'evidence:runtime')
+        ]})
+        return {'classification': 'uncertain', 'reason': 'original data absent',
+                'counterexample': 'the original measurement is missing',
+                'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                'evidence:runtime']}
+
+    monkeypatch.setattr(runner, 'model', model)
+    assert asyncio.run(runner.resolve_upstream_errors()) is True
+    assert runner.data()['status'] == 'needs_input'
+    assert runner.upstream_error_blocked()
+    assert not runner.data().get('upstream_repair')
+
+
+def test_confirmed_upstream_error_respects_total_round_budget(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    store.patch(runner.id, {'candidate_version': 'candidate-v1',
+                            'budget': {**runner.data()['budget'], 'max_rounds': 1}})
+    report = request(store, runner.id, node['id'], source['id'], 'Is this wrong?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered', 'answer': {
+        'status': 'upstream_error', 'answer': 'wrong', 'source_refs': ['session:source:1'],
+    }})
+
+    async def model(record, system, prompt):
+        store.patch(record['id'], {'context_documents': [
+            {'ref': ref, 'characters': 50, 'candidate_version': runner.data()['candidate_version']}
+            for ref in ('evidence:clarification-report', 'evidence:original-task',
+                        'evidence:runtime', 'candidate-file:solution.py')
+        ]})
+        return {'classification': 'confirmed_error', 'reason': 'wrong formula',
+                'counterexample': 'expected 2, got 3',
+                'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                'evidence:runtime', 'candidate-file:solution.py']}
+
+    monkeypatch.setattr(runner, 'model', model)
+    assert asyncio.run(runner.resolve_upstream_errors()) is True
+    assert runner.data()['status'] == 'limit_reached'
+    assert not runner.data().get('upstream_repair')
+
+
+def test_new_upstream_audit_does_not_reuse_old_repair_round(tmp_path, monkeypatch):
+    store, runner, source, node = setup(tmp_path)
+    store.patch(runner.id, {'candidate_version': 'candidate-v1',
+                            'budget': {**runner.data()['budget'], 'max_rounds': 3}})
+    store.create('node', {'stage_id': 'replan_2', 'round': 2, 'status': 'completed',
+                          'definition': {'id': 'replan_2', 'kind': 'report'},
+                          'decision': {'action': 'repair_code', 'reason': 'old audit'}},
+                 project_id=runner.project['id'], parent_id=runner.id)
+    report = request(store, runner.id, node['id'], source['id'], 'New report?', ['doc:a'])
+    store.patch(report['id'], {'status': 'answered', 'answer': {
+        'status': 'upstream_error', 'answer': 'new issue', 'source_refs': ['session:source:1'],
+    }})
+
+    async def model(record, system, prompt):
+        store.patch(record['id'], {'context_documents': [
+            {'ref': ref, 'characters': 50, 'candidate_version': runner.data()['candidate_version']}
+            for ref in ('evidence:clarification-report', 'evidence:original-task',
+                        'evidence:runtime', 'candidate-file:solution.py')
+        ]})
+        return {'classification': 'confirmed_error', 'reason': 'new defect',
+                'counterexample': 'current candidate fails new evidence',
+                'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                'evidence:runtime', 'candidate-file:solution.py']}
+
+    rounds = []
+
+    async def repair():
+        rounds.append(runner.data()['upstream_repair']['round'])
+
+    monkeypatch.setattr(runner, 'model', model)
+    monkeypatch.setattr(runner, 'repair', repair)
+    assert asyncio.run(runner.resolve_upstream_errors()) is True
+    assert rounds == [3]
 
 
 def test_question_is_durable_idempotent_and_bound_to_attempt(tmp_path):

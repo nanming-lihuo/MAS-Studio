@@ -304,6 +304,16 @@ def test_review_can_read_upstream_short_report_and_delivery_failure(store, tmp_p
     assert "由节点自行完成" in runner.context(review)
 
 
+def test_original_task_resource_uses_frozen_run_snapshot(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    store.patch(runner.project['id'], {'task': 'later project edit', 'standards': 'later standard'})
+    runner.project = store.get(runner.project['id'])
+    node = runner.new_node(runner.data()['graph']['nodes'][0])
+    original = runner.resources(node, runner.data()).items['evidence:original-task'][1]()
+    assert 'Add two numbers' in original and 'clear' in original
+    assert 'later project edit' not in original
+
+
 @pytest.mark.parametrize("repeats_twice", [False, True])
 def test_repetitive_generation_gets_one_bounded_correction(store, tmp_path, repeats_twice):
     from mas.providers import RepeatedOutput
@@ -375,6 +385,93 @@ def test_adaptive_repair_routes_test_failure_to_confirmed_implementation(store, 
     assert runner.latest()["tests"]["data"]["test_result"]["passed"] is False
     assert runner.latest()["retest_2"]["data"]["test_result"]["passed"] is True
     assert runner.latest()["fix_2"]["data"]["definition"]["fresh_rework_context"]
+
+
+def test_confirmed_upstream_report_repairs_and_revalidates_current_run(store, tmp_path):
+    from mas.clarifications import request
+
+    class AuditedRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record['data']['definition'].get('clarification_report_id'):
+                store.patch(record['id'], {'context_documents': [
+                    {'ref': ref, 'characters': 50, 'candidate_version': self.data()['candidate_version']} for ref in (
+                        'evidence:clarification-report', 'evidence:original-task',
+                        'evidence:runtime', 'candidate-file:service.py')
+                ]})
+                return {'classification': 'confirmed_error', 'reason': 'source result is wrong',
+                        'counterexample': 'original requirement and service.py disagree',
+                        'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                        'evidence:runtime', 'candidate-file:service.py']}
+            if record['data']['stage_id'] == 'fix_2':
+                return {'files': {'service.py': 'def add(a,b): return a+b\n# independently reviewed repair\n'},
+                        'summary': 'revised current candidate'}
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, AuditedRunner)
+    asyncio.run(runner.run_job())
+    assert runner.data()['status'] == 'passed'
+    version = runner.data()['candidate_version']
+    initial_delivery = runner.data()['delivery_snapshot_id']
+    source = runner.latest()['implementation']
+    dependent = runner.latest()['review']
+    store.patch(runner.id, {'status': 'running'})
+    store.patch(dependent['id'], {'status': 'running'})
+    report = request(store, runner.id, dependent['id'], source['id'],
+                     'Does this result satisfy the original task?', ['candidate-file:service.py'])
+    store.patch(dependent['id'], {'status': 'completed'})
+    store.patch(report['id'], {'status': 'answered', 'answer': {
+        'status': 'upstream_error', 'answer': 'wrong result',
+        'source_refs': ['session:fixture:1'],
+    }})
+    asyncio.run(runner.run_job())
+    assert runner.data()['status'] == 'passed', (runner.data().get('message'), [
+        (r['data'].get('stage_id'), r['data'].get('status'), r['data'].get('verdict'),
+         (r['data'].get('test_result') or {}).get('passed')) for r in runner.records()],
+        store.get(report['id'])['data']['status'])
+    assert runner.data()['candidate_version'] != version
+    assert runner.latest()['fix_2']['data']['status'] == 'completed'
+    assert runner.latest()['retest_2']['data']['test_result']['passed']
+    assert store.get(report['id'])['data']['status'] == 'stale'
+    assert runner.data()['delivery_snapshot_id'] != initial_delivery
+    assert len(list(store.iter_all('version', parent_id=runner.id))) == 2
+    assert (tmp_path / 'project' / 'versions' / initial_delivery).is_dir()
+
+
+def test_independently_rejected_upstream_report_preserves_published_candidate(store, tmp_path):
+    from mas.clarifications import request
+
+    class AuditedRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record['data']['definition'].get('clarification_report_id'):
+                store.patch(record['id'], {'context_documents': [
+                    {'ref': ref, 'characters': 50, 'candidate_version': self.data()['candidate_version']}
+                    for ref in ('evidence:clarification-report', 'evidence:original-task',
+                                'evidence:runtime', 'candidate-file:service.py')
+                ]})
+                return {'classification': 'no_error', 'reason': 'original task matches current code',
+                        'counterexample': '2+3 is 5 in the current candidate',
+                        'source_refs': ['evidence:clarification-report', 'evidence:original-task',
+                                        'evidence:runtime', 'candidate-file:service.py']}
+            return await super().model(record, system, prompt)
+
+    runner = build_runner(store, tmp_path, AuditedRunner)
+    asyncio.run(runner.run_job())
+    version = runner.data()['candidate_version']
+    source, dependent = runner.latest()['implementation'], runner.latest()['review']
+    store.patch(runner.id, {'status': 'running'})
+    store.patch(dependent['id'], {'status': 'running'})
+    report = request(store, runner.id, dependent['id'], source['id'], 'Is this wrong?',
+                     ['candidate-file:service.py'])
+    store.patch(dependent['id'], {'status': 'completed'})
+    store.patch(report['id'], {'status': 'answered', 'answer': {
+        'status': 'upstream_error', 'answer': 'possibly wrong',
+        'source_refs': ['session:fixture:1'],
+    }})
+    asyncio.run(runner.run_job())
+    assert runner.data()['status'] == 'passed'
+    assert runner.data()['candidate_version'] == version
+    assert not runner.upstream_error_blocked()
+    assert len(list(store.iter_all('version', parent_id=runner.id))) == 1
 
 
 def test_adaptive_experiment_reports_different_paths_and_uses_clean_argv(store, tmp_path):

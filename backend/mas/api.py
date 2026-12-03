@@ -1428,7 +1428,7 @@ async def node_session_content(
 @app.get("/api/runs/{run_id}/nodes/{node_id}/clarifications")
 async def node_clarifications(run_id: str, node_id: str):
     run = store.get(run_id, 'run')
-    project(run['project_id'])
+    p = project(run['project_id'])
     node = store.get(node_id, 'node')
     if node['parent_id'] != run_id:
         raise DomainError('节点不属于该运行', 404)
@@ -1440,11 +1440,37 @@ async def node_clarifications(run_id: str, node_id: str):
         ).fetchall()
     fields = {'node_id', 'target_id', 'question', 'evidence', 'status', 'answer',
               'call_id', 'call_ids', 'invalid_reason', 'source_attempt', 'source_round'}
-    return {'items': [
-        {'id': row['id'], 'created_at': row['created_at'],
-         'data': {k: v for k, v in json.loads(row['data']).items() if k in fields}}
-        for row in rows[:100]
-    ], 'truncated': len(rows) > 100}
+    from .upstream_error_audit import scope_hash_state
+    decisions = run['data'].get('upstream_audits') or {}
+    reports = [store.decode(row) for row in rows[:100]]
+    audit_ids = list({decisions.get(report['id'], {}).get('audit_node_id')
+                      for report in reports} - {None})
+    audited_nodes = {}
+    if audit_ids:
+        with store.connect() as db:
+            placeholders = ','.join('?' for _ in audit_ids)
+            audited_nodes = {
+                row['id']: store.decode(row) for row in db.execute(
+                    f"SELECT * FROM objects WHERE kind='node' AND parent_id=? AND id IN ({placeholders})",
+                    (run_id, *audit_ids),
+                )
+            }
+    items = []
+    for report in reports:
+        audit = decisions.get(report['id']) or {}
+        summary = None
+        if audited := audited_nodes.get(audit.get('audit_node_id')):
+            if (audited['data'].get('status') == 'completed'
+                    and audited['data'].get('audited_scope') == audit.get('scope')):
+                summary = {
+                    'classification': audit.get('classification'),
+                    'node_id': audited['id'],
+                    'current': audit.get('scope') == scope_hash_state(run['data'], p['data'], report),
+                }
+        items.append({'id': report['id'], 'created_at': report['created_at'],
+                      'data': {k: v for k, v in report['data'].items() if k in fields},
+                      'audit': summary})
+    return {'items': items, 'truncated': len(rows) > 100}
 
 
 @app.get("/api/runs/{run_id}/nodes/{node_id}/clarifications/{question_id}/inspection")

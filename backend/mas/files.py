@@ -53,6 +53,13 @@ IGNORE = {
 }
 
 
+def checked_manifest(root):
+    stored = git_objects.manifest(root)
+    if stored and any(path.name != git_objects.MARKER for path in Path(root).iterdir()):
+        raise DomainError("虚拟工作区含有未合并的本地文件，不能按旧索引读取或封存")
+    return stored
+
+
 def root_for(project):
     return Path(project["data"]["root"]).resolve()
 
@@ -82,7 +89,7 @@ def text_files(root, *, omit_root_dirs=(), extensions=None):
 
 def file_entries(root, *, include_images=False, omit_root_dirs=()):
     root = Path(root)
-    if frozen := git_objects.manifest(root):
+    if frozen := checked_manifest(root):
         return {name: entry["size"] for name, entry in frozen[1].items()}
     extensions = TEXT_EXTS | IMAGE_EXTS if include_images else TEXT_EXTS
     result = {}
@@ -107,7 +114,7 @@ def file_entries(root, *, include_images=False, omit_root_dirs=()):
 
 
 def file_bytes(root, name, limit=500_000):
-    if frozen := git_objects.manifest(root):
+    if frozen := checked_manifest(root):
         content = git_objects.read_path(root, name, frozen)
     else:
         with safe_path(root, name).open("rb") as stream:
@@ -121,7 +128,7 @@ def copy_text(source, target, *, allow_snapshot=True):
     source = Path(source)
     target = Path(target)
     target.mkdir(parents=True, exist_ok=True)
-    if allow_snapshot and (frozen := git_objects.manifest(source)):
+    if allow_snapshot and (frozen := checked_manifest(source)):
         repository, entries = frozen
         for name, entry in entries.items():
             dest = safe_path(target, name)
@@ -145,7 +152,7 @@ def copy_text(source, target, *, allow_snapshot=True):
 
 def snapshot(source, target, repository):
     source = Path(source).resolve()
-    if stored := git_objects.manifest(source):
+    if stored := checked_manifest(source):
         original_repository, objects = stored
         if original_repository != repository.resolve():
             git_objects.initialize(repository)
@@ -197,7 +204,7 @@ def archive_workspace(folder, frozen, repository):
     """Release a completed run checkout only if every file is in the verified delivery."""
     folder = Path(folder).resolve()
     if git_objects.manifest(folder):
-        return True
+        return not any(path.name != git_objects.MARKER for path in folder.iterdir())
     expected = set(file_entries(frozen))
 
     def same_paths(directory):
@@ -263,7 +270,7 @@ def candidate_version(entries):
 
 
 def workspace_hash(root, *, verify=False):
-    if frozen := git_objects.manifest(root):
+    if frozen := checked_manifest(root):
         repository, objects = frozen
         entries = {
             name: (
@@ -549,7 +556,7 @@ def export_project(root, delivery_paths=()):
             *root.glob("runs/*/workspace"),
             *root.glob("versions/*"),
         ):
-            if frozen := git_objects.manifest(folder):
+            if frozen := checked_manifest(folder):
                 prefix = (
                     "" if folder == root else folder.relative_to(root).as_posix() + "/"
                 )

@@ -7,7 +7,7 @@ type Question = { id: string; created_at: string; data: {
   node_id: string; target_id: string; question: string; status: string;
   answer?: { status: string; answer: string; source_refs: string[] };
   call_id?: string; call_ids?: string[]; invalid_reason?: string; evidence?: string[];
-} };
+}; audit?: { classification: string; node_id: string; current: boolean } | null };
 const items = ref<Question[]>([]);
 const expanded = ref(false), loading = ref(false), truncated = ref(false);
 const error = ref("");
@@ -24,6 +24,11 @@ const statuses: Record<string, string> = {
 };
 const answers: Record<string, string> = {
   answered: "有据答复", unknown: "证据不足", upstream_error: "上游报告原成果有误，需重新验证",
+};
+const auditLabels: Record<string, string> = {
+  confirmed_error: "认为原成果有误，须返工重验",
+  no_error: "认为报告不成立，沿原候选继续验收",
+  uncertain: "证据不足，交付暂停",
 };
 async function load() {
   if (loading.value) return;
@@ -68,10 +73,13 @@ async function inspectUnknown(item: Question) {
         <p class="text">{{ item.data.question }}</p>
         <template v-if="item.data.answer">
           <strong>{{ answers[item.data.answer.status] || item.data.answer.status }}</strong>
-          <p v-if="item.data.answer.status === 'upstream_error'" class="field-hint">上游报告可能存在错误；引用有效不代表错误已独立证实。平台需核查及重验后才能交付。</p>
+          <p v-if="item.data.answer.status === 'upstream_error'" class="field-hint">上游报告可能存在错误；引用有效不代表错误已独立证实。</p>
           <p class="text">{{ item.data.answer.answer }}</p>
           <p v-for="ref in item.data.answer.source_refs" :key="ref">来源：{{ ref }}</p>
         </template>
+        <p v-if="item.audit" class="field-hint">
+          独立核查{{ item.audit.current ? '（当前范围）' : '（历史范围）' }}：{{ auditLabels[item.audit.classification] || item.audit.classification }} · 核查节点 {{ item.audit.node_id }}
+        </p>
         <button v-if="item.data.status === 'unknown'" class="small" @click="inspectUnknown(item)">核查未知调用</button>
         <div v-if="inspection[item.id]">
           <p>{{ inspection[item.id].note }}</p>
