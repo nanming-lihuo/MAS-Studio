@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -7,6 +8,9 @@ from mas.files import write_batch
 from mas.store import Store
 from mas.test_conflicts import diagnose, validate_diagnosis
 from mas.catalog import test_correction_targets as correction_targets
+from mas.corrected_test_review import (accepted as correction_review_accepted,
+                                       pending_legacy_correction, validate as validate_correction_review)
+from mas.security import digest
 from test_core import build_runner, FixtureRunner
 
 
@@ -113,6 +117,17 @@ def test_enabled_policy_corrects_only_independently_audited_added_test_and_retes
                     'test_paths': ['tests/test_service.py'], 'source_refs': refs,
                 }
             if stage.startswith('test_correction_'):
+                if stage.startswith('test_correction_review_'):
+                    refs = ['evidence:original-task', 'evidence:test-sources',
+                            'file:tests/test_service.py', 'candidate-file:service.py']
+                    self.store.patch(record['id'], {'context_documents': [
+                        {'ref': ref, 'characters': 20,
+                         'candidate_version': self.data()['candidate_version']}
+                        for ref in refs
+                    ]})
+                    return {'verdict': 'pass', 'reason': '2+3=5 与原需求和实现一致',
+                            'counterexample': 'add(2,3)=5，原断言 6 已纠正',
+                            'source_refs': refs}
                 return {'files': {'tests/test_service.py': (
                     'import unittest\nfrom service import add\n'
                     'class TestAdd(unittest.TestCase):\n'
@@ -139,15 +154,60 @@ def test_enabled_policy_corrects_only_independently_audited_added_test_and_retes
     asyncio.run(runner.run_job())
 
     corrections = [item for item in runner.records()
-                   if item['data'].get('stage_id', '').startswith('test_correction_')]
+                   if item['data'].get('stage_id', '').startswith('test_correction_')
+                   and not item['data'].get('stage_id', '').startswith('test_correction_review_')]
     assert corrections, [(item['data'].get('stage_id'), item['data'].get('status'), item['data'].get('error'))
                          for item in runner.records()]
     assert corrections[-1]['data'].get('test_result'), (corrections[-1]['data'].get('status'), corrections[-1]['data'].get('error'), runner.data().get('status'), runner.data().get('message'))
     assert corrections[-1]['data']['test_result']['passed']
     assert corrections[-1]['data']['test_result']['total'] == 1
     assert corrections[-1]['data']['definition']['test_correction_paths'] == ['tests/test_service.py']
+    assert runner.data()['status'] == 'passed', runner.data().get('message')
+    review = next(item['data'] for item in runner.records()
+                  if item['data']['stage_id'].startswith('test_correction_review_'))
+    assert review['verdict'] == 'pass'
+    assert correction_review_accepted(runner)
+    marker = runner.data()['corrected_test_review']
+    runner.update(corrected_test_review={**marker, 'scope': 'stale-suite-fingerprint'})
+    assert not correction_review_accepted(runner)
+    assert asyncio.run(runner.deliver()) is False
     assert runner.data()['status'] == 'needs_input'
-    assert '独立复审' in runner.data()['message']
+
+
+def test_correction_review_rejects_unread_tests_and_stale_scope(tmp_path):
+    refs = {'evidence:original-task', 'evidence:test-sources',
+            'file:tests/new.py', 'candidate-file:service.py'}
+    value = {'verdict': 'pass', 'reason': 'checked', 'counterexample': '2+3=5',
+             'source_refs': sorted(refs)}
+    assert validate_correction_review(value, refs, ['tests/new.py'], {'service.py'},
+                                      require_runtime=False) == value
+    with pytest.raises(DomainError, match='实际读取'):
+        validate_correction_review(value, refs - {'file:tests/new.py'}, ['tests/new.py'],
+                                   {'service.py'}, require_runtime=False)
+    with pytest.raises(DomainError, match='实际读取'):
+        validate_correction_review(value, refs, ['tests/new.py'], {'service.py'},
+                                   require_runtime=True)
+
+
+def test_pre_upgrade_corrected_tests_cannot_reuse_old_review(tmp_path):
+    store = Store(tmp_path / 'legacy-correction.sqlite3')
+    runner = build_runner(store, tmp_path)
+    write_batch(runner.work, {'service.py': 'def add(a,b): return a+b\n',
+                              'tests/new.py': 'assert True\n'})
+    runner.update(candidate_version='frozen')
+    node = runner.ensure_node({
+        'id': 'test_correction_legacy', 'kind': 'tests',
+        'test_correction_paths': ['tests/new.py'], 'depends_on': [],
+    }, 1)
+    suite_hash = digest(json.dumps(runner.suite_manifest(runner.work), sort_keys=True))
+    store.patch(node['id'], {'status': 'completed', 'code_version': 'frozen',
+                             'tests_hash': suite_hash, 'test_result': {'passed': True}})
+    assert pending_legacy_correction(runner)['id'] == node['id']
+    assert not correction_review_accepted(runner)
+    runner.update(delivery_snapshot_id='already-published',
+                  delivery_check={'passed': True, 'code_version': 'frozen'})
+    assert pending_legacy_correction(runner) is None
+    assert correction_review_accepted(runner)
 
 
 @pytest.mark.parametrize('candidate_version,source_ref', [

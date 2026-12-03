@@ -19,7 +19,15 @@ def capabilities(protocol, model):
     name = (model or "").lower()
     known = True
     note = "支持档位依模型而异；中转服务是否接受，以连接测试返回为准。"
-    if protocol == "gemini":
+    if protocol == "anthropic":
+        if name.startswith(("xing4.", "telechat3-")):
+            values = ["none", "low", "medium", "high"]
+            note = "星辰 Anthropic 格式使用 thinking.type 与 budget_tokens；低 1024、中 4096、高 8192，计入 max_tokens。"
+        else:
+            values = []
+            known = False
+            note = "当前未验证此 Anthropic 模型的思考参数；请使用服务默认。"
+    elif protocol == "gemini":
         if "gemini-2.5" in name:
             values = ["low", "medium", "high"]
             if "pro" not in name:
@@ -60,7 +68,8 @@ def capabilities(protocol, model):
         "parameter": (
             "reasoning.effort"
             if protocol == "responses"
-            else "thinkingConfig" if protocol == "gemini" else "reasoning_effort"
+            else "thinkingConfig" if protocol == "gemini"
+            else "thinking.budget_tokens" if protocol == "anthropic" else "reasoning_effort"
         ),
     }
 
@@ -84,6 +93,12 @@ def request_parameters(protocol, model, effort):
         return {"reasoning": {"effort": effort}}
     if protocol == "chat":
         return {"reasoning_effort": effort}
+    if protocol == "anthropic":
+        if effort == "none":
+            return {"thinking": {"type": "disabled"}}
+        return {"thinking": {"type": "enabled", "budget_tokens": {
+            "low": 1024, "medium": 4096, "high": 8192,
+        }[effort]}}
     if "gemini-2.5" in model.lower():
         return {
             "thinkingConfig": {

@@ -182,7 +182,12 @@ class Runner:
             data = self.data()
             first = data.get("started_at") or self.store.first_call_started_at(self.id) or now()
             self.update(started_at=first, ended_at=None, last_resumed_at=now())
-            if data.get("delivery_supplement"):
+            from .corrected_test_review import pending_legacy_correction
+            legacy_correction = (None if data.get("test_correction")
+                                 else pending_legacy_correction(self))
+            if data.get("delivery_supplement") and not (
+                data.get("test_correction") or legacy_correction
+            ):
                 self.update(status="running", message="正在执行冻结候选的交付入口")
                 if not await self.deliver():
                     self.update(status="delivery_pending")
@@ -211,6 +216,17 @@ class Runner:
                 self.update(database_schema=binding["data"]["schema"])
             if data.get("test_correction"):
                 await self.correct_tests(data["test_correction"])
+                return
+            if legacy_correction:
+                definition = legacy_correction["data"]["definition"]
+                request = {
+                    "id": legacy_correction["data"]["stage_id"].removeprefix("test_correction_"),
+                    "paths": definition["test_correction_paths"],
+                    "instruction": definition.get("test_correction_instruction", ""),
+                    "candidate_version": data["candidate_version"],
+                }
+                self.update(test_correction=request)
+                await self.correct_tests(request)
                 return
             if not self.records():
                 copy_text(root_for(self.project) / "workspace", self.work)
@@ -3343,12 +3359,27 @@ class Runner:
                 message="纠正后的完整回归未通过，请检查测试节点日志",
             )
             return
-        if request.get("require_independent_review"):
+        from .corrected_test_review import accepted, review
+        suite_hash = digest(json.dumps(self.suite_manifest(self.work), sort_keys=True))
+        if (self.store.get(record["id"])["data"].get("tests_hash") != suite_hash
+                or self.data().get("candidate_version") != version):
             self.update(
                 test_correction=None,
                 status="needs_input",
-                message="新增测试已纠正且完整回归通过；原评审早于测试变更，须独立复审后再验收交付",
+                message="回归后测试或候选版本已变化，不能沿用刚才的通过记录",
             )
+            return
+        self.update(status="running", message="纠正后完整回归通过，正在独立复审原需求")
+        if not await review(self, request, request["paths"]):
+            self.update(
+                test_correction=None,
+                status="needs_input",
+                message="纠正后独立复审未通过，请查看具体反例并修复；不得沿用旧评审交付",
+            )
+            return
+        if not accepted(self):
+            self.update(test_correction=None, status="needs_input",
+                        message="纠正后复审证据已失效，不能继续交付")
             return
         reviews = current_reviews(self.records(), version)
         expected = sum(node["kind"] == "review" for node in data["graph"]["nodes"])
@@ -3461,6 +3492,10 @@ class Runner:
                 raise DomainError("冻结候选文件已变化，无法交付")
 
     async def deliver(self):
+        from .corrected_test_review import accepted
+        if not accepted(self):
+            self.update(status="needs_input", message="测试纠正后缺少对应当前候选和测试集的独立复审，不能交付")
+            return False
         if problem := artifact_reviews.acceptance_problem(self):
             self.update(status="needs_input", message=problem)
             return False

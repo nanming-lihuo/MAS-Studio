@@ -2240,8 +2240,18 @@ def test_correct_new_test_reuses_product_and_preserves_baseline(store, tmp_path)
 
     class IncorrectNewTest(FixtureRunner):
         async def model(self, record, system, prompt):
-            result = await super().model(record, system, prompt)
             stage = record["data"]["stage_id"]
+            if stage.startswith("test_correction_review_"):
+                refs = ["evidence:original-task", "evidence:test-sources",
+                        "file:tests/test_service.py", "candidate-file:service.py"]
+                self.store.patch(record["id"], {"context_documents": [
+                    {"ref": ref, "characters": 20,
+                     "candidate_version": self.data()["candidate_version"]}
+                    for ref in refs
+                ]})
+                return {"verdict": "pass", "reason": "纠正与原加法需求一致",
+                        "counterexample": "add(2,3)=5", "source_refs": refs}
+            result = await super().model(record, system, prompt)
             if stage.startswith("test_correction_"):
                 result["files"] = {"tests/test_service.py": result["files"]["tests/test_service.py"]}
             elif record["data"]["definition"]["kind"] == "tests":

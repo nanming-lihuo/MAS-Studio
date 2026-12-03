@@ -34,6 +34,14 @@ def public(record):
     return result
 
 
+def supported_models_for_protocol(protocol, base_url, models):
+    if protocol == "anthropic" and urlparse(base_url).hostname == "api-maas.teleai.com.cn":
+        supported = ("Xing4.0-29B-A4B", "TeleChat3-438B-A24B", "Xing4.1-Preview")
+        available = {name.casefold() for name in models}
+        return [name for name in supported if name.casefold() in available]
+    return models
+
+
 class Providers:
     def __init__(self, store):
         self.store = store
@@ -77,7 +85,7 @@ class Providers:
             "::1",
         }:
             raise DomainError("远程 API 必须使用 HTTPS，本机网关可使用 HTTP")
-        if data.get("protocol") not in {"chat", "responses", "gemini"}:
+        if data.get("protocol") not in {"chat", "responses", "gemini", "anthropic"}:
             raise DomainError("协议不受支持")
         old = None
         try:
@@ -167,13 +175,14 @@ class Providers:
                 if operation == "models"
                 else base + "/models/" + p["model"] + ":streamGenerateContent?alt=sse"
             )
-        base = re.sub(r"/(?:chat/completions|responses)$", "", base)
+        base = re.sub(r"/(?:chat/completions|responses|messages)$", "", base)
         if not base.endswith("/v1"):
             base += "/v1"
         return base + (
             "/models"
             if operation == "models"
-            else "/responses" if p["protocol"] == "responses" else "/chat/completions"
+            else "/responses" if p["protocol"] == "responses"
+            else "/messages" if p["protocol"] == "anthropic" else "/chat/completions"
         )
 
     async def models(self, id, refresh=True):
@@ -188,6 +197,8 @@ class Providers:
         headers = (
             {"x-goog-api-key": key}
             if p["protocol"] == "gemini"
+            else {"x-api-key": key, "anthropic-version": "2023-06-01"}
+            if p["protocol"] == "anthropic"
             else {"Authorization": "Bearer " + key}
         )
         try:
@@ -214,6 +225,7 @@ class Providers:
                 and i.get("id", i.get("name"))
             )
         )
+        models = supported_models_for_protocol(p["protocol"], p["base_url"], models)
         self.store.patch(id, {"model_catalog": models, "models_fetched_at": now()})
         return models
 
@@ -321,6 +333,9 @@ class Providers:
         parameters = request_parameters(
             protocol, p["model"], p.get("reasoning_effort", "auto")
         )
+        if (protocol == "anthropic" and parameters.get("thinking", {}).get("budget_tokens", 0)
+                > (max_output or 8192)):
+            raise DomainError("Anthropic 思考预算须不大于本次输出 Token 上限")
         # UTF-8 bytes bound ordinary byte-level tokenization more conservatively than chars/3,
         # especially for Chinese requirements. Actual supplier usage replaces the reservation.
         reservation = (
@@ -389,6 +404,7 @@ class Providers:
         text = ""
         usage = {}
         finished = False
+        anthropic_stop_reason = None
         last_flush = 0
         if run_id:
             self.store.event(
@@ -436,6 +452,23 @@ class Providers:
             }
             if max_output:
                 body["max_output_tokens"] = max_output
+        elif protocol == "anthropic":
+            body = {
+                "model": p["model"],
+                "system": system,
+                "messages": [
+                    {"role": turn["role"], "content": (
+                        [{"type": "text", "text": turn["content"]}]
+                        + [{"type": "image", "source": {
+                            "type": "base64", "media_type": i["mime"], "data": i["data"],
+                        }} for i in turn.get("images", [])]
+                        if turn.get("images") else turn["content"]
+                    )}
+                    for turn in turns
+                ],
+                "max_tokens": max_output or 8192,
+                "stream": stream,
+            }
         elif protocol == "gemini":
             body = {
                 "systemInstruction": {"parts": [{"text": system}]},
@@ -493,6 +526,8 @@ class Providers:
         headers = (
             {"x-goog-api-key": key}
             if protocol == "gemini"
+            else {"x-api-key": key, "anthropic-version": "2023-06-01"}
+            if protocol == "anthropic"
             else {"Authorization": "Bearer " + key}
         )
 
@@ -521,7 +556,7 @@ class Providers:
         )
 
         def consume(value):
-            nonlocal text, usage, finished
+            nonlocal text, usage, finished, anthropic_stop_reason
             if protocol == "responses":
                 kind = value.get("type", "")
                 response = value.get("response") or value
@@ -561,6 +596,39 @@ class Providers:
                         )
                     usage = response.get("usage", {})
                     finished = response.get("status", "completed") == "completed"
+            elif protocol == "anthropic":
+                kind = value.get("type", "")
+                if kind == "error":
+                    raise ProviderFailure("模型服务流式返回错误，已保留部分输出", 502)
+                if kind == "message_start":
+                    usage = (value.get("message") or {}).get("usage") or usage
+                elif kind == "content_block_start":
+                    block = value.get("content_block") or {}
+                    if block.get("type") == "text":
+                        text += block.get("text", "")
+                elif kind == "content_block_delta":
+                    delta = value.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        text += delta.get("text", "")
+                elif kind == "message_delta":
+                    usage = {**usage, **(value.get("usage") or {})}
+                    anthropic_stop_reason = (value.get("delta") or {}).get("stop_reason")
+                    if anthropic_stop_reason == "max_tokens":
+                        raise ProviderFailure(output_limit_message, 502)
+                    if anthropic_stop_reason == "tool_use":
+                        raise ProviderFailure("模型返回原生工具调用，当前平台请求未声明该工具", 502)
+                elif kind == "message_stop":
+                    finished = anthropic_stop_reason == "end_turn"
+                elif kind == "message":
+                    text += "".join(block.get("text", "") for block in value.get("content", [])
+                                    if block.get("type") == "text")
+                    usage = value.get("usage") or usage
+                    anthropic_stop_reason = value.get("stop_reason")
+                    if anthropic_stop_reason == "max_tokens":
+                        raise ProviderFailure(output_limit_message, 502)
+                    if anthropic_stop_reason == "tool_use":
+                        raise ProviderFailure("模型返回原生工具调用，当前平台请求未声明该工具", 502)
+                    finished = anthropic_stop_reason == "end_turn"
             elif protocol == "gemini":
                 for candidate in value.get("candidates", []):
                     text += "".join(
@@ -614,17 +682,29 @@ class Providers:
                         )
                     if "text/event-stream" in response.headers.get("Content-Type", ""):
                         event = []
+                        event_name = ""
                         async for raw in response.content:
                             line = raw.decode("utf-8").rstrip("\r\n")
-                            if line.startswith("data:"):
+                            if line.startswith("event:"):
+                                event_name = line[6:].strip()
+                            elif line.startswith("data:"):
                                 event.append(line[5:].lstrip())
                             elif not line and event:
                                 payload = "\n".join(event)
                                 event = []
                                 if payload != "[DONE]":
-                                    consume(json.loads(payload))
+                                    value = json.loads(payload)
+                                    if (protocol == "anthropic" and isinstance(value, dict)
+                                            and "type" not in value and event_name):
+                                        value = {"type": event_name, **value}
+                                    consume(value)
+                                event_name = ""
                         if event and "\n".join(event) != "[DONE]":
-                            consume(json.loads("\n".join(event)))
+                            value = json.loads("\n".join(event))
+                            if (protocol == "anthropic" and isinstance(value, dict)
+                                    and "type" not in value and event_name):
+                                value = {"type": event_name, **value}
+                            consume(value)
                     else:
                         consume(await response.json())
             if not finished:
@@ -633,6 +713,9 @@ class Providers:
                 raise ProviderFailure("模型未返回可见正文", 502)
             flush(True)
             actual = usage.get("total_tokens", usage.get("totalTokenCount"))
+            if protocol == "anthropic" and (type(usage.get("input_tokens")) is int
+                                            and type(usage.get("output_tokens")) is int):
+                actual = usage["input_tokens"] + usage["output_tokens"]
             self.store.patch(
                 call_id,
                 {
