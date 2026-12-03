@@ -10,6 +10,60 @@ from mas.providers import Providers
 from mas.security import protect
 
 
+@pytest.mark.parametrize("format_name, filename", [
+    ("PNG", "figure.png"),
+    ("JPEG", "figure.jpg"),
+    ("WEBP", "figure.webp"),
+])
+def test_imported_image_retains_original_and_exposes_visual_page(
+    client, tmp_path, format_name, filename
+):
+    from PIL import Image
+    from mas.assistant import import_candidates
+
+    project = client.post(
+        "/api/projects",
+        json={"name": "Image references", "task": "Inspect figure", "output_directory": str(tmp_path / "project")},
+    ).raise_for_status().json()
+    image = BytesIO()
+    Image.new("RGB", (31, 19), "blue").save(image, format=format_name)
+    original = image.getvalue()
+    source = tmp_path / filename
+    source.write_bytes(original)
+    (tmp_path / "notes.md").write_text("# Notes", encoding="utf-8")
+    candidates = import_candidates([str(source), str(tmp_path / "notes.md")])
+    assert {item["name"] for item in candidates["files"]} == {filename, "notes.md"}
+
+    route = f"/api/projects/{project['id']}/documents"
+    record = client.post(route, files={"file": (filename, original)}).raise_for_status().json()
+    assert "原图已保留" in record["data"]["text"]
+    assert "不要仅凭此索引推断图中数据" in record["data"]["text"]
+    visual = f"{route}/{record['id']}/visual"
+    assert client.get(visual).raise_for_status().json() == {"pages": 1}
+    assert client.get(visual + "?download=true").raise_for_status().content == original
+    preview = client.get(visual + "?page=1").raise_for_status()
+    with Image.open(BytesIO(preview.content)) as rendered:
+        assert rendered.format == "PNG"
+        assert rendered.size == (31, 19)
+    assert client.get(visual + "?page=2").status_code == 404
+
+
+def test_imported_image_rejects_extension_mismatch(client, tmp_path):
+    from PIL import Image
+
+    project = client.post(
+        "/api/projects",
+        json={"name": "Invalid figure", "task": "Inspect figure", "output_directory": str(tmp_path / "project")},
+    ).raise_for_status().json()
+    image = BytesIO()
+    Image.new("RGB", (3, 3), "red").save(image, format="JPEG")
+    response = client.post(
+        f"/api/projects/{project['id']}/documents",
+        files={"file": ("spoofed.png", image.getvalue())},
+    )
+    assert response.status_code == 422
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     store = Store(tmp_path / "api.sqlite3", pool_size=4)

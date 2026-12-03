@@ -327,8 +327,9 @@ def import_candidates(paths):
     if not isinstance(paths, list) or not paths or len(paths) > 20:
         raise DomainError("请提供 1–20 个明确的本地文件/目录路径")
     from .files import TEXT_EXTS, IGNORE
+    from .pdf_pages import SUPPORTED as VISUAL_DOCUMENT_EXTS
 
-    allowed = TEXT_EXTS | {".pdf", ".docx", ".pptx"}
+    allowed = TEXT_EXTS | VISUAL_DOCUMENT_EXTS
     result = []
     skipped = []
     for name in paths:

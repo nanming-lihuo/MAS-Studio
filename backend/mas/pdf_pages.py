@@ -1,4 +1,4 @@
-"""Render a source PDF or a local PDF export of a passive Office document."""
+"""Render source pages from PDFs, passive Office documents and raster images."""
 
 import io
 import subprocess
@@ -7,12 +7,14 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
+from PIL import Image, ImageOps
 
 from .config import DomainError
 from .office_preview import as_pdf
 
 _render_lock = threading.Lock()
-SUPPORTED = {".pdf", ".docx", ".pptx"}
+IMAGE_DOCUMENT_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+SUPPORTED = {".pdf", ".docx", ".pptx"} | IMAGE_DOCUMENT_EXTS
 
 
 def source(record):
@@ -29,6 +31,21 @@ def open_page(path, number=None):
     import pypdfium2 as pdfium
 
     try:
+        if path.suffix.lower() in IMAGE_DOCUMENT_EXTS:
+            if number is None:
+                return 1
+            if type(number) is not int or number != 1:
+                raise DomainError("图像资料只有一页", 404)
+            with Image.open(path) as source_image:
+                if source_image.width * source_image.height > 25_000_000:
+                    raise ValueError("图像像素超过预览上限")
+                image = ImageOps.exif_transpose(source_image)
+                image.thumbnail((1800, 1800))
+                output = io.BytesIO()
+                image.convert("RGBA" if "A" in image.getbands() else "RGB").save(
+                    output, format="PNG"
+                )
+                return output.getvalue()
         # PDFium cannot be used simultaneously by multiple threads in a process.
         with _render_lock:
             if path.suffix.lower() != ".pdf":
@@ -44,6 +61,7 @@ def open_page(path, number=None):
         ValueError,
         ParseError,
         zipfile.BadZipFile,
+        Image.DecompressionBombError,
         pdfium.PdfiumError,
         subprocess.TimeoutExpired,
     ) as error:
