@@ -6,7 +6,7 @@ const props = defineProps<{ runId: string; nodeId: string }>();
 type Question = { id: string; created_at: string; data: {
   node_id: string; target_id: string; question: string; status: string;
   answer?: { status: string; answer: string; source_refs: string[] };
-  call_id?: string; invalid_reason?: string; evidence?: string[];
+  call_id?: string; call_ids?: string[]; invalid_reason?: string; evidence?: string[];
 } };
 const items = ref<Question[]>([]);
 const expanded = ref(false), loading = ref(false), truncated = ref(false);
@@ -20,7 +20,7 @@ watch(() => [props.runId, props.nodeId], () => {
 onBeforeUnmount(() => { generation++; controller?.abort(); });
 const statuses: Record<string, string> = {
   queued: "等待答复", answering: "上游答复中", answered: "已收到答复",
-  unknown: "调用结果待核查，未自动重试", stale: "依据已变化，答复失效", cancelled: "已取消",
+  unknown: "调用结果待核查，未自动重试", invalid_output: "答复已收到但格式无效", stale: "依据已变化，答复失效", cancelled: "已取消",
 };
 const answers: Record<string, string> = {
   answered: "有据答复", unknown: "证据不足", upstream_error: "上游报告原成果有误，需重新验证",
@@ -59,7 +59,7 @@ function toggle() { expanded.value = !expanded.value; if (expanded.value) void l
           <p v-for="ref in item.data.answer.source_refs" :key="ref">来源：{{ ref }}</p>
         </template>
         <p v-if="item.data.invalid_reason">{{ item.data.invalid_reason }}</p>
-        <p v-if="item.data.call_id">模型调用：{{ item.data.call_id }}</p>
+        <p v-for="callId in (item.data.call_ids?.length ? item.data.call_ids : item.data.call_id ? [item.data.call_id] : [])" :key="callId">模型调用：{{ callId }}</p>
       </article>
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-else-if="loading" role="status">正在加载澄清记录…</p>

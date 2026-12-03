@@ -170,6 +170,9 @@ async def dispatch(runner, record, resources, arguments):
     data = item['data']
     if data['status'] == 'answered':
         return {'id': item['id'], **data['answer'], 'call_id': data['call_id']}
+    if data['status'] == 'invalid_output':
+        return {'id': item['id'], 'error': '这条上游答复已两次格式无效；请核对原资料或提出不同问题',
+                'call_id': data.get('call_id')}
     if data['status'] != 'queued':
         return {'id': item['id'], 'error': '澄清不可重放：' + data['status']}
     source = runner.store.get(data['target_id'], 'node')
@@ -186,37 +189,67 @@ async def dispatch(runner, record, resources, arguments):
     current = runner.data()
     binding = current.get('runtime_model_override') or source['data'].get('definition', {})
     runner.store.update(item['id'], {**data, 'status': 'answering', 'answer_attempts': 1}, item['version'])
+    payload = {'question': data['question'], 'upstream_summary': source['data'].get('summary', '')[:2000],
+               'evidence': evidence}
+    correction = ''
     try:
-        async with runner.model_slots:
-            response = await runner.providers.generate(
-                binding.get('provider_id') or current['provider_id'],
-                binding.get('model') or current.get('model'),
-                '你是原上游的只读澄清分支。依据提供的原会话片段答复，不调用工具、不改文件、不授予权限。'
-                '片段不完整时承认未知，不把推断当事实。只返回 JSON '
-                '{"status":"answered|unknown|upstream_error","answer":"具体答复",'
-                '"source_refs":["实际提供的片段引用"]}。发现原成果错误用 upstream_error，不能口头覆盖原验收。',
-                json.dumps({'question': data['question'], 'upstream_summary': source['data'].get('summary', '')[:2000],
-                            'evidence': evidence}, ensure_ascii=False),
-                runner.project['id'], runner.id, record['id'],
-                max_output=min(binding.get('output_tokens') or 2048, 2048),
-                reasoning_effort=binding.get('reasoning_effort'), allow_fallback=False,
-            )
-        answer = json_output(response['text'])
-        if (set(answer) != {'status', 'answer', 'source_refs'}
-                or answer['status'] not in {'answered', 'unknown', 'upstream_error'}
-                or not isinstance(answer['answer'], str) or not 1 <= len(answer['answer']) <= 4000
-                or not isinstance(answer['source_refs'], list)
-                or any(not isinstance(ref, str) or ref not in refs for ref in answer['source_refs'])
-                or (answer['status'] == 'answered' and not answer['source_refs'])):
-            raise DomainError('上游答复缺少有效依据或结构不符')
-        checked = validate_pending(runner.store, item['id'])
-        if checked['data']['status'] != 'answering':
-            return {'id': item['id'], 'error': '答复返回时依据已失效，不得采用'}
-        runner.store.update(item['id'], {**checked['data'], 'status': 'answered',
-                           'answer': answer, 'call_id': response['call_id']}, checked['version'])
-        return {'id': item['id'], **answer, 'call_id': response['call_id']}
-    except BaseException:
+        for attempt in range(2):
+            if attempt:
+                checked = validate_pending(runner.store, item['id'])
+                if checked['data']['status'] != 'answering':
+                    return {'id': item['id'], 'error': '修正前依据已失效，不得继续调用模型'}
+                runner.store.update(item['id'], {**checked['data'], 'answer_attempts': 2}, checked['version'])
+            async with runner.model_slots:
+                response = await runner.providers.generate(
+                    binding.get('provider_id') or current['provider_id'],
+                    binding.get('model') or current.get('model'),
+                    '你是原上游的只读澄清分支。依据提供的原会话片段答复，不调用工具、不改文件、不授予权限。'
+                    '片段不完整时承认未知，不把推断当事实。只返回 JSON '
+                    '{"status":"answered|unknown|upstream_error","answer":"具体答复",'
+                    '"source_refs":["实际提供的片段引用"]}。发现原成果错误用 upstream_error，不能口头覆盖原验收。'
+                    + correction,
+                    json.dumps(payload, ensure_ascii=False),
+                    runner.project['id'], runner.id, record['id'],
+                    max_output=min(binding.get('output_tokens') or 2048, 2048),
+                    reasoning_effort=binding.get('reasoning_effort'), allow_fallback=False,
+                )
+            checked = validate_pending(runner.store, item['id'])
+            if checked['data']['status'] != 'answering':
+                return {'id': item['id'], 'error': '答复返回时依据已失效，不得采用'}
+            try:
+                answer = json_output(response['text'])
+                if (set(answer) != {'status', 'answer', 'source_refs'}
+                        or answer['status'] not in {'answered', 'unknown', 'upstream_error'}
+                        or not isinstance(answer['answer'], str) or not 1 <= len(answer['answer']) <= 4000
+                        or not isinstance(answer['source_refs'], list)
+                        or any(not isinstance(ref, str) or ref not in refs for ref in answer['source_refs'])
+                        or (answer['status'] in {'answered', 'upstream_error'} and not answer['source_refs'])):
+                    raise DomainError('上游答复缺少有效依据或结构不符')
+            except DomainError as error:
+                failure = str(error)
+                calls = [*checked['data'].get('call_ids', []), response['call_id']]
+                state = {**checked['data'], 'call_id': response['call_id'], 'call_ids': calls,
+                         'invalid_reason': failure, 'answer_attempts': attempt + 1}
+                if attempt:
+                    runner.store.update(item['id'], {**state, 'status': 'invalid_output'}, checked['version'])
+                    return {'id': item['id'], 'error': '上游答复两次格式无效；请核对原资料或提出不同问题',
+                            'call_id': response['call_id']}
+                runner.store.update(item['id'], state, checked['version'])
+                correction = ('\n上一答复已完整返回，但未通过结构或来源检查：' + failure
+                              + '。请重新依据同一批片段返回完整 JSON；不要编造来源。')
+                continue
+            runner.store.update(item['id'], {**checked['data'], 'status': 'answered',
+                               'answer': answer, 'call_id': response['call_id'],
+                               'call_ids': [*checked['data'].get('call_ids', []), response['call_id']],
+                               'invalid_reason': None}, checked['version'])
+            return {'id': item['id'], **answer, 'call_id': response['call_id']}
+    except BaseException as error:
         checked = runner.store.get(item['id'])
         if checked['data']['status'] == 'answering':
-            runner.store.update(item['id'], {**checked['data'], 'status': 'unknown'}, checked['version'])
+            failed_call = getattr(error, 'call_id', None)
+            calls = checked['data'].get('call_ids', [])
+            runner.store.update(item['id'], {**checked['data'], 'status': 'unknown',
+                               'call_id': failed_call or checked['data'].get('call_id'),
+                               'call_ids': [*calls, failed_call] if failed_call and failed_call not in calls else calls},
+                               checked['version'])
         raise
