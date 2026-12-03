@@ -84,7 +84,7 @@ function newCreationConversation() {
   localStorage.setItem("mas.creation.conversation", creationConversation.value);
 }
 const FileWorkspace = defineAsyncComponent(() => import("./components/FileWorkspace.vue"));
-const ProviderSettings = defineAsyncComponent(() => import("./components/ProviderSettings.vue"));
+import ProviderSettings from "./components/ProviderSettings.vue";
 const ModelActivity = defineAsyncComponent(() => import("./components/ModelActivity.vue"));
 import LiveCallPreview from "./components/LiveCallPreview.vue";
 const NodeConversation = defineAsyncComponent(() => import("./components/NodeConversation.vue"));
@@ -109,7 +109,7 @@ import type {
 } from "./types";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-const DatabaseSettings = defineAsyncComponent(() => import("./components/DatabaseSettings.vue"));
+import DatabaseSettings from "./components/DatabaseSettings.vue";
 import AssistantPanel from "./components/AssistantPanel.vue";
 import OperationProgress from "./components/OperationProgress.vue";
 import ModelPicker from "./components/ModelPicker.vue";
