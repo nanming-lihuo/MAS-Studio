@@ -746,6 +746,21 @@ class Assistant:
             return {"conversation": history}
         ids = [item.get("message_id") for item in history]
         cutoff = max(0, ((len(history) - 10) // 8) * 8, len(pressure_prefix))
+        tail_tokens = 0
+        tail_count = 0
+        for item in reversed(history):
+            cost = compaction.message_tokens(item)
+            if tail_tokens + cost > history_limit:
+                break
+            tail_tokens += cost
+            tail_count += 1
+        if history and not tail_count:
+            raise DomainError(
+                "最新对话消息超过历史预算，原始记录已保留；请缩短本次输入或增大上下文窗口", 409
+            )
+        # A count-based cutoff can leave large messages in the unsummarized
+        # tail. Cover every message that cannot fit before trimming it.
+        cutoff = max(cutoff, len(history) - tail_count)
         checkpoints = self.store.list(
             "conversation_compaction", project_id=self.data["scope"], limit=25
         )
@@ -802,10 +817,17 @@ class Assistant:
             if retained and used > history_limit:
                 break
             retained.append(item)
+        omitted = len(history) - start - len(retained)
+        if omitted:
+            # The saved summary covers only messages before ``start``. Never
+            # present an uncovered gap as if it were safe to plan from.
+            raise DomainError(
+                "较早对话仍有未覆盖的消息，原始记录已保留；本次未继续规划，请稍后重试", 409
+            )
         return {
             "conversation": list(reversed(retained)),
             "earlier_conversation_summary": summary,
-            "omitted_conversation_messages": len(history) - start - len(retained),
+            "omitted_conversation_messages": 0,
         }
 
     async def chat(self):

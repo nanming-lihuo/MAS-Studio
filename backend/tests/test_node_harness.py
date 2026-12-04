@@ -76,6 +76,56 @@ def test_assistant_reuses_saved_summary_in_its_own_scope(tmp_path):
     assert store.get(messages[0]["id"])["data"]["content"] == "history 0"
 
 
+def test_assistant_empty_conversation_needs_no_summary(tmp_path):
+    store = Store(tmp_path / "empty-assistant.sqlite3")
+    assistant = Assistant.__new__(Assistant)
+    assistant.store = store
+    assistant.providers = Providers(store)
+    assistant.data = {"scope": "new-workspace"}
+    assistant.id = "empty-assistant-job"
+    assert asyncio.run(assistant.compact_conversation([])) == {"conversation": []}
+
+
+@pytest.mark.parametrize("valid_summary", [True, False])
+def test_assistant_compaction_covers_every_trimmed_message(
+    tmp_path, valid_summary,
+):
+    store = Store(tmp_path / "summary-failure.sqlite3")
+    scope = "conversation-scope"
+    messages = [
+        store.create(
+            "chat", {"role": "user", "content": f"decision {i}: " + "x" * 6000},
+            project_id=scope,
+        )
+        for i in range(18)
+    ]
+    history = [{**item["data"], "message_id": item["id"]} for item in messages]
+    assistant = Assistant.__new__(Assistant)
+    assistant.store = store
+    assistant.providers = Providers(store)
+    assistant.data = {
+        "scope": scope, "context_input_tokens": 16384,
+        "budget": {"output_tokens": 2048},
+    }
+    assistant.id = "summary-failure-job"
+
+    async def invalid_summary(prompt, **kwargs):
+        return {"summary": "Earlier decisions are saved."} if valid_summary else {}
+
+    assistant.model = invalid_summary
+    if valid_summary:
+        result = asyncio.run(assistant.compact_conversation(history))
+        assert result["earlier_conversation_summary"] == "Earlier decisions are saved."
+        assert result["omitted_conversation_messages"] == 0
+        assert result["conversation"][0]["message_id"] in {
+            item["id"] for item in messages[14:]
+        }
+    else:
+        with pytest.raises(DomainError, match="较早对话仍有未覆盖的消息"):
+            asyncio.run(assistant.compact_conversation(history))
+    assert store.get(messages[0]["id"])["data"]["content"].startswith("decision 0:")
+
+
 def test_numbered_replies_survive_reopen_and_are_idempotent(tmp_path):
     path = tmp_path / "harness.sqlite3"
     store = Store(path)
