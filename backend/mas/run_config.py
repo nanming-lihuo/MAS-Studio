@@ -74,6 +74,7 @@ def delivery_complete(run, project):
 
 class OutputCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    exact_text: str | None = Field(default=None, max_length=10000)
     min_rows: int | None = Field(default=None, ge=0)
     columns: list[str] = Field(default_factory=list, max_length=100)
     group_by: list[str] = Field(default_factory=list, max_length=12)

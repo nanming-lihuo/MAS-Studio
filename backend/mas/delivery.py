@@ -141,6 +141,12 @@ def file_evidence(root, path, rule=None):
                     raise ValueError
             except (ET.ParseError, ValueError) as error:
                 raise DomainError("SVG 成果结构无效：" + path) from error
+    if rule and rule.exact_text is not None:
+        if suffix in BINARY_OUTPUTS:
+            raise DomainError("精确文本规则只适用于文本成果：" + path)
+        if content != rule.exact_text.encode("utf-8"):
+            raise DomainError("成果原始字节与精确文本要求不符：" + path)
+        info["validation"] = {"exact_text": True}
     if rule and (
         rule.min_rows is not None
         or rule.columns

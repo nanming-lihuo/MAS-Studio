@@ -116,7 +116,7 @@ export interface ExecutionConfig {
   max_seconds?: number | null;
   max_evaluations?: number | null;
   batches?: { id: string; args: string[]; outputs: string[]; evaluations?: number }[];
-  output_checks?: Record<string, { min_rows?: number; columns?: string[]; group_by?: string[]; groups?: number; finite?: string[]; mean?: Record<string, number>; tolerance?: number; source_files?: string[] }>;
+  output_checks?: Record<string, { exact_text?: string; min_rows?: number; columns?: string[]; group_by?: string[]; groups?: number; finite?: string[]; mean?: Record<string, number>; tolerance?: number; source_files?: string[] }>;
 }
 export interface RuntimeBudgetDraft {
   max_calls: number | null;
