@@ -4,7 +4,30 @@ from zipfile import ZipFile
 from PIL import Image
 
 from mas import api as module
+from mas.files import file_entries
 from test_api import client
+
+
+def test_file_entries_keeps_nested_files_without_following_directory_links(tmp_path):
+    root = tmp_path / 'source'
+    for relative in ('main.py', 'chart.png', 'versions/old.py',
+                     'nested/versions/kept.py', '.hidden/private.py'):
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b'data')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'private.py').write_bytes(b'data')
+    try:
+        (root / 'linked').symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pass
+    assert file_entries(root, include_images=True, omit_root_dirs=('versions',)) == {
+        'chart.png': 4, 'main.py': 4, 'nested/versions/kept.py': 4,
+    }
+    assert file_entries(root, omit_root_dirs=('versions',)) == {
+        'main.py': 4, 'nested/versions/kept.py': 4,
+    }
 
 
 def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
