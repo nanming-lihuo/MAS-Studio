@@ -26,6 +26,27 @@ class RepeatedOutput(ProviderFailure):
     category = "output_repetition"
 
 
+def unsupported_reasoning_error(raw, protocol):
+    """Recognize only an explicit rejection of the sent reasoning field."""
+    try:
+        value = json.loads(raw)
+        detail = value.get("error", value) if isinstance(value, dict) else value
+        if isinstance(detail, dict):
+            detail = detail.get("message") or detail.get("detail") or ""
+        message = str(detail).casefold()
+    except (ValueError, TypeError):
+        message = raw.casefold()
+    fields = {
+        "chat": ("reasoning_effort",),
+        "responses": ("reasoning.effort", "reasoning"),
+        "gemini": ("thinkingconfig", "thinkinglevel", "thinkingbudget"),
+        "anthropic": ("thinking", "budget_tokens"),
+    }.get(protocol, ())
+    rejection = ("unsupported", "not supported", "unknown", "unrecognized",
+                 "unrecognised", "not allowed", "不支持", "未知参数", "不识别")
+    return any(field in message for field in fields) and any(term in message for term in rejection)
+
+
 def public(record):
     result = {**record, "data": dict(record["data"])}
     secret = result["data"].pop("secret", "")
@@ -274,6 +295,16 @@ class Providers:
                         )
                     except ProviderFailure as e:
                         last_error = e
+                        if (attempt == 0 and p.get("reasoning_effort") != "auto"
+                                and getattr(e, "category", None) == "unsupported_reasoning"):
+                            if run_id:
+                                self.store.event(run_id, "provider.reasoning_downgraded", {
+                                    "provider": provider_id, "model": p["model"],
+                                    "from": p["reasoning_effort"], "to": "auto",
+                                    "failed_call_id": getattr(e, "call_id", None),
+                                }, node_id)
+                            p["reasoning_effort"] = "auto"
+                            continue
                         if (
                             allow_fallback
                             and "输出达到上限" in e.message
@@ -672,6 +703,16 @@ class Providers:
                     self.endpoint(p), headers=headers, json=body
                 ) as response:
                     if response.status != 200:
+                        if response.status == 400 and parameters:
+                            detail = await response.content.read(2048)
+                            if unsupported_reasoning_error(
+                                detail.decode("utf-8", errors="replace"), protocol
+                            ):
+                                failure = ProviderFailure(
+                                    "模型服务 HTTP 400：明确拒绝思考强度参数", 502
+                                )
+                                failure.category = "unsupported_reasoning"
+                                raise failure
                         note = (
                             f"；所请求的思考强度为 {p.get('reasoning_effort')}，请检查模型/网关是否支持该参数"
                             if response.status == 400 and parameters
