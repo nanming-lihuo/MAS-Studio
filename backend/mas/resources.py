@@ -266,8 +266,11 @@ class Resources:
             )
         if on_draft:
             prompt += (
-                '\n用 {"draft":{"action":"edit","replace":[{"path":"模块.py","old":"唯一旧文本","new":"新文本"}]}} 增量修改，或用 files 提交整份草稿。'
+                '\n新文件或首次草稿用 {"draft":{"action":"edit","files":{"相对路径":"文件全文"}}} 保存；'
+                '已有文件优先用 {"draft":{"action":"edit","replace":[{"path":"模块.py","old":"唯一非空旧文本","new":"新文本"}]}} 精确修改。'
+                '草稿工具只有 edit、run、status；不支持 write。每次回复只提交一个 JSON 对象并等待真实工具结果。'
                 '用 {"draft":{"action":"run","check":"regression"}} 实跑草稿；也可用 syntax 和 target。'
+                '仅当项目已配置短测命令时才用 check=short。'
                 '读相同的 file: 标识可查看最新草稿。满意后返回 {"use_checkpoint":true,"files":{},"summary":"交接"}。'
             )
         if on_web_search:
