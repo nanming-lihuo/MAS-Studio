@@ -35,6 +35,7 @@ const props = defineProps<{
   truncated?: boolean;
   loadingHistory?: boolean;
   loadingMore?: boolean;
+  searchCursor?: string;
 }>();
 const emit = defineEmits<{
   (e: "notice", message: string): void;
@@ -120,9 +121,53 @@ watch(
   () => tabs.value.some((t) => t.content !== t.saved),
   (value) => emit("dirty", value),
 );
-onBeforeUnmount(() => emit("dirty", false));
+const category = ref(""),
+  physical = ref(false),
+  collapsed = ref(new Set<string>());
+const remoteActive = computed(() => Boolean(
+  props.truncated && props.searchCursor && category.value !== "workspace" && filter.value.trim().length >= 2,
+));
+const remoteKey = computed(() => [props.projectId, props.searchCursor, category.value, filter.value.trim()].join("\u0000"));
+const remoteRows = ref<FileEntry[]>([]),
+  remoteTotal = ref(0),
+  remoteTruncated = ref(false),
+  remoteLoading = ref(false),
+  remoteError = ref(""),
+  searchedKey = ref("");
+let searchGeneration = 0;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+watch([remoteActive, remoteKey], () => {
+  searchGeneration++;
+  if (searchTimer) clearTimeout(searchTimer);
+  searchedKey.value = "";
+  remoteError.value = "";
+  remoteLoading.value = remoteActive.value;
+  if (!remoteActive.value) return;
+  const generation = searchGeneration;
+  const key = remoteKey.value;
+  searchTimer = setTimeout(async () => {
+    try {
+      const result = await api<{ items: FileEntry[]; total: number; truncated: boolean }>(
+        "/projects/" + props.projectId + "/files/search?cursor=" + encodeURIComponent(props.searchCursor || "")
+        + "&q=" + encodeURIComponent(filter.value.trim()) + "&category=" + encodeURIComponent(category.value),
+      );
+      if (generation !== searchGeneration || key !== remoteKey.value) return;
+      remoteRows.value = result.items;
+      remoteTotal.value = result.total;
+      remoteTruncated.value = result.truncated;
+      searchedKey.value = key;
+    } catch (e: any) {
+      if (generation !== searchGeneration) return;
+      remoteError.value = e.message;
+      if (String(e.message).includes("游标") || String(e.message).includes("快照已过期")) emit("changed");
+    } finally {
+      if (generation === searchGeneration) remoteLoading.value = false;
+    }
+  }, 250);
+}, { immediate: true });
+onBeforeUnmount(() => { emit("dirty", false); searchGeneration++; if (searchTimer) clearTimeout(searchTimer); });
 const visible = computed(() =>
-  props.files.filter(
+  remoteActive.value && searchedKey.value === remoteKey.value ? remoteRows.value : props.files.filter(
     (f) =>
       (f.path + " " + (f.display_path || ""))
         .toLowerCase()
@@ -130,9 +175,6 @@ const visible = computed(() =>
       matchesFileScope(f, category.value),
   ),
 );
-const category = ref(""),
-  physical = ref(false),
-  collapsed = ref(new Set<string>());
 let initialScopeSelected = false;
 watch(() => props.files, (items) => {
   if (!initialScopeSelected && items.length) {
@@ -186,7 +228,7 @@ const overall = computed(
     props.files.filter((f) => f.report_type === "overall").at(-1),
 );
 function tabName(path: string) {
-  const f = props.files.find((f) => f.path === path);
+  const f = visible.value.find((entry) => entry.path === path) || props.files.find((entry) => entry.path === path);
   if (f?.report_type === "stage") {
     const parts = f.display_path!.split("/");
     return parts.at(-2) + " · " + parts.at(-1);
@@ -260,7 +302,7 @@ async function copyPath(path: string, absolute = false) {
   menu.value = null;
 }
 async function open(path: string) {
-  const entry = props.files.find((item) => item.path === path);
+  const entry = visible.value.find((item) => item.path === path) || props.files.find((item) => item.path === path);
   if (entry && !matchesFileScope(entry, category.value)) category.value = entry.category || "";
   if (/\.png$/i.test(path) || (entry?.download && path.toLowerCase().endsWith(".svg"))) {
     if (!tabs.value.some((tab) => tab.path === path))
@@ -502,7 +544,12 @@ defineExpose({ open });
         当前显示 {{ visible.length }} 项 · 已载入 {{ files.length }} / {{ totalFiles ?? files.length }} 项<br />
         工作区文件 {{ workingFileCount }} · 已载入运行记录 {{ runFileCount }}
         <small v-if="loadingHistory">首批运行记录正在后台载入，当前工作区可先使用。</small>
-        <small v-if="truncated">还有未载入的文件；搜索仅覆盖已载入项。</small>
+        <small v-if="truncated && !remoteActive">还有未载入的文件；输入至少两个字符可搜索完整目录。</small>
+        <small v-if="remoteLoading">正在搜索完整目录…</small>
+        <small v-else-if="remoteActive && searchedKey === remoteKey">
+          全目录匹配 {{ remoteTotal }} 项{{ remoteTruncated ? '，仅显示前 200 项，请缩小关键词' : '' }}。
+        </small>
+        <small v-if="remoteError" role="alert">全目录搜索失败：{{ remoteError }}</small>
         <button v-if="truncated" class="quiet small" :disabled="loadingHistory || loadingMore" @click="emit('load-more')">
           {{ loadingMore ? '正在载入…' : '加载更多文件' }}
         </button>
