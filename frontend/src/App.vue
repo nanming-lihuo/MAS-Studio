@@ -130,6 +130,8 @@ const graph = ref<Graph>(),
   files = ref<FileEntry[]>([]),
   fileTotal = ref(0),
   fileListTruncated = ref(false),
+  filesNextCursor = ref(""),
+  filesMoreLoading = ref(false),
   filesLoadedFor = ref(""),
   filesFullFor = ref(""),
   fileWorkspaceVisited = ref(false),
@@ -479,6 +481,8 @@ async function choose(id: string) {
   filesGeneration++;
   fileTotal.value = 0;
   fileListTruncated.value = false;
+  filesNextCursor.value = "";
+  filesMoreLoading.value = false;
   runtimeMode.value = false;
   callView.value = undefined;
   selected.value = "";
@@ -561,18 +565,25 @@ async function refreshFiles(force = true) {
   if (!id) return;
   if (!force && filesFullFor.value === id) return;
   if (filesRequestId === id && filesRequestGeneration === filesGeneration && filesRequest) return filesRequest;
+  if (force) {
+    filesGeneration++;
+    filesNextCursor.value = "";
+    fileListTruncated.value = false;
+    filesMoreLoading.value = false;
+  }
   const generation = filesGeneration;
   const request = (async () => {
-    let total: number | undefined, truncated = false;
+    let total: number | undefined, nextCursor = "";
     const updated = await api<FileEntry[]>("/projects/" + id + "/files", {}, (headers) => {
       const value = headers.get("X-MAS-Files-Total");
       if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
-      truncated = headers.get("X-MAS-Files-Truncated") === "true";
+      nextCursor = headers.get("X-MAS-Files-Next") || "";
     });
     if (filesGeneration === generation && project.value?.id === id) {
       files.value = updated;
       fileTotal.value = total ?? updated.length;
-      fileListTruncated.value = truncated;
+      filesNextCursor.value = nextCursor;
+      fileListTruncated.value = Boolean(nextCursor);
       filesLoadedFor.value = id;
       filesFullFor.value = id;
     }
@@ -583,6 +594,38 @@ async function refreshFiles(force = true) {
   try { await request; }
   finally {
     if (filesRequest === request) { filesRequest = undefined; filesRequestId = ""; }
+  }
+}
+async function loadMoreFiles() {
+  const id = project.value?.id;
+  const cursor = filesNextCursor.value;
+  if (!id || !cursor || filesMoreLoading.value) return;
+  const generation = filesGeneration;
+  filesMoreLoading.value = true;
+  try {
+    let nextCursor = "";
+    let total: number | undefined;
+    const page = await api<FileEntry[]>(
+      "/projects/" + id + "/files?cursor=" + encodeURIComponent(cursor), {}, (headers) => {
+        nextCursor = headers.get("X-MAS-Files-Next") || "";
+        const value = headers.get("X-MAS-Files-Total");
+        if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
+      },
+    );
+    if (filesGeneration !== generation || project.value?.id !== id || filesNextCursor.value !== cursor) return;
+    const known = new Set(files.value.map((entry) => entry.path));
+    files.value = [...files.value, ...page.filter((entry) => !known.has(entry.path))];
+    filesNextCursor.value = nextCursor;
+    fileListTruncated.value = Boolean(nextCursor);
+    fileTotal.value = total ?? files.value.length;
+  } catch (e: any) {
+    if (filesGeneration !== generation || project.value?.id !== id) return;
+    if (String(e.message).includes("游标") || String(e.message).includes("快照已过期")) {
+      tell("文件列表已更新，正在重新载入首批文件。");
+      await refreshFiles(true);
+    } else tell(e.message);
+  } finally {
+    if (filesGeneration === generation && project.value?.id === id) filesMoreLoading.value = false;
   }
 }
 watch(() => [view.value, project.value?.id], () => {
@@ -2764,6 +2807,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               :files="files"
               :total-files="fileTotal"
               :truncated="fileListTruncated"
+              :loading-more="filesMoreLoading"
               :loading-history="filesFullFor !== project.id"
               :open-path="openPath"
               :running="active"
@@ -2771,6 +2815,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               @open-parent="parentFileVersion && navigateProject(parentFileVersion.id)"
               @notice="tell"
               @changed="refreshFiles"
+              @load-more="loadMoreFiles"
               @dirty="filesDirty = $event"
             />
           </main>

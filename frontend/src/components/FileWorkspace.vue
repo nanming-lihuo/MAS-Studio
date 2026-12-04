@@ -34,12 +34,14 @@ const props = defineProps<{
   totalFiles?: number;
   truncated?: boolean;
   loadingHistory?: boolean;
+  loadingMore?: boolean;
 }>();
 const emit = defineEmits<{
   (e: "notice", message: string): void;
   (e: "changed"): void;
   (e: "dirty", value: boolean): void;
   (e: "open-parent"): void;
+  (e: "load-more"): void;
 }>();
 const workingFileCount = computed(() => props.files.filter(({ path }) => path.startsWith("workspace/")).length);
 const runFileCount = computed(() => props.files.filter(({ path }) => path.startsWith("runs/")).length);
@@ -499,8 +501,11 @@ defineExpose({ open });
       <div class="files-count">
         当前显示 {{ visible.length }} 项 · 已载入 {{ files.length }} / {{ totalFiles ?? files.length }} 项<br />
         工作区文件 {{ workingFileCount }} · 已载入运行记录 {{ runFileCount }}
-        <small v-if="loadingHistory">完整运行记录正在后台载入，当前工作区可先使用。</small>
-        <small v-if="truncated">运行记录较多，列表已截断；当前工作区优先保留，完整记录仍在本机。</small>
+        <small v-if="loadingHistory">首批运行记录正在后台载入，当前工作区可先使用。</small>
+        <small v-if="truncated">还有未载入的文件；搜索仅覆盖已载入项。</small>
+        <button v-if="truncated" class="quiet small" :disabled="loadingHistory || loadingMore" @click="emit('load-more')">
+          {{ loadingMore ? '正在载入…' : '加载更多文件' }}
+        </button>
       </div>
       <div v-if="parentVersion !== undefined" class="files-count">
         上一基线版本的过程文档和报告保存在 v{{ parentVersion }}。

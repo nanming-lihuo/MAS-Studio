@@ -20,6 +20,8 @@ def check_file_scopes(page, url, headers):
     history = root / 'runs/legacy/artifacts/old-log.txt'
     history.parent.mkdir(parents=True)
     history.write_text('historical evidence', encoding='utf-8')
+    for index in range(1005):
+        (history.parent / f'history-{index:04d}.txt').write_text('record', encoding='utf-8')
     file_requests = []
     page.on('request', lambda request: file_requests.append(request.url)
             if request.url.split('?')[0].endswith('/files') and request.method == 'GET' else None)
@@ -34,6 +36,10 @@ def check_file_scopes(page, url, headers):
     expect(tree).to_contain_text('main.py')
     expect(tree).not_to_contain_text('old-log.txt')
     expect(page.locator('.files-count').first).to_contain_text('工作区文件 3')
+    expect(page.get_by_role('button', name='加载更多文件')).to_be_visible()
+    page.get_by_role('button', name='加载更多文件').click()
+    expect(page.locator('.files-count').first).to_contain_text('已载入 1009 / 1009 项')
+    expect(page.get_by_role('button', name='加载更多文件')).to_have_count(0)
     page.get_by_role('button', name='检查遗留临时目录', exact=True).click()
     expect(page.get_by_text('没有已登记的遗留临时目录。', exact=True)).to_be_visible()
     page.get_by_role('treeitem', name='chart.svg').click()
