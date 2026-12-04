@@ -10,11 +10,95 @@ from mas.engine import Runner
 from mas.node_session import NodeSession
 from mas.providers import ProviderFailure, Providers, json_output
 from mas.runtime_model import amend as switch_model
-from mas.resources import Resources
+from mas.resources import Resources, ResourceLimitExceeded
+from mas.budgets import amend as amend_budget
+from mas.resume import resume_run
 from mas.store import Store
 from mas.tool_runtime import ToolRuntime
 from mas.files import write_batch, file_bytes
 from test_core import build_runner, FixtureRunner
+
+
+def test_exhausted_node_tool_steps_do_not_trigger_format_retry(tmp_path):
+    class ToolBudgetRunner(FixtureRunner):
+        calls = 0
+
+        async def model(self, record, system, prompt):
+            self.calls += 1
+            raise ResourceLimitExceeded('节点工具步骤预算已用尽（max_node_steps）', 409)
+
+    store = Store(tmp_path / 'tool-budget.sqlite3')
+    runner = build_runner(store, tmp_path, ToolBudgetRunner)
+    definition = next(
+        item for item in runner.data()['graph']['nodes']
+        if item['kind'] == 'implementation'
+    )
+    record = runner.ensure_node(definition, 1)
+    asyncio.run(runner.stage(record))
+    assert runner.calls == 1
+    assert store.get(record['id'])['data']['status'] == 'budget_exhausted'
+    assert not any(event['type'] == 'output.retry' for event in store.events(runner.id))
+
+
+def test_exhausted_resource_rounds_have_an_actionable_limit(tmp_path):
+    resources = Resources()
+    resources.add('doc:fixture', 'fixture', lambda: 'evidence')
+    calls = []
+
+    async def read_again(prompt):
+        calls.append(prompt)
+        return {'read': [{'ref': 'doc:fixture'}]}
+
+    with pytest.raises(ResourceLimitExceeded, match='max_resource_rounds'):
+        asyncio.run(resources.complete(
+            read_again, 'task', lambda *_: None, rounds=0,
+        ))
+    assert len(calls) == 1
+
+
+def test_resource_round_limit_can_resume_original_run_after_budget_amendment(
+    tmp_path, monkeypatch,
+):
+    class ResumingRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record['data']['stage_id'] == 'requirements':
+                return await Runner.model(self, record, system, prompt)
+            return await super().model(record, system, prompt)
+
+    store = Store(tmp_path / 'resource-resume.sqlite3')
+    runner = build_runner(store, tmp_path, ResumingRunner)
+    runner.update(budget={**runner.data()['budget'], 'max_resource_rounds': 1})
+    responses = iter([
+        {'find': 'service'},
+        {'find': 'service'},
+        {'files': {'docs/requirements.md': '# Requirement\nAdd two numbers'},
+         'summary': 'Requirements captured',
+         'requirements': [{'id': 'REQ1', 'text': 'add', 'acceptance': '2+3=5'}]},
+    ])
+    calls = []
+
+    async def generate(self, *args, **kwargs):
+        calls.append(args[3])
+        return {'text': json.dumps(next(responses)), 'call_id': f'fixture-{len(calls)}'}
+
+    monkeypatch.setattr(Providers, 'generate', generate)
+    asyncio.run(runner.run_job())
+    assert runner.data()['status'] == 'budget_exhausted'
+    assert len(calls) == 2
+    first_node = runner.latest()['requirements']
+    assert len(first_node['data']['tool_steps']) == 1
+    assert not any(event['type'] == 'output.retry' for event in store.events(runner.id))
+    store.finish(runner.id, 'test-worker')
+    amended = amend_budget(store, runner.id, {'max_resource_rounds': 2})
+    resumed_record = resume_run(store, amended, {}, '', [])
+    assert resumed_record['id'] == runner.id
+    assert resumed_record['data']['status'] == 'queued'
+    assert store.claim('new-worker') == runner.id
+    resumed = ResumingRunner(Store(store.path), runner.id, 'new-worker')
+    asyncio.run(resumed.run_job())
+    assert resumed.data()['status'] == 'passed', resumed.data()
+    assert len(calls) == 3
+    assert resumed.latest()['requirements']['id'] == first_node['id']
 
 
 def test_older_long_tool_result_is_projected_as_readable_artifact(tmp_path):

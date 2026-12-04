@@ -16,6 +16,10 @@ from .skills import DOCUMENT_VISUAL_SKILL
 VISUAL_SKILL_REF = "skill:" + DOCUMENT_VISUAL_SKILL
 
 
+class ResourceLimitExceeded(DomainError):
+    """The configured tool-step budget is exhausted, not malformed output."""
+
+
 class Resources:
     def __init__(self):
         self.items = {}
@@ -236,6 +240,7 @@ class Resources:
         on_job_log=None,
         on_budget_notice=None,
         reserve_edit_steps=0,
+        limit_kind="resource",
         allow_unread_repair_plan=False,
         can_recover_local=None,
         session=None,
@@ -296,7 +301,8 @@ class Resources:
             '每批最多 3 项，offset 是从零开始的字符偏移；也可回复 {"find":"文件名关键词","index_offset":0} 查询索引（每页70项）。'
             '\n用 {"search":{"query":"正文关键词","scope":"可选文件名或标识片段"}} 找行号；用 {"read":[{"ref":"标识","start_line":1,"end_line":20}]} 读指定行。'
             '超过 300 行的源码不能直接从头读；先用 search 定位，再按 start_line/end_line 读局部。Python 源码也可用 read 的 outline=true 获取类与函数行号，再用 symbol="函数名或类名.方法名" 读取定义。已读片段按源码版本复用，refresh=true 可以重新读取。'
-            f"已有足够依据就提交原要求的 JSON。最多 {rounds} 次资料请求，正文预算 {char_budget} 字符。"
+            f"已有足够依据就提交原要求的 JSON。最多 {rounds} 次"
+            f"{'工具操作' if limit_kind == 'node' else '资料请求'}，正文预算 {char_budget} 字符。"
             '必要资料缺失时，最终 JSON 中注明 "required_unread":["资料及缺失原因"]。'
         )
         pending = None
@@ -360,7 +366,11 @@ class Resources:
             closing_notice = ""
             reserved_for_edit = 0 < rounds - step <= reserve_edit_steps
             if step >= rounds:
-                closing_notice = "已达到本次资料请求上限，现在提交最终结果。必要资料未取得时说明缺项。"
+                closing_notice = (
+                    "已达到本次工具操作上限，禁止再请求工具。已有草稿可用 use_checkpoint=true、files={} 提交；必要资料未取得时说明缺项。"
+                    if limit_kind == "node" else
+                    "已达到本次资料请求上限，现在提交最终结果。必要资料未取得时说明缺项。"
+                )
             elif reserved_for_edit:
                 closing_notice = "余下的工具步骤用于保存草稿或执行自检。请使用已读证据完成修改；确实缺少依据时说明缺项。"
             elif step == rounds - 1:
@@ -473,7 +483,12 @@ class Resources:
                     )
                 return result
             if step >= rounds and not (step == rounds and automatic_pages):
-                raise DomainError("节点已达到资料读取上限，未提交阶段结果", 409)
+                raise ResourceLimitExceeded(
+                    "节点工具步骤预算已用尽（max_node_steps），草稿和调用记录已保留；请调整运行预算后继续"
+                    if limit_kind == "node" else
+                    "节点资料请求预算已用尽（max_resource_rounds），调用记录已保留；请调整运行预算后继续",
+                    409,
+                )
             if on_web_search and "web_search" in result:
                 result = {"web_search": result["web_search"]}
             if on_clarify and "clarify" in result:
