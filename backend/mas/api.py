@@ -2141,6 +2141,17 @@ async def transcribe_document_page(id: str, document_id: str, page: int):
     }
 
 
+@app.get("/api/projects/{id}/files/search")
+def search_files(id: str, cursor: str, q: str, category: str = ""):
+    from . import file_pages
+    project(id)
+    if not 2 <= len(q.strip()) <= 200:
+        raise DomainError("请提供 2 至 200 个字符的文件名关键词")
+    if category not in {"", "workspace", "reports", "code", "documents", "tests", "history"}:
+        raise DomainError("文件分类无效")
+    return file_pages.search(id, cursor, q.strip(), category)
+
+
 @app.get("/api/projects/{id}/files")
 def files(id: str, response: Response, scope: str = "all", cursor: str = ""):
     from . import file_pages

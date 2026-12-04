@@ -36,6 +36,14 @@ def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
     assert total >= 3002
     assert response.headers['X-MAS-Files-Truncated'] == 'true'
     cursor = response.headers['X-MAS-Files-Next']
+    found = client.get(f'/api/projects/{project["id"]}/files/search', params={
+        'cursor': cursor, 'q': '3000.txt',
+    }).raise_for_status().json()
+    assert found['total'] == 1 and not found['truncated']
+    assert found['items'][0]['path'] == 'runs/old/artifacts/3000.txt'
+    assert client.get(f'/api/projects/{project["id"]}/files/search', params={
+        'cursor': cursor, 'q': 'x',
+    }).status_code == 422
     late = history / 'late.txt'
     late.write_text('created after the listing snapshot', encoding='utf-8')
     while cursor:
@@ -51,6 +59,9 @@ def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
     }).raise_for_status().json()
     assert client.get(f'/api/projects/{other["id"]}/files', params={
         'cursor': response.headers['X-MAS-Files-Next'],
+    }).status_code == 409
+    assert client.get(f'/api/projects/{other["id"]}/files/search', params={
+        'cursor': response.headers['X-MAS-Files-Next'], 'q': '3000.txt',
     }).status_code == 409
 
 

@@ -2807,6 +2807,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               :files="files"
               :total-files="fileTotal"
               :truncated="fileListTruncated"
+              :search-cursor="filesNextCursor"
               :loading-more="filesMoreLoading"
               :loading-history="filesFullFor !== project.id"
               :open-path="openPath"
