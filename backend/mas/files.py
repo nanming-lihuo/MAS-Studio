@@ -93,23 +93,31 @@ def file_entries(root, *, include_images=False, omit_root_dirs=()):
         return {name: entry["size"] for name, entry in frozen[1].items()}
     extensions = TEXT_EXTS | IMAGE_EXTS if include_images else TEXT_EXTS
     result = {}
-    for base, directories, names in os.walk(root):
-        folder = Path(base)
-        excluded = IGNORE.union(omit_root_dirs) if folder == root else IGNORE
-        directories[:] = [
-            name for name in directories
-            if name not in excluded and not name.startswith(".")
-        ]
-        for name in names:
-            if name.startswith(".") or Path(name).suffix.lower() not in extensions:
+
+    def walk(folder, prefix, top=False):
+        try:
+            with os.scandir(folder) as scan:
+                entries = list(scan)
+        except OSError:
+            return
+        excluded = IGNORE.union(omit_root_dirs) if top else IGNORE
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
                 continue
-            path = folder / name
             try:
-                details = path.stat()
+                if entry.is_dir():
+                    # Match os.walk(followlinks=False) for directory links.
+                    if name not in excluded and not entry.is_symlink():
+                        walk(entry.path, prefix + name + "/")
+                elif Path(name).suffix.lower() in extensions:
+                    details = entry.stat()
+                    if stat.S_ISREG(details.st_mode):
+                        result[prefix + name] = details.st_size
             except OSError:
                 continue
-            if stat.S_ISREG(details.st_mode):
-                result[path.relative_to(root).as_posix()] = details.st_size
+
+    walk(root, "", True)
     return dict(sorted(result.items()))
 
 
