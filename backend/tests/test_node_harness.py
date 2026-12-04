@@ -94,7 +94,7 @@ def test_assistant_compaction_covers_every_trimmed_message(
     scope = "conversation-scope"
     messages = [
         store.create(
-            "chat", {"role": "user", "content": f"decision {i}: " + "x" * 6000},
+            "chat", {"role": "user", "content": f"decision {i}: " + "约束" * 3000},
             project_id=scope,
         )
         for i in range(18)
@@ -108,14 +108,20 @@ def test_assistant_compaction_covers_every_trimmed_message(
         "budget": {"output_tokens": 2048},
     }
     assistant.id = "summary-failure-job"
+    summary_requests = []
 
     async def invalid_summary(prompt, **kwargs):
+        summary_requests.append((prompt, kwargs))
         return {"summary": "Earlier decisions are saved."} if valid_summary else {}
 
     assistant.model = invalid_summary
     if valid_summary:
         result = asyncio.run(assistant.compact_conversation(history))
-        assert result["earlier_conversation_summary"] == "Earlier decisions are saved."
+        assert result["earlier_conversation_summary"].startswith(
+            "Earlier decisions are saved."
+        )
+        assert "摘要未核对截取部分之外的内容" in result["earlier_conversation_summary"]
+        assert store.list("conversation_compaction", project_id=scope)[0]["data"]["partial_history"]
         assert result["omitted_conversation_messages"] == 0
         assert result["conversation"][0]["message_id"] in {
             item["id"] for item in messages[14:]
@@ -123,6 +129,11 @@ def test_assistant_compaction_covers_every_trimmed_message(
     else:
         with pytest.raises(DomainError, match="较早对话仍有未覆盖的消息"):
             asyncio.run(assistant.compact_conversation(history))
+    assert len(summary_requests) == 1
+    prompt, options = summary_requests[0]
+    assert options["output_limit"] <= 2048
+    assert compaction.estimate(prompt) + options["output_limit"] + 256 <= 16384
+    assert '"truncated": true' in prompt
     assert store.get(messages[0]["id"])["data"]["content"].startswith("decision 0:")
 
 
