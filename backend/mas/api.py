@@ -2142,11 +2142,21 @@ async def transcribe_document_page(id: str, document_id: str, page: int):
 
 
 @app.get("/api/projects/{id}/files")
-def files(id: str, response: Response, scope: str = "all"):
+def files(id: str, response: Response, scope: str = "all", cursor: str = ""):
+    from . import file_pages
     p = project(id)
     root = root_for(p)
     if scope not in {"all", "workspace"}:
         raise DomainError("文件列表范围无效")
+    if cursor:
+        if scope != 'all':
+            raise DomainError('工作区列表不接受历史游标', 409)
+        page, total, next_cursor = file_pages.next_page(id, cursor)
+        response.headers['X-MAS-Files-Total'] = str(total)
+        response.headers['X-MAS-Files-Truncated'] = str(next_cursor is not None).lower()
+        if next_cursor:
+            response.headers['X-MAS-Files-Next'] = next_cursor
+        return page
     if scope == "workspace":
         workspace = root / "workspace"
         describe = navigation(store, p)
@@ -2199,9 +2209,12 @@ def files(id: str, response: Response, scope: str = "all"):
     items.sort(key=lambda item: (not item['path'].startswith('workspace/'),
                                 item.get('report_type') != 'index',
                                 item['path'] not in delivery_paths, item['path']))
-    response.headers['X-MAS-Files-Total'] = str(len(items))
-    response.headers['X-MAS-Files-Truncated'] = str(len(items) > 3000).lower()
-    return items[:3000]
+    page, total, next_cursor = file_pages.first(id, items)
+    response.headers['X-MAS-Files-Total'] = str(total)
+    response.headers['X-MAS-Files-Truncated'] = str(next_cursor is not None).lower()
+    if next_cursor:
+        response.headers['X-MAS-Files-Next'] = next_cursor
+    return page
 
 
 @app.get("/api/projects/{id}/file")

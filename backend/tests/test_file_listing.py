@@ -29,11 +29,29 @@ def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
     assert quick.headers['X-MAS-Files-Truncated'] == 'false'
     response = client.get(f'/api/projects/{project["id"]}/files').raise_for_status()
     rows = response.json()
-    assert len(rows) == 3000
+    assert len(rows) == 1000
     assert rows[0]['path'] == 'workspace/main.py' and rows[0]['editable']
     assert any(row['path'] == deliverable.relative_to(root).as_posix() for row in rows[:5])
-    assert int(response.headers['X-MAS-Files-Total']) >= 3002
+    total = int(response.headers['X-MAS-Files-Total'])
+    assert total >= 3002
     assert response.headers['X-MAS-Files-Truncated'] == 'true'
+    cursor = response.headers['X-MAS-Files-Next']
+    late = history / 'late.txt'
+    late.write_text('created after the listing snapshot', encoding='utf-8')
+    while cursor:
+        page = client.get(f'/api/projects/{project["id"]}/files', params={'cursor': cursor}).raise_for_status()
+        assert int(page.headers['X-MAS-Files-Total']) == total
+        rows.extend(page.json())
+        cursor = page.headers.get('X-MAS-Files-Next', '')
+    assert len(rows) == total == len({item['path'] for item in rows})
+    assert late.relative_to(root).as_posix() not in {item['path'] for item in rows}
+    assert int(client.get(f'/api/projects/{project["id"]}/files').headers['X-MAS-Files-Total']) == total + 1
+    other = client.post('/api/projects', json={
+        'name': 'other listing', 'task': 'Inspect another project listing', 'provider_id': 'fixture',
+    }).raise_for_status().json()
+    assert client.get(f'/api/projects/{other["id"]}/files', params={
+        'cursor': response.headers['X-MAS-Files-Next'],
+    }).status_code == 409
 
 
 def test_archived_svg_can_be_previewed_without_changing_download(client):
