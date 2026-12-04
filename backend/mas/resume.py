@@ -9,9 +9,22 @@ from .store import now
 ACTIVE = {'queued', 'running', 'paused'}
 RETRYABLE = {'failed', 'interrupted', 'waiting_provider', 'environment_required',
              'budget_exhausted', 'needs_input'}
+UNKNOWN_TOOL_WAIT = '需要用户确认：有副作用的工具结果仍未知'
 
 
-def resume_run(store, original, updates, instruction, retry_steps):
+def retry_only_unknown_waiters(nodes, retry_steps):
+    """A checked tool retry may replace text only for its own blocked nodes."""
+    waiting = [node for node in nodes if node['data'].get('status') == 'needs_input'
+               and not node['data'].get('member_of')]
+    return bool(waiting) and all(
+        not node['data'].get('decision_request')
+        and str(node['data'].get('error') or '').startswith(UNKNOWN_TOOL_WAIT)
+        and (node['data'].get('interrupted_tool_step') or {}).get('id') in retry_steps
+        for node in waiting
+    )
+
+
+def resume_run(store, original, updates, instruction, retry_steps, *, retry_only=False):
     run_id = original['id']
     with store.connect(transaction=True) as db:
         row = db.execute("SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)).fetchone()
@@ -45,6 +58,8 @@ def resume_run(store, original, updates, instruction, retry_steps):
             and (node['data'].get('decision_request') or {}).get('id') for node in nodes
         ):
             raise DomainError('请在运行界面分别答复有编号的节点问题', 409)
+        if retry_only and not retry_only_unknown_waiters(nodes, retry_steps):
+            raise DomainError('待确认事项已变化，请刷新并补充答复', 409)
         interrupted = {(node['data'].get('interrupted_tool_step') or {}).get('id'): node['id'] for node in nodes}
         if set(retry_steps) - interrupted.keys():
             raise DomainError('部分工具记录已变化，请刷新', 409)

@@ -1225,8 +1225,18 @@ async def control(id: str, body: dict):
                     store, body["attachment_ids"], scope_for(store, run["project_id"])
                 )
             ]
+        from .resume import retry_only_unknown_waiters, resume_run
+
+        retry_only = (
+            needs_resume_instruction(run["data"])
+            and not (instruction or reply_files)
+            and bool(retry_steps)
+        )
         if needs_resume_instruction(run["data"]) and not (instruction or reply_files):
-            raise DomainError("请先补充答复或附件，再继续运行", 409)
+            if not retry_only or not retry_only_unknown_waiters(
+                list(store.iter_all("node", parent_id=id)), retry_steps
+            ):
+                raise DomainError("请先补充答复或附件，再继续运行", 409)
         if retry_steps:
             if run["data"]["status"] in ACTIVE:
                 raise DomainError("请在运行停止后核对工具结果", 409)
@@ -1273,9 +1283,9 @@ async def control(id: str, body: dict):
                             ),
                         },
                     ]
-        from .resume import resume_run
-
-        result = resume_run(store, run, updates, instruction, retry_steps)
+        result = resume_run(
+            store, run, updates, instruction, retry_steps, retry_only=retry_only
+        )
         startup_worker()
         return result
     raise DomainError("不支持的控制动作")

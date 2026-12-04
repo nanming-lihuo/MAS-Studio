@@ -376,6 +376,15 @@ const unknownTools = computed(() => (run.value?.nodes ?? []).flatMap((node) => {
   const step = node.data.interrupted_tool_step;
   return step?.id && (step.effects ?? step.operations)?.length ? [{ id: step.id as string, title: node.data.definition?.title ?? node.id, actions: (step.effects ?? step.operations).join("、") }] : [];
 }));
+const retryOnlyUnknownWaiters = computed(() => {
+  if (currentStatus.value !== "needs_input" || !retryToolSteps.value.length) return false;
+  const waiting = (run.value?.nodes ?? []).filter((node) => node.data.status === "needs_input" && !node.data.member_of);
+  return waiting.length > 0 && waiting.every((node) =>
+    !node.data.decision_request &&
+    String(node.data.error ?? "").startsWith("需要用户确认：有副作用的工具结果仍未知") &&
+    retryToolSteps.value.includes(node.data.interrupted_tool_step?.id),
+  );
+});
 watch(() => run.value?.run.id, () => {
   instruction.value = "";
   decisionReplies.value = {};
@@ -4231,10 +4240,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         ><button
           v-if="modal === 'resume'"
           :class="{ primary: !run?.test_correction_targets?.length }"
-          :disabled="!!busy || uploadingReply || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim() && !legacyReplyFiles.length))"
+          :disabled="!!busy || uploadingReply || (awaitingInput && (numberedDecisions.length ? !Object.keys(submittedReplies).length : !instruction.trim() && !legacyReplyFiles.length && !retryOnlyUnknownWaiters))"
           @click="control('resume')"
         >
-          {{ awaitingInput ? "提交答复" : run?.test_correction_targets?.length ? "按原流程继续" : "继续运行" }}</button
+          {{ awaitingInput ? (retryOnlyUnknownWaiters && !instruction.trim() && !legacyReplyFiles.length ? "确认工具重试并继续" : "提交答复") : run?.test_correction_targets?.length ? "按原流程继续" : "继续运行" }}</button
         ><button
           v-if="modal === 'purge-run'"
           class="danger"
