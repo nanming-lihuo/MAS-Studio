@@ -3471,7 +3471,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               <input v-model.number="budgetDraft.max_node_steps" type="number" min="2" max="60" />
             </label>
             <label>资料读取轮次
-              <input v-model.number="budgetDraft.max_resource_rounds" type="number" min="1" max="12" />
+              <input v-model.number="budgetDraft.max_resource_rounds" type="number" min="1" max="60" />
             </label>
             <label v-if="budgetDraft.delivery_max_seconds !== undefined">实验总时长（秒）
               <input v-model.number="budgetDraft.delivery_max_seconds" type="number" min="1" max="604800" />

@@ -59,7 +59,7 @@ from . import (
     workspaces,
 )
 from .catalog import current_reviews, run_evidence, write_report_index
-from .resources import Resources, VISUAL_SKILL_REF
+from .resources import Resources, ResourceLimitExceeded, VISUAL_SKILL_REF
 from .tool_runtime import ToolRuntime, recover as recover_tool
 from .skills import DOCUMENT_VISUAL_SKILL, catalog as skill_catalog, for_node
 
@@ -1739,6 +1739,7 @@ class Runner:
                 on_job_log=job_log if jobs else None,
                 on_budget_notice=set_budget_notice,
                 reserve_edit_steps=2 if draft and draft.files and definition.get("fresh_rework_context") else 0,
+                limit_kind="node" if draft else "resource",
                 allow_unread_repair_plan=replan,
                 on_web_search=(lookup_public if web_permission != "deny" else None),
                 on_clarify=clarify_upstream if definition.get('depends_on') and not replan else None,
@@ -2388,6 +2389,7 @@ class Runner:
                             raise
                         if (
                             isinstance(e, NodeIncomplete)
+                            or isinstance(e, ResourceLimitExceeded)
                             or format_retry_used
                             or response_attempt == response_attempts - 1
                             or "需要用户确认" in str(e)

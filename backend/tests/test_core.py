@@ -65,14 +65,20 @@ def test_atomic_budget_reservations(store):
 
 def test_running_tool_budget_can_increase_past_the_project_default_cap(store):
     run = store.create("run", {
-        "budget": {"max_node_steps": 30, "max_calls": 60, "max_tokens": 300000},
+        "budget": {"max_node_steps": 30, "max_resource_rounds": 12,
+                   "max_calls": 60, "max_tokens": 300000},
         "calls_reserved": 4, "tokens_charged": 12000,
     })
-    updated = amend(store, run["id"], {"max_node_steps": 38})["data"]
+    updated = amend(store, run["id"], {
+        "max_node_steps": 38, "max_resource_rounds": 13,
+    })["data"]
     assert updated["budget"]["max_node_steps"] == 38
+    assert updated["budget"]["max_resource_rounds"] == 13
     assert (updated["calls_reserved"], updated["tokens_charged"]) == (4, 12000)
     with pytest.raises(DomainError):
         amend(store, run["id"], {"max_node_steps": 61})
+    with pytest.raises(DomainError):
+        amend(store, run["id"], {"max_resource_rounds": 61})
 
 
 def test_graph_contracts_and_semantic_approval():

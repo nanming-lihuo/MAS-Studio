@@ -21,7 +21,7 @@ def amend(store, id, values):
             ("max_tokens", 50000000),
             ("max_rounds", 20),
             ("max_node_steps", 60),
-            ("max_resource_rounds", 12),
+            ("max_resource_rounds", 60),
         ]:
             if key in values:
                 value = values[key]
