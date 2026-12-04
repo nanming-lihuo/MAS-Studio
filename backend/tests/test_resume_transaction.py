@@ -119,6 +119,55 @@ def test_question_added_after_preflight_cannot_be_bypassed(tmp_path):
     assert store.get(run['id']) == run and store.get(node['id']) == before
 
 
+def test_checked_unknown_tool_retry_needs_no_extra_text_but_cannot_skip_other_questions(
+    client, monkeypatch,
+):
+    monkeypatch.setattr(module, 'startup_worker', lambda: None)
+    project = module.store.create('project', {'name': 'Fixture'})
+    run = module.store.create('run', {'status': 'needs_input'}, project_id=project['id'])
+    step = {'id': 'uncertain-run', 'effects': ['draft:run'], 'status': 'unknown'}
+    node = module.store.create('node', {
+        'status': 'needs_input',
+        'error': '需要用户确认：有副作用的工具结果仍未知，请核对日志后明确允许重试，不能直接交付',
+        'interrupted_tool_step': step,
+    }, parent_id=run['id'])
+    route = f'/api/runs/{run["id"]}/control'
+    other = module.store.create('node', {
+        'status': 'needs_input', 'error': '需要用户决定验收方案',
+    }, parent_id=run['id'])
+    blocked = client.post(route, json={
+        'action': 'resume', 'retry_unknown_tools': [step['id']],
+    })
+    assert blocked.status_code == 409
+    assert module.store.get(node['id'])['data']['interrupted_tool_step'] == step
+    module.store.patch(other['id'], {'status': 'completed'})
+    resumed = client.post(route, json={
+        'action': 'resume', 'retry_unknown_tools': [step['id']],
+    })
+    resumed.raise_for_status()
+    assert resumed.json()['data']['status'] == 'queued'
+    assert module.store.get(node['id'])['data']['interrupted_tool_step'] is None
+    assert any(event['type'] == 'node.tool_retry_authorized'
+               for event in module.store.events(run['id']))
+
+
+def test_retry_only_rechecks_waiting_nodes_inside_resume_transaction(tmp_path):
+    store = Store(tmp_path / 'retry-only.sqlite3')
+    run = store.create('run', {'status': 'needs_input'}, project_id='p')
+    store.create('node', {
+        'status': 'needs_input',
+        'error': '需要用户确认：有副作用的工具结果仍未知，请核对日志后明确允许重试',
+        'interrupted_tool_step': {'id': 'checked-tool', 'effects': ['draft:run']},
+    }, parent_id=run['id'])
+    added = store.create('node', {
+        'status': 'needs_input', 'error': '还有独立的待确认问题',
+    }, parent_id=run['id'])
+    with pytest.raises(DomainError, match='待确认事项已变化'):
+        resume_run(store, run, {}, '', ['checked-tool'], retry_only=True)
+    assert store.get(run['id']) == run
+    assert store.get(added['id'])['data']['status'] == 'needs_input'
+
+
 def test_concurrent_resume_only_commits_one_queue_transition(tmp_path):
     store = Store(tmp_path / 'concurrent.sqlite3', pool_size=2)
     run, node = stopped(store)
