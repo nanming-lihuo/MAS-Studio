@@ -772,19 +772,36 @@ class Assistant:
         start, saved = max(candidates, key=lambda pair: pair[0], default=(0, {}))
         summary = saved.get("summary", "")
         if cutoff > start and ids[cutoff - 1]:
-            excerpt_limit = min(5000, 32000 // (cutoff - start))
-            older = [
-                {
-                    "role": item.get("role"),
-                    "message_id": item.get("message_id"),
-                    "content": item.get("content", "")[:excerpt_limit],
-                }
-                for item in history[start:cutoff]
-            ]
+            summary_output = min(2048, max(512, context_limit // 8))
+            summary_input = context_limit - summary_output - 256
+            excerpt_limit = min(5000, max(1, 32000 // (cutoff - start)))
+
+            def excerpts(limit):
+                return [
+                    {
+                        "role": item.get("role"),
+                        "message_id": item.get("message_id"),
+                        "content": item.get("content", "")[:limit],
+                        "original_chars": len(item.get("content", "")),
+                        "truncated": len(item.get("content", "")) > limit,
+                    }
+                    for item in history[start:cutoff]
+                ]
+
+            older = excerpts(excerpt_limit)
+            while (excerpt_limit > 64 and compaction.estimate(
+                compaction.summary_prompt(older, summary)
+            ) > summary_input):
+                excerpt_limit = max(64, excerpt_limit // 2)
+                older = excerpts(excerpt_limit)
+            if compaction.estimate(compaction.summary_prompt(older, summary)) > summary_input:
+                raise DomainError(
+                    "历史摘要输入超过模型上下文窗口，原始记录已保留；本次未继续规划", 409
+                )
             try:
                 result = await compaction.summarize(
                     lambda prompt: self.model(
-                        prompt, use_attachments=False, output_limit=16384
+                        prompt, use_attachments=False, output_limit=summary_output
                     ),
                     older,
                     summary,
@@ -793,12 +810,21 @@ class Assistant:
                 result = None
             if result:
                 summary = redact(result, self.providers.secrets())
+                partial_history = bool(
+                    saved.get("partial_history") or any(item["truncated"] for item in older)
+                )
+                if partial_history:
+                    summary = summary.rstrip() + (
+                        "\n[历史资料包含截取片段；摘要未核对截取部分之外的内容，"
+                        "原始聊天记录已保留。]"
+                    )
                 start = cutoff
                 checkpoint = self.store.create(
                     "conversation_compaction",
                     {
                         "through": ids[start - 1],
                         "summary": summary,
+                        "partial_history": partial_history,
                         "sources": list(
                             dict.fromkeys([*saved.get("sources", []), *ids[:start]])
                         ),
