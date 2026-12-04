@@ -736,6 +736,71 @@ def test_history_is_forwarded_through_retry_and_fallback(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('specific_rejection', [True, False])
+def test_reasoning_parameter_downgrades_only_after_explicit_gateway_rejection(
+    tmp_path, specific_rejection,
+):
+    async def scenario():
+        received = []
+
+        async def handle(request):
+            body = await request.json()
+            received.append(body)
+            if 'reasoning_effort' in body:
+                message = ('Unsupported parameter: reasoning_effort' if specific_rejection
+                           else 'Invalid request body')
+                return web.json_response({'error': {'message': message}}, status=400)
+            return web.json_response({
+                'choices': [{'message': {'content': '{"ok":true}'}, 'finish_reason': 'stop'}],
+                'usage': {'total_tokens': 12},
+            })
+
+        app = web.Application()
+        app.router.add_post('/{tail:.*}', handle)
+        server = web.AppRunner(app)
+        await server.setup()
+        site = web.TCPSite(server, '127.0.0.1', 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        store = Store(tmp_path / 'reasoning.sqlite3')
+        providers = Providers(store)
+        providers.save('fixture', {
+            'name': 'fixture', 'base_url': f'http://127.0.0.1:{port}',
+            'protocol': 'chat', 'model': 'fixture-model', 'api_key': 'private-test-secret',
+            'enabled': True, 'stream': False,
+        })
+        run = store.create('run', {'budget': {'max_calls': 3, 'max_tokens': 30000}})
+        try:
+            if specific_rejection:
+                result = await providers.generate(
+                    'fixture', None, 'system', 'task', run_id=run['id'],
+                    reasoning_effort='medium', max_output=128, allow_fallback=False,
+                )
+                assert json.loads(result['text']) == {'ok': True}
+                assert len(received) == 2
+                assert received[0]['reasoning_effort'] == 'medium'
+                assert 'reasoning_effort' not in received[1]
+                calls = store.list('call', parent_id=run['id'])
+                assert {item['data']['status'] for item in calls} == {'failed', 'completed'}
+                assert any(item['data'].get('error_category') == 'unsupported_reasoning'
+                           for item in calls)
+                assert any(event['type'] == 'provider.reasoning_downgraded'
+                           for event in store.events(run['id']))
+            else:
+                with pytest.raises(ProviderFailure, match='HTTP 400'):
+                    await providers.generate(
+                        'fixture', None, 'system', 'task', run_id=run['id'],
+                        reasoning_effort='medium', max_output=128, allow_fallback=False,
+                    )
+                assert len(received) == 1
+                assert not any(event['type'] == 'provider.reasoning_downgraded'
+                               for event in store.events(run['id']))
+        finally:
+            await server.cleanup()
+
+    asyncio.run(scenario())
+
+
 def test_interrupted_provider_call_retains_visible_partial_output_and_reservation(
     tmp_path,
 ):
