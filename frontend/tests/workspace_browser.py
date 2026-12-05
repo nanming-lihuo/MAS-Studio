@@ -227,6 +227,10 @@ def run_browser(url, storage):
         }
         config = page.request.get(url + "/api/bootstrap").json()
         headers = {"Origin": url, "X-CSRF-Token": config["csrf"]}
+        page.get_by_title("设置", exact=True).click()
+        page.get_by_role('button', name='检查演示文稿工具').click()
+        expect(page.get_by_text('平台后端 python-pptx：', exact=False)).to_be_visible()
+        expect(page.get_by_text('软件存在不代表 PPTX 已制作或逐页渲染成功', exact=False)).to_be_visible()
         ids = []
         for name in ("工作区甲", "工作区乙"):
             response = page.request.post(
@@ -240,12 +244,201 @@ def run_browser(url, storage):
             )
             assert response.ok, response.text()
             ids.append(response.json()["id"])
+        source = page.request.post(
+            url + f"/api/projects/{ids[0]}/documents/text", headers=headers,
+            data={"name": "知识来源.md", "text": "可核对的来源"},
+        )
+        assert source.ok, source.text()
+        other_source = page.request.post(
+            url + f'/api/projects/{ids[1]}/documents/text', headers=headers,
+            data={'name': '另一项目资料.md', 'text': '不得跨项目选择'},
+        )
+        assert other_source.ok, other_source.text()
         page.reload()
-        page.get_by_title("设置", exact=True).click()
+        expect(page.get_by_role("heading", level=1)).to_be_visible()
         page.get_by_role("button", name="工作区乙", exact=False).click()
         expect(page.get_by_role("heading", name="工作区乙")).to_be_visible()
         page.get_by_role("button", name="工作区甲", exact=False).click()
         expect(page.get_by_role("heading", name="工作区甲")).to_be_visible()
+        page.get_by_role("button", name="项目知识", exact=True).click()
+        panel = page.locator(".knowledge-panel")
+        expect(panel.get_by_text("暂无运行观察。", exact=False)).to_be_visible()
+        expect(panel.get_by_role("button", name="保存候选")).to_have_count(0)
+        legacy = page.request.post(
+            url + f"/api/projects/{ids[0]}/knowledge", headers=headers,
+            data={"document_id": source.json()["id"], "text": "隔离浏览器历史候选"},
+        )
+        assert legacy.ok, legacy.text()
+        store = Store(Path(storage) / "studio.sqlite3")
+        run = store.create("run", {"status": "needs_input", "delivery_check": {
+            "passed": False, "code_version": "fixture-v1"}}, project_id=ids[0])
+        node = store.create("node", {"status": "completed", "attempt": 2,
+            "code_version": "fixture-v1", "test_result": {"passed": True}},
+            project_id=ids[0], parent_id=run["id"])
+        for _ in range(20):
+            store.create("node", {"status": "failed"}, project_id=ids[0], parent_id=run["id"])
+        panel.get_by_role("button", name="刷新观察").click()
+        expect(panel.get_by_role("button", name="加载更多观察")).to_be_visible()
+        panel.get_by_role("button", name="加载更多观察").click()
+        expect(panel.get_by_text("节点 ID：" + node["id"], exact=False)).to_be_visible()
+        expect(panel.get_by_text("运行 ID：" + run["id"], exact=False).first).to_be_visible()
+        expect(panel.get_by_text("测试结果：通过；代码版本：fixture-v1；结果尝试：未知")).to_be_visible()
+        expect(panel.get_by_text("交付检查：未通过；代码版本：fixture-v1")).to_be_visible()
+        expect(panel.get_by_text("未独立核验，不自动复用").first).to_be_visible()
+        expect(panel.get_by_text("当前状态：completed")).to_be_visible()
+        observation = panel.locator('article').filter(has_text='节点 ID：' + node['id'])
+        observation.get_by_text('保存为候选', exact=True).click()
+        draft = observation.get_by_label('候选文本')
+        assert node['id'] in draft.input_value() and '当前尝试：2' in draft.input_value()
+        assert '测试结果：通过' in draft.input_value() and '结果尝试：未知' in draft.input_value()
+        draft.fill('观察到测试通过，可进一步核查。')
+        observation.get_by_role('button', name='保存候选').click()
+        candidates = panel.get_by_role('region', name='观察候选')
+        candidate = candidates.locator('article').filter(has_text='观察到测试通过，可进一步核查。')
+        expect(candidate.get_by_text('来源版本有效', exact=False)).to_be_visible()
+        uploaded = page.request.post(
+            url + f'/api/projects/{ids[0]}/documents', headers=headers,
+            multipart={'file': {'name': '上传资料.txt', 'mimeType': 'text/plain', 'buffer': b'uploaded'}},
+        )
+        assert uploaded.ok, uploaded.text()
+        candidate.get_by_text('核验记录', exact=True).click()
+        expect(candidate.get_by_text('系统只检查候选、来源和资料的绑定', exact=False)).to_be_visible()
+        evidence = candidate.get_by_label('依据资料')
+        expect(evidence.locator('option')).to_have_count(2)
+        expect(evidence.locator('option').filter(has_text='另一项目资料')).to_have_count(0)
+        evidence.select_option(source.json()['id'])
+        candidate.get_by_label('适用范围').fill('本次测试范围')
+        candidate.get_by_label('核验说明').fill('人工核对记录')
+        candidate.get_by_role('button', name='保存核验记录').click()
+        expect(candidate.get_by_text('绑定当前', exact=False)).to_be_visible()
+        saved_id = page.request.get(url + f'/api/projects/{ids[0]}/knowledge/observation-candidates').json()['items'][0]['id']
+        review_url = url + f'/api/projects/{ids[0]}/knowledge/observation-candidates/{saved_id}/reviews'
+        for index in range(10):
+            result = page.request.post(review_url, headers=headers, data={
+                'candidate_version': 1, 'evidence_id': source.json()['id'],
+                'evidence_version': source.json()['version'], 'scope': f'分页范围 {index}', 'note': '人工记录',
+            })
+            assert result.ok, result.text()
+        candidate.get_by_role('button', name='刷新核验历史').click()
+        candidate.get_by_role('button', name='加载更多核验记录').click()
+        expect(candidate.get_by_text('本次测试范围', exact=False)).to_be_visible()
+        candidate.get_by_role('button', name='纠正', exact=True).click()
+        candidate.get_by_label('纠正文本').fill('纠正后的观察文本')
+        candidate.get_by_role('button', name='提交纠正').click()
+        candidate = candidates.locator('article').filter(has_text='纠正后的观察文本')
+        expect(candidate.get_by_text('版本 2', exact=False).first).to_be_visible()
+        expect(candidate.get_by_text('绑定失效', exact=False).first).to_be_visible()
+        saved = page.request.get(url + f'/api/projects/{ids[0]}/knowledge/observation-candidates').json()['items'][0]
+        assert saved['version'] == 2
+        external = page.request.post(
+            url + f"/api/projects/{ids[0]}/knowledge/observation-candidates/{saved['id']}/correct",
+            headers=headers, data={'version': 2, 'text': '外部更新'})
+        assert external.ok, external.text()
+        candidate.get_by_label('适用范围').fill('冲突范围')
+        candidate.get_by_label('核验说明').fill('冲突说明')
+        candidate.get_by_role('button', name='保存核验记录').click()
+        expect(panel.get_by_role('alert')).to_contain_text('刷新后')
+        candidate = candidates.locator('article').filter(has_text='外部更新')
+        expect(candidate.get_by_text('版本 3', exact=False).first).to_be_visible()
+        assert candidate.get_by_label('核验说明').input_value() == '冲突说明'
+        assert len(page.request.get(review_url).json()['items']) == 10
+        replacement = page.request.post(
+            url + f'/api/projects/{ids[0]}/documents/text', headers=headers,
+            data={'name': '知识来源.md', 'text': '更新后的依据'},
+        )
+        assert replacement.ok, replacement.text()
+        candidate.get_by_role('button', name='保存核验记录').click()
+        expect(panel.get_by_role('alert')).to_contain_text('刷新后')
+        expect(candidate.get_by_role('button', name='保存核验记录')).to_be_disabled()
+        expect(candidate.get_by_text('绑定失效', exact=False).first).to_be_visible()
+        candidate.get_by_label('依据资料').select_option(replacement.json()['id'])
+        candidates.get_by_role('button', name='刷新候选').click()
+        candidate = candidates.locator('article').filter(has_text='外部更新')
+        expect(candidate).to_be_visible()
+        candidate.get_by_text('修订历史', exact=True).click()
+        expect(candidate.get_by_text('观察到测试通过，可进一步核查。', exact=True)).to_be_visible()
+        store.patch(node['id'], {'status': 'failed'})
+        candidates.get_by_role('button', name='刷新候选').click()
+        expect(candidate.get_by_text('来源已变化或不可核查', exact=False)).to_be_visible()
+        expect(candidate.get_by_role('button', name='保存核验记录')).to_be_disabled()
+        candidate.get_by_role('button', name='刷新核验历史').click()
+        expect(candidate.get_by_text('绑定失效', exact=False).first).to_be_visible()
+        page.once('dialog', lambda dialog: dialog.accept())
+        candidate.get_by_role('button', name='撤回候选').click()
+        expect(candidate.get_by_text('已撤回', exact=False).first).to_be_visible()
+        expect(candidate.get_by_text('版本 4', exact=False).first).to_be_visible()
+        # Populate a second page through the real API, without invoking a worker.
+        from mas import knowledge
+        extra_ids = []
+        for index in range(11):
+            extra = store.create('run', {'status': 'completed'}, project_id=ids[0])
+            extra_ids.append(extra['id'])
+            knowledge.save_observation(store, ids[0], extra['id'], None, extra['version'], None, f'分页候选 {index}')
+        candidates.get_by_role('button', name='刷新候选').click()
+        expect(candidates.get_by_role('button', name='加载更多候选')).to_be_visible()
+        candidates.get_by_role('button', name='加载更多候选').click()
+        expect(candidates.locator('article')).to_have_count(12)
+        candidates.get_by_label('搜索观察候选').fill('分页候选 10')
+        candidates.get_by_role('button', name='搜索', exact=True).click()
+        expect(candidates.locator('article')).to_have_count(1)
+        expect(candidates.get_by_text('分页候选 10', exact=True).first).to_be_visible()
+        candidates.get_by_role('button', name='查看全部').click()
+        expect(candidates.get_by_role('button', name='加载更多候选')).to_be_visible()
+        candidates.get_by_role('button', name='加载更多候选').click()
+        expect(candidates.locator('article')).to_have_count(12)
+        panel.get_by_role("button", name="查看历史").click()
+        history = panel.locator(".knowledge-history")
+        expect(history.get_by_text("隔离浏览器历史候选")).to_be_visible()
+        page.once("dialog", lambda dialog: dialog.accept())
+        history.get_by_role("button", name="撤回").click()
+        expect(history.get_by_text("已撤回", exact=False)).to_be_visible()
+        assert store.get(legacy.json()["id"])["data"]["status"] == "withdrawn"
+        # Opening the details starts an asynchronous history fetch. Wait for that
+        # exact response before holding the next fetch with a route.
+        with page.expect_response(lambda response: '/observation-candidates/' + saved_id + '/reviews?' in response.url):
+            candidate.get_by_text('核验记录', exact=True).click()
+        expect(candidate.get_by_text('绑定失效', exact=False).first).to_be_visible()
+        expect(candidate.get_by_role('button', name='刷新核验历史')).to_be_enabled()
+        pending_reviews = []
+        review_pattern = f'**/projects/{ids[0]}/knowledge/observation-candidates/{saved_id}/reviews?*'
+        page.route(review_pattern, lambda route: pending_reviews.append((route, route.fetch())))
+        candidate.get_by_role('button', name='刷新核验历史').click()
+        for _ in range(100):
+            if pending_reviews:
+                break
+            page.wait_for_timeout(20)
+        assert pending_reviews
+        pending = []
+        candidate_pattern = f'**/projects/{ids[0]}/knowledge/observation-candidates?*'
+        page.route(candidate_pattern, lambda route: pending.append((route, route.fetch())))
+        candidates.get_by_role('button', name='刷新候选').click()
+        for _ in range(100):
+            if pending:
+                break
+            page.wait_for_timeout(20)
+        assert pending
+        page.get_by_role("button", name="工作区乙", exact=False).click()
+        expect(page.get_by_role("heading", name="工作区乙")).to_be_visible()
+        route, delayed = pending.pop()
+        route.fulfill(response=delayed)
+        route, delayed = pending_reviews.pop()
+        route.fulfill(response=delayed)
+        page.unroute(review_pattern)
+        page.unroute(candidate_pattern)
+        page.get_by_role("button", name="项目知识", exact=True).click()
+        expect(page.locator(".knowledge-panel").get_by_text("暂无运行观察。", exact=False)).to_be_visible()
+        expect(page.locator(".knowledge-panel").get_by_text(run["id"], exact=False)).to_have_count(0)
+        expect(page.locator('.knowledge-panel').get_by_text('分页候选', exact=False)).to_have_count(0)
+        page.get_by_role("button", name="工作区甲", exact=False).click()
+        expect(page.get_by_role("heading", name="工作区甲")).to_be_visible()
+        if os.environ.get("MAS_TEST_KNOWLEDGE_ONLY") == "1":
+            assert not errors, errors
+            browser.close()
+            return
+        # Keep observation fixtures from affecting the remaining workspace scenarios.
+        with store.connect() as db:
+            db.execute("DELETE FROM objects WHERE id=? OR parent_id=?", (run["id"], run["id"]))
+            db.executemany("DELETE FROM objects WHERE id=? OR parent_id=?", [(id, id) for id in extra_ids])
         approved = page.request.post(
             url + f"/api/projects/{ids[0]}/graph/approve", headers=headers, data={}
         )
@@ -677,7 +870,8 @@ def run_browser(url, storage):
 
 
 def main():
-    assert (ROOT / "frontend/dist/index.html").is_file(), "Run npm run build first"
+    dist = Path(os.environ.get("MAS_TEST_FRONTEND_DIST", ROOT / "frontend/dist"))
+    assert (dist / "index.html").is_file(), "Build the frontend first"
     with tempfile.TemporaryDirectory(prefix="mas-browser-") as directory:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -692,17 +886,19 @@ def main():
         os.environ["MAS_DATA_DIR"] = directory
         sys.path.insert(0, str(ROOT / "backend"))
         with (Path(directory) / "server.log").open("w+", encoding="utf-8") as log:
+            dist_override = os.environ.get("MAS_TEST_FRONTEND_DIST")
+            command = [sys.executable, "-m", "uvicorn", "mas.api:app", "--host", "127.0.0.1", "--port", str(port)]
+            if dist_override:
+                env["MAS_TEST_FRONTEND_DIST"] = dist_override
+                command = [sys.executable, "-c", (
+                    "import os; from pathlib import Path; import uvicorn; import mas.api as m; "
+                    "m.DIST=Path(os.environ['MAS_TEST_FRONTEND_DIST']); "
+                    "r=next(r for r in m.app.routes if getattr(r, 'name', None)=='assets'); "
+                    "r.app.directory=str(m.DIST/'assets'); r.app.all_directories=[str(m.DIST/'assets')]; "
+                    "uvicorn.run(m.app, host='127.0.0.1', port=int(os.environ['MAS_PORT']))"
+                )]
             service = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "uvicorn",
-                    "mas.api:app",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                ],
+                command,
                 cwd=ROOT / "backend",
                 env=env,
                 stdout=log,

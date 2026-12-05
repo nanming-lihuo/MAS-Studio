@@ -883,6 +883,10 @@ def json_output(
     try:
         value = json.loads(clean)
     except json.JSONDecodeError as error:
+        if re.search(r"<\s*/?\s*tool_call\b", clean, flags=re.IGNORECASE):
+            raise ModelOutputError(
+                "模型输出包含工具调用标签而非平台要求的 JSON；工具请求未执行，原始输出已保留"
+            ) from None
         if (on_missing_edit_outer_brace and error.pos == len(clean)
                 and clean.endswith("}")):
             # Only the outer object may be incomplete. Never fill strings,
@@ -1020,6 +1024,21 @@ def json_output(
                 try:
                     value, end_pos = json.JSONDecoder().raw_decode(clean[first_brace:])
                     if isinstance(value, dict):
+                        if first_brace > 0 and "actions" in value:
+                            # A complete object embedded in prose can be an
+                            # example or quoted source, not the model's own
+                            # platform response. Preserve its explanation but
+                            # never turn embedded actions into operation cards.
+                            answer = value.get("answer")
+                            if not isinstance(answer, str) or not answer.strip():
+                                raise ModelOutputError(
+                                    "正文中的 JSON 不能作为操作请求，原始输出已保留"
+                                )
+                            return {
+                                "answer": (clean[:first_brace].strip() + "\n\n" + answer).strip()
+                                + "\n\n本次操作建议位于正文示例中，未生成确认卡。",
+                                "actions": [],
+                            }
                         return value
                 except json.JSONDecodeError:
                     answer_field = re.match(r'\{\s*"answer"\s*:\s*', clean[first_brace:])
@@ -1046,9 +1065,13 @@ def json_output(
             raise ModelOutputError("模型未返回完整 JSON，原始输出已保留") from None
         else:
             message = (
-                "模型在 JSON 后附加了额外内容，原始输出已保留"
+                "模型输出包含工具调用标签而非平台要求的 JSON；工具请求未执行，原始输出已保留"
+                if "<tool_call" in clean
+                else "模型在 JSON 后附加了额外内容，原始输出已保留"
                 if error.msg == "Extra data"
-                else "模型未返回完整 JSON，原始输出已保留"
+                else "模型输出不是有效的 JSON 对象，原始输出已保留"
+                if not clean.startswith(("{", "["))
+                else "模型输出的 JSON 格式错误或不完整，原始输出已保留"
             )
             raise ModelOutputError(message) from None
     if not isinstance(value, dict):

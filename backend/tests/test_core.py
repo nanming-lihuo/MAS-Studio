@@ -81,6 +81,14 @@ def test_running_tool_budget_can_increase_past_the_project_default_cap(store):
         amend(store, run["id"], {"max_resource_rounds": 61})
 
 
+def test_planning_prompt_calls_for_data_provenance_without_fixed_node_count():
+    from mas.prompts import PLAN
+
+    assert '区分合成数据与观测数据' in PLAN
+    assert '独立检查数据来源、切分、指标复算' in PLAN
+    assert '节点数量按职责与风险选择' in PLAN
+
+
 def test_graph_contracts_and_semantic_approval():
     g = template()
     assert len(validate(g)) == 9
@@ -1125,6 +1133,36 @@ def test_office_export_tracks_only_its_new_instance(tmp_path, monkeypatch, suffi
     assert app.AutomationSecurity == 3
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows Office automation')
+def test_office_export_records_owned_process_before_window_rejection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import time
+    import psutil
+    import win32com.client
+    from pywintypes import com_error
+    from mas.office_preview import export_office
+
+    before = SimpleNamespace(pid=10, name=lambda: 'POWERPNT.EXE')
+    spawned = SimpleNamespace(pid=20, name=lambda: 'POWERPNT.EXE',
+                              create_time=lambda: time.time(),
+                              cmdline=lambda: ['POWERPNT.EXE', '-Embedding'])
+    scans = iter([[before], [before, spawned]])
+    monkeypatch.setattr(psutil, 'process_iter', lambda: next(scans))
+    monkeypatch.setattr(win32com.client, 'GetActiveObject',
+                        lambda *_: (_ for _ in ()).throw(com_error(-1, 'inactive', None, None)))
+    calls = []
+    probe = SimpleNamespace(Windows=lambda *_: (_ for _ in ()).throw(RuntimeError('busy')),
+                            Close=lambda: calls.append('close'))
+    app = SimpleNamespace(Presentations=SimpleNamespace(Add=lambda *_: probe, Count=0),
+                          Quit=lambda: calls.append('quit'))
+    monkeypatch.setattr(win32com.client, 'DispatchEx', lambda *_: app)
+    identity = tmp_path / 'office-instance.json'
+    with pytest.raises(RuntimeError, match='busy'):
+        export_office(str(tmp_path / 'source.pptx'), str(tmp_path / 'source.pdf'), str(identity))
+    assert json.loads(identity.read_text())['pid'] == 20
+    assert calls == ['close', 'quit']
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Office automation")
 def test_office_timeout_invokes_scoped_cleanup(tmp_path, monkeypatch):
     from docx import Document
@@ -1148,6 +1186,28 @@ def test_office_timeout_invokes_scoped_cleanup(tmp_path, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         office_preview.as_pdf(str(source), (source.stat().st_size, 0, 0))
     assert cleaned == ["office-instance.json"]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows Office automation')
+def test_office_busy_conversion_reports_actionable_prerequisite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pptx import Presentation
+    from mas import office_preview
+
+    source = tmp_path / 'source.pptx'
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[5])
+    deck.save(source)
+    monkeypatch.setattr(office_preview.shutil, 'which', lambda *_: None)
+    monkeypatch.setattr(office_preview.subprocess, 'run',
+                        lambda *a, **k: SimpleNamespace(returncode=4))
+    cleaned = []
+    monkeypatch.setattr(office_preview, 'cleanup_office',
+                        lambda *a: cleaned.append(True))
+    office_preview.as_pdf.cache_clear()
+    with pytest.raises(ValueError, match='拒绝后台转换'):
+        office_preview.as_pdf(str(source), (source.stat().st_size, 0, 0))
+    assert cleaned == [True]
 
 
 def test_team_search_approval_survives_new_member_attempt(store, tmp_path, monkeypatch):
@@ -1407,6 +1467,33 @@ def test_delivery_requires_a_new_output_from_the_frozen_candidate(
         assert check["missing"] == ["results.csv"] and check["outputs"] == []
     assert "交付入口实跑" in (runner.root / "report.md").read_text(encoding="utf-8")
     assert "项目交付总览" in (runner.root / "delivery.md").read_text(encoding="utf-8")
+
+
+def test_pptx_delivery_archives_validated_bytes(store, tmp_path):
+    class Experiment(FixtureRunner):
+        async def model(self, record, system, prompt):
+            value = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] == "implementation":
+                value["files"]["service.py"] += (
+                    "\nif __name__ == '__main__':\n"
+                    "    from pptx import Presentation\n"
+                    "    presentation = Presentation()\n"
+                    "    presentation.slides.add_slide(presentation.slide_layouts[6])\n"
+                    "    presentation.save('result.pptx')\n"
+                )
+            return value
+
+    runner = build_runner(store, tmp_path, Experiment)
+    runner.project["data"].update(delivery_entry="service.py", delivery_outputs=["result.pptx"])
+    runner.update(budget={**runner.data()["budget"], "max_rounds": 1})
+    asyncio.run(runner.run_job())
+    check = runner.data()["delivery_check"]
+    assert check["passed"], check
+    result = check["outputs"][0]
+    saved = tmp_path / "project" / result["artifact"]
+    assert result["sha256"] == digest(saved.read_bytes())
+    assert result["validation"]["format"] == "PPTX"
+    assert result["validation"]["slides"] == 1
 
 
 @pytest.mark.parametrize("workspace_conflict", [False, True])
@@ -1951,6 +2038,47 @@ def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp
     assert len(store.get(record["id"])["data"]["development_checks"]) == 2
 
 
+@pytest.mark.parametrize("check", ["draft", "frozen"])
+@pytest.mark.parametrize("case", ["declared", "undeclared", "existing", "source", "new_source"])
+def test_regression_only_allows_new_declared_delivery_outputs(store, tmp_path, check, case):
+    runner = build_runner(store, tmp_path)
+    declared = (
+        "report/report.txt" if case == "existing"
+        else "generated.py" if case == "new_source"
+        else "report/report.docx"
+    )
+    runner.project["data"]["delivery_outputs"] = [declared]
+    output = "report/other.docx" if case == "undeclared" else declared
+    files = {
+        "service.py": "value = 1\n",
+        "tests/test_outputs.py": (
+            "import unittest\nfrom pathlib import Path\n"
+            "class TestOutput(unittest.TestCase):\n"
+            " def test_output(self):\n"
+            "  Path('report').mkdir(exist_ok=True)\n"
+            f"  Path({output!r}).write_bytes(b'generated')\n"
+            + ("  Path('service.py').write_text('changed')\n" if case == "source" else "")
+        ),
+    }
+    if case == "existing":
+        files[declared] = "existing"
+    write_batch(runner.work, files)
+    record = runner.new_node(next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"))
+    if check == "draft":
+        result = asyncio.run(runner.check_development_draft(record, {"action": "regression", "files": {}}, submission=True))
+    else:
+        result = asyncio.run(runner.execute_frozen(runner.work, mode="trusted_local", timeout=60))
+    assert result["passed"] is (case == "declared")
+    if case != "declared":
+        assert result["integrity_changes"] == [
+            "service.py" if case == "source" else output
+        ]
+    assert not (runner.work / "report" / "other.docx").exists()
+    if case != "existing":
+        assert not (runner.work / "report" / "report.docx").exists()
+    assert (runner.work / "service.py").read_text() == "value = 1\n"
+
+
 def test_acceptance_rejects_tests_that_make_an_incorrect_candidate_pass(
     store, tmp_path
 ):
@@ -2323,6 +2451,8 @@ def test_existing_regression_is_executed_before_modification(store, tmp_path):
     assert runner.data()["status"] == "passed", runner.data()
     assert runner.data()["baseline_validation"]["total"] == 1
     assert runner.data()["baseline_validation"]["passed"]
+    baseline = runner.latest()["source_baseline"]["data"]
+    assert baseline["test_result_attempt"] is None
     implementation = runner.latest()["implementation"]["data"]
     assert implementation["submission_checks"][0]["action"] == "regression"
     assert implementation["submission_checks"][0]["passed"]
@@ -2330,12 +2460,69 @@ def test_existing_regression_is_executed_before_modification(store, tmp_path):
         r for r in runner.records() if r["data"]["definition"]["kind"] == "tests"
     )
     assert final["data"]["test_result"]["total"] == 2
+    assert final["data"]["test_result_attempt"] == final["data"]["attempt"]
     assert (
         file_bytes(runner.work, "tests/test_existing.py")
         .decode()
         .replace("\r\n", "\n")
         .endswith("3)\n")
     )
+
+
+def test_test_result_attempt_survives_failed_and_interrupted_retries(store, tmp_path, monkeypatch):
+    runner = build_runner(store, tmp_path)
+    asyncio.run(runner.run_job())
+    record = next(r for r in runner.records() if r['data']['definition']['kind'] == 'tests')
+    original = store.get(record['id'])['data']
+    old_attempt = original['test_result_attempt']
+    old_result = original['test_result']
+    old_version = original['code_version']
+    observed_running = []
+
+    async def fail(*args, **kwargs):
+        current = store.get(record['id'])['data']
+        observed_running.append(current)
+        raise RuntimeError('fixture failure')
+
+    monkeypatch.setattr(runner, 'execute_frozen', fail)
+    asyncio.run(runner.stage(record, retest=True))
+    failed = store.get(record['id'])['data']
+    assert len(observed_running) == 1
+    current = observed_running[0]
+    assert current['status'] == 'running' and current['attempt'] == old_attempt + 1
+    assert current['test_result_attempt'] == old_attempt and current['test_result'] == old_result
+    assert failed['status'] == 'failed' and failed['test_result_attempt'] == old_attempt
+    assert failed['test_result'] == old_result and failed['code_version'] == old_version
+
+    async def interrupt(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(runner, 'execute_frozen', interrupt)
+    asyncio.run(runner.stage(record, retest=True))
+    interrupted = store.get(record['id'])['data']
+    assert interrupted['status'] == 'interrupted' and interrupted['attempt'] == old_attempt + 2
+    assert interrupted['test_result_attempt'] == old_attempt and interrupted['test_result'] == old_result
+
+    async def success(*args, **kwargs):
+        return {**old_result, 'log': 'fixture log'}
+
+    monkeypatch.setattr(runner, 'execute_frozen', success)
+    asyncio.run(runner.stage(record, retest=True))
+    completed = store.get(record['id'])['data']
+    assert completed['status'] == 'completed', completed.get('error')
+    assert completed['attempt'] == old_attempt + 3
+    assert completed['test_result_attempt'] == completed['attempt']
+
+    from mas import acceptance
+    runner.update(acceptance_profile={'fixture': True})
+    async def verify(*args, **kwargs):
+        return {**old_result, 'log': 'acceptance fixture'}
+    monkeypatch.setattr(acceptance, 'verify', verify)
+    asyncio.run(runner.stage(record, retest=True))
+    accepted = store.get(record['id'])['data']
+    assert accepted['status'] == 'completed', accepted.get('error')
+    assert accepted['attempt'] == old_attempt + 4
+    assert accepted['test_result_attempt'] == accepted['attempt']
 
 
 def test_correct_new_test_reuses_product_and_preserves_baseline(store, tmp_path):

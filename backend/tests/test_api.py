@@ -10,6 +10,15 @@ from mas.providers import Providers
 from mas.security import protect
 
 
+def test_presentation_environment_reports_discovery_without_claiming_render_success(client):
+    result = client.get('/api/environment/presentation').raise_for_status().json()
+    assert result['host_only'] is True and result['automatic_install'] is False
+    assert result['authoring']['verified'] is False
+    assert result['renderers']['libreoffice']['verified'] is False
+    assert result['renderers']['powerpoint']['verified'] is False
+    assert '逐页渲染' in result['note']
+
+
 @pytest.mark.parametrize("format_name, filename", [
     ("PNG", "figure.png"),
     ("JPEG", "figure.jpg"),

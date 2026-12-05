@@ -9,6 +9,41 @@ from mas.providers import Providers, ProviderFailure, json_output
 from mas import database
 
 
+@pytest.mark.parametrize(('raw', 'message'), [
+    ('<tool_call>{"read":[{"ref":"file:a.py"}]}</tool_call>', '工具调用标签'),
+    ('just text', '不是有效的 JSON 对象'),
+    ('{"x": 1, broken}', '格式错误或不完整'),
+    ('{"x": 1} trailing', 'JSON 后附加了额外内容'),
+])
+def test_invalid_json_diagnostics_do_not_execute_wrapped_requests(raw, message):
+    with pytest.raises(DomainError, match=message):
+        json_output(raw, on_read_footer=lambda: pytest.fail('must not recover'))
+
+
+def test_lax_assistant_recovery_never_extracts_actions_from_tool_tags():
+    from mas.providers import ModelOutputError
+
+    wrapped = ('<tool_call>{"answer":"ok","actions":'
+               '[{"kind":"start_run","args":{"project_id":"fixture"}}]}</tool_call>')
+    for options in ({'allow_extra_data': True},
+                    {'allow_extra_data': True, 'allow_plain_answer': True}):
+        with pytest.raises(ModelOutputError, match='工具调用标签'):
+            json_output(wrapped, **options)
+    assert json_output('{"answer":"Literal <tool_call> text", "actions":[]}',
+                       allow_extra_data=True)['actions'] == []
+
+
+def test_embedded_json_in_prose_cannot_create_assistant_actions():
+    raw = ('For reference only: {"answer":"example", "actions":'
+           '[{"kind":"start_run","args":{"project_id":"fixture"}}]}')
+    recovered = json_output(raw, allow_extra_data=True)
+    assert recovered['actions'] == []
+    assert 'For reference only:' in recovered['answer']
+    assert 'example' in recovered['answer']
+    assert json_output('{"answer":"real", "actions":[{"kind":"design_topology"}]}',
+                       allow_extra_data=True)['actions'][0]['kind'] == 'design_topology'
+
+
 def test_chat_displays_plain_markdown_without_inventing_actions():
     from mas.providers import ModelOutputError
 

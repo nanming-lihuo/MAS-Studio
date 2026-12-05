@@ -21,7 +21,7 @@ from fastapi import FastAPI, Request, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .config import ROOT, DATA, PORT, VERSION, DomainError
 from .delivery import validate_delivery
@@ -59,7 +59,7 @@ from .git_objects import MARKER, OBJECT_STORE, manifest
 from .executors import capabilities, preflight
 from . import database
 from . import workspaces
-from . import attachments, document_evidence, experiment_jobs, pdf_pages
+from . import attachments, document_evidence, experiment_jobs, pdf_pages, knowledge
 from .revision_text import append_feedback
 from .resources import Resources
 from .catalog import delivery_state, navigation, run_evidence, test_correction_targets
@@ -236,6 +236,12 @@ async def bootstrap():
     result.set_cookie("mas_session", SESSION, httponly=True, samesite="strict")
     result.headers["Cache-Control"] = "no-store"
     return result
+
+
+@app.get('/api/environment/presentation')
+async def presentation_environment():
+    from .office_preview import presentation_environment as inspect_presentation_environment
+    return inspect_presentation_environment()
 
 
 def proposed_project_patch(p, patch):
@@ -1966,6 +1972,120 @@ async def version_branch(id: str, version_id: str):
     for d in documents(id):
         store.create("document", d["data"], project_id=child["id"])
     return project(child["id"])
+
+
+class KnowledgeInput(BaseModel):
+    document_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=knowledge.MAX_TEXT)
+
+    model_config = ConfigDict(extra='forbid')
+
+
+@app.post('/api/projects/{id}/knowledge')
+async def create_knowledge(id: str, body: KnowledgeInput):
+    project(id)
+    return knowledge.create(store, id, body.document_id, body.text)
+
+
+@app.get('/api/projects/{id}/knowledge')
+async def knowledge_history(id: str, limit: int = 10, cursor: str | None = None):
+    project(id)
+    return knowledge.history(store, id, limit, cursor)
+
+
+@app.get('/api/projects/{id}/knowledge/search')
+async def search_knowledge(id: str, q: str, limit: int = 10):
+    project(id)
+    return knowledge.search(store, id, q, limit)
+
+
+@app.get('/api/projects/{id}/knowledge/observations')
+async def knowledge_observations(id: str, limit: int = 10, cursor: str | None = None):
+    project(id)
+    return knowledge.observations(store, id, limit, cursor)
+
+
+class ObservationCandidateInput(BaseModel):
+    run_id: str = Field(min_length=1, max_length=128)
+    node_id: str | None = Field(default=None, min_length=1, max_length=128)
+    run_version: int = Field(strict=True, ge=1)
+    node_version: int | None = Field(default=None, strict=True, ge=1)
+    text: str = Field(min_length=1, max_length=knowledge.MAX_TEXT)
+    model_config = ConfigDict(extra='forbid')
+
+
+class ObservationCandidateVersion(BaseModel):
+    version: int = Field(strict=True, ge=1)
+    model_config = ConfigDict(extra='forbid')
+
+
+class ObservationCandidateCorrection(ObservationCandidateVersion):
+    text: str = Field(min_length=1, max_length=knowledge.MAX_TEXT)
+
+
+@app.post('/api/projects/{id}/knowledge/observation-candidates')
+async def save_observation_candidate(id: str, body: ObservationCandidateInput):
+    project(id)
+    return knowledge.save_observation(store, id, body.run_id, body.node_id,
+                                      body.run_version, body.node_version, body.text)
+
+
+@app.get('/api/projects/{id}/knowledge/observation-candidates')
+async def list_observation_candidates(id: str, limit: int = 10, cursor: str | None = None,
+                                      q: str | None = None):
+    project(id)
+    return knowledge.observation_candidates(store, id, limit, cursor, query=q)
+
+
+@app.get('/api/projects/{id}/knowledge/observation-candidates/{candidate_id}')
+async def get_observation_candidate(id: str, candidate_id: str):
+    project(id)
+    return knowledge.observation_candidate(store, id, candidate_id)
+
+
+@app.post('/api/projects/{id}/knowledge/observation-candidates/{candidate_id}/correct')
+async def correct_observation_candidate(id: str, candidate_id: str, body: ObservationCandidateCorrection):
+    project(id)
+    return knowledge.change_observation_candidate(store, id, candidate_id, body.version, text=body.text)
+
+
+@app.post('/api/projects/{id}/knowledge/observation-candidates/{candidate_id}/withdraw')
+async def withdraw_observation_candidate(id: str, candidate_id: str, body: ObservationCandidateVersion):
+    project(id)
+    return knowledge.change_observation_candidate(store, id, candidate_id, body.version, withdraw=True)
+
+
+class ObservationReviewInput(BaseModel):
+    candidate_version: int = Field(strict=True, ge=1)
+    evidence_id: str = Field(min_length=1, max_length=128)
+    evidence_version: int = Field(strict=True, ge=1)
+    scope: str = Field(min_length=1, max_length=knowledge.MAX_TEXT)
+    note: str = Field(min_length=1, max_length=knowledge.MAX_TEXT)
+    model_config = ConfigDict(extra='forbid')
+
+
+@app.post('/api/projects/{id}/knowledge/observation-candidates/{candidate_id}/reviews')
+async def record_observation_review(id: str, candidate_id: str, body: ObservationReviewInput):
+    return knowledge.record_observation_review(store, id, candidate_id, body.candidate_version,
+                                               body.evidence_id, body.evidence_version, body.scope, body.note)
+
+
+@app.get('/api/projects/{id}/knowledge/observation-candidates/{candidate_id}/reviews')
+async def observation_review_history(id: str, candidate_id: str, limit: int = 10, cursor: str | None = None):
+    # Audit remains readable by project/candidate identity even after project purge.
+    return knowledge.observation_reviews(store, id, candidate_id, limit, cursor)
+
+
+@app.get('/api/projects/{id}/knowledge/{knowledge_id}')
+async def get_knowledge(id: str, knowledge_id: str):
+    project(id)
+    return knowledge.get(store, id, knowledge_id)
+
+
+@app.post('/api/projects/{id}/knowledge/{knowledge_id}/withdraw')
+async def withdraw_knowledge(id: str, knowledge_id: str):
+    project(id)
+    return knowledge.withdraw(store, id, knowledge_id)
 
 
 @app.post("/api/projects/{id}/documents")
