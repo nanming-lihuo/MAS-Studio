@@ -4,7 +4,8 @@ import pytest
 from pydantic import ValidationError
 
 from mas.execution_workspace import execution_workspace
-from mas.executors import execute
+from mas import executors
+from mas.executors import execute, execution_manifest
 from mas.run_config import ExecutionConfig, config_identity
 from mas.store import Store
 from test_core import build_runner, FixtureRunner
@@ -31,6 +32,47 @@ def test_empty_evidence_config_preserves_legacy_checkpoint_identity():
 def test_evidence_directories_cannot_escape_workspace(path):
     with pytest.raises(ValidationError):
         ExecutionConfig(evidence_directories=[path])
+
+
+def test_declared_output_does_not_hide_symlink(tmp_path, monkeypatch):
+    output = tmp_path / "report.docx"
+    output.write_bytes(b"data")
+    original = type(output).is_symlink
+    monkeypatch.setattr(type(output), "is_symlink", lambda path: path == output or original(path))
+    assert execution_manifest(tmp_path, ["report.docx"], protected={}) == {
+        "report.docx": ("nonregular",)
+    }
+
+
+@pytest.mark.parametrize("path", ["results/fake.png", "records/fake.bin"])
+def test_new_nonregular_file_is_not_an_allowed_result(tmp_path, monkeypatch, path):
+    original = executors.execution_manifest
+
+    def manifest(work, permitted=(), protected=None):
+        result = original(work, permitted, protected)
+        if protected is not None:
+            result[path] = ("nonregular",)
+        return result
+
+    monkeypatch.setattr(executors, "execution_manifest", manifest)
+    result = asyncio.run(execute(
+        "python", tmp_path, "trusted_local", program=["python", "-c", "print('ok')"],
+        protect_workspace=True, permitted_outputs=[path], permitted_directories=["records"],
+    ))
+    assert not result["passed"] and result["integrity_changes"] == [path]
+
+
+@pytest.mark.parametrize("operation", ["write_bytes(b'changed')", "unlink()"])
+def test_existing_declared_binary_remains_protected(tmp_path, operation):
+    output = tmp_path / "report.docx"
+    output.write_bytes(b"existing")
+    result = asyncio.run(execute(
+        "python", tmp_path, "trusted_local",
+        program=["python", "-c", f"from pathlib import Path; Path('report.docx').{operation}"],
+        protect_workspace=True, permitted_outputs=["report.docx"],
+    ))
+    assert not result["passed"]
+    assert result["integrity_changes"] == ["report.docx"]
 
 
 @pytest.mark.parametrize("change_source", [False, True])

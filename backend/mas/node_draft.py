@@ -74,7 +74,12 @@ class NodeDraft:
         for name in self.files:
             self.index(name)
         self.index_log()
-        self.runner.store.patch(self.record["id"], {"draft_checkpoint": self.status()})
+        current = self.runner.store.get(self.record["id"])["data"]
+        handoff = current.get("checkpoint_handoff")
+        updates = {"draft_checkpoint": self.status()}
+        if handoff and handoff.get("draft_revision") != self.state["revision"]:
+            updates["checkpoint_handoff"] = None
+        self.runner.store.patch(self.record["id"], updates)
 
     def status(self):
         return {

@@ -158,6 +158,9 @@ def execute(store, id, body):
             ):
                 raise DomainError("文件清单已变化，请重新检查", 409)
             delete_confirmed_files(info)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_review_audit'").fetchone():
+            for project_id in members:
+                db.execute("DELETE FROM observation_review_audit WHERE project_id=?", (project_id,))
         for key in doomed:
             db.execute("DELETE FROM events WHERE run_id=?", (key,))
             db.execute("DELETE FROM jobs WHERE run_id=?", (key,))

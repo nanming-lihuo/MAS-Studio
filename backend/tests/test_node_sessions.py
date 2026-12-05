@@ -19,6 +19,33 @@ from mas.files import write_batch, file_bytes
 from test_core import build_runner, FixtureRunner
 
 
+def test_context_update_sends_changed_fields_and_old_sessions_get_full_refresh(tmp_path):
+    store = Store(tmp_path / 'context-delta.sqlite3')
+    runner = build_runner(store, tmp_path)
+    definition = runner.data()['graph']['nodes'][0]
+    session = NodeSession(store, runner.ensure_node(definition, 1))
+    original = {'requirements': [{'id': 'REQ1', 'text': 'KEEP THIS LONG ORIGINAL REQUIREMENT'}],
+                'candidate_version': 'v1', 'upstream': []}
+    session.bind_context(original)
+    assert not session.messages()
+    session.bind_context({**original, 'candidate_version': 'v2'})
+    update = session.messages()[-1]['content']
+    assert '"candidate_version": "v2"' in update
+    assert 'KEEP THIS LONG ORIGINAL REQUIREMENT' not in update
+    assert 'evidence:requirements' in update
+    assert store.get(session.id)['data']['context_field_hashes']
+
+    # An existing session without field hashes must not infer what its older
+    # context contained; its next update gets a complete refresh.
+    with store.connect(transaction=True) as db:
+        row = db.execute('SELECT data FROM objects WHERE id=?', (session.id,)).fetchone()
+        state = json.loads(row['data'])
+        state.pop('context_field_hashes')
+        db.execute('UPDATE objects SET data=? WHERE id=?', (json.dumps(state), session.id))
+    session.bind_context({**original, 'candidate_version': 'v3'})
+    assert 'KEEP THIS LONG ORIGINAL REQUIREMENT' in session.messages()[-1]['content']
+
+
 def test_exhausted_node_tool_steps_do_not_trigger_format_retry(tmp_path):
     class ToolBudgetRunner(FixtureRunner):
         calls = 0
@@ -137,6 +164,24 @@ def test_source_stays_visible_until_context_pressure_requires_archiving(tmp_path
     pressured = session.project_tool_results(session.messages(), input_limit=10000)
     assert "omitted_characters" in json.dumps(pressured)
     assert "first" * 1500 in json.dumps(session.messages())
+
+
+def test_large_window_still_caps_repeated_archived_tool_bodies(tmp_path):
+    store = Store(tmp_path / 'large-window-tools.sqlite3')
+    runner = build_runner(store, tmp_path)
+    node = runner.ensure_node(runner.data()['graph']['nodes'][0], 1)
+    session = NodeSession(store, node)
+    session.start('Inspect earlier source and keep the latest observations')
+    path = f"runs/{runner.id}/artifacts/{node['id']}/attempt-1/tools/"
+    for index in range(12):
+        session.tool_result([{'ref': f'file:part-{index}.py', 'text': chr(65 + index) * 6000}],
+                            path + f'{index}.json')
+    projected = json.dumps(asyncio.run(session.project(input_limit=128000)), ensure_ascii=False)
+    assert 'A' * 6000 not in projected
+    assert 'artifact:' + path + '0.json' in projected
+    assert f"session:{session.id}:" in projected
+    assert 'K' * 6000 in projected and 'L' * 6000 in projected
+    assert 'A' * 6000 in json.dumps(session.messages())
 
 
 def test_nested_old_check_logs_shrink_without_losing_status_and_provenance(tmp_path):
@@ -471,7 +516,10 @@ def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monke
     raw = [
         json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
         '{"files": {',
-        '{"use_checkpoint":true,"files":{},"summary":"Saved draft verified"}',
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved draft",
+                    "handoff": {"saved_files": ["invented.py"],
+                                "pending_verification": "Adam compatibility pending",
+                                "next_step": "Review check results"}}),
     ]
 
     async def generate(*args, **kwargs):
@@ -485,7 +533,166 @@ def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monke
     assert len(result["tool_steps"]) == 1
     assert len(requests) == 3 and requests[-1][1] is None
     assert "use_checkpoint" in requests[-1][0]
+    assert "pending_verification" in requests[-1][0]
+    assert result["checkpoint_handoff"]["unverified"] is True
+    assert result["checkpoint_handoff"]["draft_revision"] == result["draft_checkpoint"]["revision"]
+    assert result["checkpoint_handoff"]["attempt"] == result["attempt"]
+    assert result["checkpoint_handoff"]["information"]["pending_verification"] == "Adam compatibility pending"
+    assert not (runner.work / "invented.py").exists()
     assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+@pytest.mark.parametrize("extra", [
+    {"status": "needs_input", "decision_request": {"question": "Proceed?"}},
+    {"delete_files": ["service.py"]},
+    {"handoff": {"pending_verification": "check", "decision_request": {"question": "Proceed?"}}},
+    {"handoff": {"next_step": {"draft": {"action": "run"}}}},
+    {"handoff": {"saved_files": ["x"] * 21}},
+    {"handoff": {"pending_verification": "x" * 2001}},
+    {"handoff": {"next_step": "run\x00command"}},
+    {"handoff": ["unexpected"]},
+    {"use_checkpoint": False}, {"files": {"injected.py": "bad"}}, {"summary": " "},
+])
+def test_handoff_rejects_control_or_unbounded_fields(tmp_path, monkeypatch, extra):
+    store = Store(tmp_path / "rejected-handoff.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    reply = {"use_checkpoint": True, "files": {}, "summary": "Saved"} | extra
+    outputs = iter([
+        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
+        '{"files": {', json.dumps(reply),
+    ])
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    assert result["status"] != "completed"
+    assert result.get("checkpoint_handoff") is None
+    assert not (runner.work / "service.py").exists()
+    assert not (runner.work / "injected.py").exists()
+    assert result["draft_checkpoint"]["revision"] == 1
+
+
+@pytest.mark.parametrize(("summary", "marker"), [
+    ("Saved fixture-private-token-78432", "fixture-private-token-78432"),
+    ("oversized-marker-" + "x" * 2001, "oversized-marker-"),
+    ("control-marker-\x00-invalid", "control-marker-"),
+])
+def test_handoff_rejects_unsafe_summary_without_leaking(tmp_path, monkeypatch, summary, marker):
+    store = Store(tmp_path / "unsafe-summary.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    monkeypatch.setattr(runner.providers, "secrets", lambda: ["fixture-private-token-78432"])
+    outputs = iter([
+        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
+        '{"files": {',
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": summary}),
+    ])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    events = store.events(runner.id)
+    assert result["status"] != "completed"
+    assert result.get("checkpoint_handoff") is None
+    assert result["draft_checkpoint"]["revision"] == 1
+    assert marker not in json.dumps(result, ensure_ascii=False)
+    assert marker not in json.dumps(events, ensure_ascii=False)
+    assert not (runner.work / "service.py").exists()
+
+
+def test_handoff_without_saved_draft_is_rejected(tmp_path, monkeypatch):
+    store = Store(tmp_path / "empty-handoff.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved",
+                                    "handoff": {"pending_verification": "Still pending"}}),
+                "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    with pytest.raises(DomainError, match="没有已保存的草稿"):
+        asyncio.run(runner.model(record, "system", "handoff", handoff_only=True))
+    assert "checkpoint_handoff" not in store.get(record["id"])["data"]
+
+
+def test_handoff_check_failure_retains_draft_and_unverified_information(tmp_path, monkeypatch):
+    store = Store(tmp_path / "handoff-check-failure.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    outputs = iter([
+        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
+        '{"files": {',
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved",
+                    "handoff": {"pending_verification": "Compatibility unresolved"}}),
+        '{"files": {',
+    ])
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    async def fail_check(record, request, submission=False):
+        assert submission
+        return {"passed": False, "action": "short", "error": "failed check"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    monkeypatch.setattr(runner, "implementation_checks", lambda *args: [{}])
+    monkeypatch.setattr(runner, "check_development_draft", fail_check)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    assert result["status"] != "completed"
+    assert result["checkpoint_handoff"] is None
+    event = next(e for e in store.events(runner.id) if e["type"] == "node.checkpoint_handoff")
+    assert event["data"]["information"]["pending_verification"] == "Compatibility unresolved"
+    assert event["data"]["draft_revision"] == 1
+    assert event["data"]["attempt"] == 1
+    assert result["draft_checkpoint"]["last_check"]["passed"] is False
+    assert not (runner.work / "service.py").exists()
+
+
+def test_failed_handoff_check_then_repair_does_not_reuse_old_handoff(tmp_path, monkeypatch):
+    store = Store(tmp_path / "handoff-repair.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    outputs = iter([
+        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
+        '{"files": {',
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved",
+                    "handoff": {"pending_verification": "Old uncertainty"}}),
+        json.dumps({"draft": {"action": "edit", "replace": [
+            {"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 2"}]}}),
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Repaired"}),
+    ])
+    checks = iter([False, True])
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    async def check(record, request, submission=False):
+        return {"passed": next(checks), "action": "short", "error": "failed check"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    monkeypatch.setattr(runner, "implementation_checks", lambda *args: [{}])
+    monkeypatch.setattr(runner, "check_development_draft", check)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    assert result["status"] == "completed", result.get("error")
+    assert result["checkpoint_handoff"] is None
+    assert result["draft_checkpoint"]["revision"] > 1
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    event = next(e for e in store.events(runner.id) if e["type"] == "node.checkpoint_handoff")
+    assert event["data"]["draft_revision"] == 1
+    assert event["data"]["attempt"] == 1
+    assert event["data"]["information"]["pending_verification"] == "Old uncertainty"
 
 
 def test_duplicated_read_and_wait_reply_can_recover_only_the_read():

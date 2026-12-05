@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import posixpath
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -30,7 +31,79 @@ from .batch_recovery import process_identity, reconcile
 from .execution_workspace import execution_workspace
 
 OUTPUT_LIMIT = 32_000_000
-BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".docx", ".npy", ".npz", ".parquet", ".bin"}
+BINARY_OUTPUTS = {".png", ".jpg", ".jpeg", ".pdf", ".docx", ".pptx", ".npy", ".npz", ".parquet", ".bin"}
+
+
+def check_pptx(content):
+    """Bound and inspect a passive package before handing it to python-pptx.
+
+    This is not an OOXML schema, rendering, or visual validation.
+    """
+    from lxml import etree
+    from pptx import Presentation
+    from .office_preview import check_package
+
+    check_package(content)  # At most 3000 entries and 50 MB uncompressed.
+    with zipfile.ZipFile(io.BytesIO(content)) as package:
+        entries = package.infolist()
+        names = set()
+        exact_names = set()
+        for entry in entries:
+            name = entry.filename
+            if (
+                not name or name.startswith("/") or "\\" in name
+                or any(part in {"", ".", ".."} for part in name.rstrip("/").split("/"))
+                or name.casefold() in names or entry.flag_bits & 1
+                or entry.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+            ):
+                raise ValueError("不支持的 ZIP 条目")
+            names.add(name.casefold())
+            exact_names.add(name)
+        if package.testzip() is not None:
+            raise ValueError("压缩包内容损坏")
+        for required in ("[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml"):
+            package.getinfo(required)
+        for entry in entries:
+            if not entry.filename.lower().endswith((".xml", ".rels")):
+                continue
+            data = package.read(entry)
+            parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False,
+                                     huge_tree=False, recover=False)
+            tree = etree.parse(io.BytesIO(data), parser)
+            if tree.docinfo.doctype:
+                raise ValueError("不支持 XML 文档类型或实体")
+            if entry.filename == "ppt/presentation.xml":
+                namespace = "http://schemas.openxmlformats.org/presentationml/2006/main"
+                root = tree.getroot()
+                if root.tag != f"{{{namespace}}}presentation":
+                    raise ValueError("演示文稿结构无效")
+                slide_ids = root.findall(f"{{{namespace}}}sldIdLst/{{{namespace}}}sldId")
+                if not 1 <= len(slide_ids) <= 500:
+                    raise ValueError("幻灯片数量超出范围")
+            if entry.filename.lower().endswith(".rels"):
+                rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+                if tree.getroot().tag != f"{{{rel_ns}}}Relationships":
+                    raise ValueError("关系文件结构无效")
+                for link in tree.getroot():
+                    if link.tag != f"{{{rel_ns}}}Relationship" or link.get("TargetMode", "Internal") != "Internal":
+                        raise ValueError("不支持外部或异常关系")
+                    target = link.get("Target", "")
+                    if not target or "\\" in target or "?" in target or "#" in target or "%" in target:
+                        raise ValueError("关系目标无效")
+                    rel_dir = posixpath.dirname(entry.filename)
+                    base = posixpath.dirname(rel_dir) if rel_dir.endswith("_rels") else ""
+                    resolved = posixpath.normpath(target.lstrip("/") if target.startswith("/")
+                                                  else posixpath.join(base, target))
+                    if resolved.startswith("../") or resolved not in exact_names:
+                        raise ValueError("关系目标缺失")
+        check_package(content, for_render=True)
+        presentation = Presentation(io.BytesIO(content))
+        count = len(presentation.slides)
+        if not 1 <= count <= 500:
+            raise ValueError("幻灯片数量超出范围")
+        for slide in presentation.slides:
+            _ = slide.shapes  # Resolve every referenced slide, not just the list.
+    return {"format": "PPTX", "package_checked": True, "parsed": True, "slides": count}
 
 
 def validate_delivery(root, entry, outputs, executor):
@@ -85,6 +158,7 @@ def file_evidence(root, path, rule=None):
             ".pdf": b"%PDF-",
             ".npy": b"\x93NUMPY",
             ".npz": b"PK\x03\x04",
+            ".pptx": b"PK\x03\x04",
             ".parquet": b"PAR1",
         }
         if not content.startswith(signatures.get(suffix, b"")):
@@ -105,6 +179,13 @@ def file_evidence(root, path, rule=None):
                                       "decoded": True}
             except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
                 raise DomainError("PNG 成果无法完整解码：" + path) from error
+        elif suffix == ".pptx":
+            try:
+                info["validation"] = check_pptx(content)
+            except Exception as error:
+                # Parsing third-party packages can raise library-specific exceptions;
+                # none should turn an unverified output into accepted evidence.
+                raise DomainError("PPTX 成果格式无效或内容损坏：" + path) from error
         elif suffix == ".docx":
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as package:

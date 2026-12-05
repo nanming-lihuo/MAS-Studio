@@ -15,6 +15,32 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
 
+def presentation_environment():
+    """Report detected host tools; discovery is never a rendering test."""
+    from importlib.util import find_spec
+
+    office_registered = False
+    if os.name == 'nt':
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, 'PowerPoint.Application'):
+                office_registered = True
+        except OSError:
+            pass
+    soffice = shutil.which('soffice')
+    return {
+        'host_only': True,
+        'automatic_install': False,
+        'authoring': {'python_pptx_detected': find_spec('pptx') is not None,
+                      'verified': False},
+        'renderers': {
+            'libreoffice': {'detected': bool(soffice), 'path': soffice, 'verified': False},
+            'powerpoint': {'detected': office_registered, 'verified': False},
+        },
+        'note': '发现软件或库不代表制作、字体和逐页渲染已通过；须对实际 PPTX 单独试跑。',
+    }
+
+
 def check_package(blob, *, for_render=False):
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         entries = archive.infolist()
@@ -66,6 +92,23 @@ def cleanup_office(identity_path, started):
         process.wait(timeout=5)
     except (OSError, ValueError, KeyError, TypeError, psutil.Error):
         return
+
+
+def newly_started_office(existing, process_name, started):
+    """Identify one new automation process before COM window access can fail."""
+    import psutil
+
+    matches = []
+    for process in psutil.process_iter():
+        try:
+            if (process.pid not in existing
+                    and process.name().lower() == process_name
+                    and process.create_time() >= started - 1
+                    and any('-embedding' in part.lower() for part in process.cmdline())):
+                matches.append(process)
+        except (psutil.Error, OSError):
+            continue
+    return matches[0] if len(matches) == 1 else None
 
 
 @lru_cache(maxsize=3)
@@ -121,6 +164,10 @@ def as_pdf(path, stat_key):
                 raise ValueError(
                     "PowerPoint 正在使用中。关闭 PowerPoint 后重试，或直接上传导出的 PDF"
                 )
+            if result.returncode == 4:
+                raise ValueError(
+                    "PowerPoint 当前拒绝后台转换；可稍后重试、配置 LibreOffice，或上传导出的 PDF"
+                )
             raise ValueError(
                 "Office 原页转换失败。请检查本机 Microsoft Office 或 LibreOffice，或上传导出的 PDF"
             )
@@ -150,24 +197,49 @@ def export_office(source, output, identity_path):
     existing = {
         p.pid for p in psutil.process_iter() if p.name().lower() == process_name
     }
+    started = time.time()
     app = DispatchEx(app_id)
     document = None
     probe = None
     owns_instance = False
+    early_pid = None
     try:
         app.AutomationSecurity = 3
+        if not word:
+            # PowerPoint may reject window access immediately after launch.
+            # Record a unique new automation process before asking COM for its
+            # handle so the parent can clean it up on that failure path.
+            process = newly_started_office(existing, process_name, started)
+            if process:
+                owns_instance = True
+                early_pid = process.pid
+                Path(identity_path).write_text(
+                    json.dumps({'pid': process.pid, 'created_at': process.create_time()}),
+                    encoding='utf-8',
+                )
         if word:
             app.DisplayAlerts = 0
             probe = app.Documents.Add()
             handle = probe.Windows(1).Hwnd
         else:
             probe = app.Presentations.Add(-1)
-            handle = probe.Windows(1).HWND
+            for attempt in range(12):
+                try:
+                    handle = probe.Windows(1).HWND
+                    break
+                except com_error as error:
+                    # A freshly launched Office COM server can temporarily
+                    # reject calls before its first window is ready.
+                    if error.hresult not in {-2147418111, -2147417846} or attempt == 11:
+                        raise
+                    time.sleep(0.25)
         if callable(handle):
             handle = handle()
         _, pid = win32process.GetWindowThreadProcessId(handle)
         process = psutil.Process(pid)
-        if pid in existing or process.name().lower() != process_name:
+        if (pid in existing or process.name().lower() != process_name
+                or (early_pid is not None and pid != early_pid)):
+            owns_instance = False
             raise ValueError("无法确认独立的 Office 转换进程，请先导出为 PDF")
         owns_instance = True
         Path(identity_path).write_text(
@@ -197,10 +269,13 @@ def export_office(source, output, identity_path):
             document.SaveAs(output, 32)
     finally:
         if probe is not None:
-            if word:
-                probe.Close(False)
-            else:
-                probe.Close()
+            try:
+                if word:
+                    probe.Close(False)
+                else:
+                    probe.Close()
+            except Exception:
+                pass
         if word and owns_instance:
             if document is not None:
                 document.Close(False)
@@ -208,10 +283,20 @@ def export_office(source, output, identity_path):
         elif owns_instance:
             if document is not None:
                 document.Close()
-            if app.Presentations.Count == 0:
-                app.Quit()
+            try:
+                if app.Presentations.Count == 0:
+                    app.Quit()
+            except Exception:
+                # The parent owns the recorded process identity and will only
+                # terminate that exact process when the converter exits.
+                pass
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(export_office(*sys.argv[1:]))
+    try:
+        raise SystemExit(export_office(*sys.argv[1:]))
+    except Exception as error:
+        if getattr(error, 'hresult', None) in {-2147418111, -2147417846}:
+            raise SystemExit(4) from None
+        raise

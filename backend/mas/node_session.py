@@ -8,6 +8,8 @@ from .config import DomainError
 from .security import digest, redact
 from .store import now, uid
 
+TOOL_HISTORY_TOKEN_CAP = 12000
+
 
 def project_evidence_body(value):
     """Omit long bodies at any depth while preserving status, errors and provenance."""
@@ -160,23 +162,49 @@ class NodeSession:
             json.dumps(value, ensure_ascii=False, sort_keys=True), self.secrets
         )
         checksum = digest(encoded)
+        current = json.loads(encoded)
+        field_hashes = {
+            key: digest(json.dumps(item, ensure_ascii=False, sort_keys=True))
+            for key, item in current.items()
+        }
         with self.store.connect(transaction=True) as db:
             row = db.execute(
                 "SELECT data FROM objects WHERE id=?", (self.id,)
             ).fetchone()
             state = json.loads(row["data"])
             if state.get("context_sha256") and state["context_sha256"] != checksum:
+                previous = state.get("context_field_hashes")
+                if isinstance(previous, dict):
+                    changed = {
+                        key: item for key, item in current.items()
+                        if previous.get(key) != field_hashes[key]
+                    }
+                    removed = sorted(set(previous) - set(current))
+                    update = json.dumps(
+                        {"changed": changed, "removed": removed,
+                         "requirements_ref": "evidence:requirements"},
+                        ensure_ascii=False, sort_keys=True,
+                    )
+                    heading = (
+                        "平台当前输入/候选或上游交接已更新。仅列出变更字段；"
+                        "未列出的字段沿用已确认记录，当前完整需求可按 requirements_ref 回读。"
+                        "历史推断不得覆盖当前记录：\n"
+                    )
+                else:
+                    # Sessions predating field hashes need one full refresh.
+                    update = encoded
+                    heading = "平台当前输入/候选或上游交接已更新，历史推断不得覆盖这些记录：\n"
                 append_message(
                     db,
                     self.id,
                     self.run_id,
                     self.record["id"],
                     "user",
-                    "平台当前输入/候选或上游交接已更新，历史推断不得覆盖这些记录：\n"
-                    + encoded,
+                    heading + update,
                     kind="context_update",
                 )
             state["context_sha256"] = checksum
+            state["context_field_hashes"] = field_hashes
             db.execute(
                 "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
                 (json.dumps(state), now(), self.id),
@@ -368,25 +396,29 @@ class NodeSession:
     def project_tool_results(self, messages, input_limit=None, base=""):
         tools = [m for m in messages if m.get("kind") == "tool_result"]
         total_tool_chars = sum(len(m.get("content", "")) for m in tools)
-        if total_tool_chars < 24000 and (
-            input_limit
-            and compaction.estimate(base)
-            + sum(compaction.message_tokens(message) for message in messages)
-            < min(input_limit * 0.75, 24000)
-        ):
+        total_tool_tokens = sum(compaction.message_tokens(m) for m in tools)
+        if (total_tool_chars < 24000
+                and total_tool_tokens <= TOOL_HISTORY_TOKEN_CAP
+                and input_limit
+                and compaction.estimate(base)
+                + sum(compaction.message_tokens(message) for message in messages)
+                < min(input_limit * 0.75, 24000)):
             return messages
         projected = []
         recent_tools = {
             m["seq"] for m in tools[-2:]
         }
         if input_limit:
-            # Under pressure retain as much recent evidence as the window allows.
+            # Bound which older tool bodies are deliberately retained in full,
+            # even with a large model context window. Unarchivable evidence
+            # still stays full and may exceed this target.
+            # Under pressure, the window may impose a tighter limit.
             # Cache pointers, errors and status calls must not evict useful source
             # merely by becoming the most recent two tool operations.
-            available = max(0, input_limit * 0.65 - compaction.estimate(base) - sum(
+            available = min(TOOL_HISTORY_TOKEN_CAP, max(0, input_limit * 0.65 - compaction.estimate(base) - sum(
                 compaction.message_tokens(m) for m in messages
                 if m.get("kind") != "tool_result"
-            ))
+            )))
             retained = sum(compaction.message_tokens(m) for m in tools[-2:])
             for message in reversed(tools[:-2]):
                 cost = compaction.message_tokens(message)
@@ -401,8 +433,10 @@ class NodeSession:
                 entries = payload.get("result")
                 if len(message["content"]) > 4000 and isinstance(entries, list):
                     entries = project_evidence_body(entries)
-                    content = "历史工具结果（原文可用 read 回读）：\n" + json.dumps(
-                        {"ref": "artifact:" + path, "result": entries}, ensure_ascii=False
+                    content = "历史工具结果（原文可用 read 按引用回读）：\n" + json.dumps(
+                        {"ref": "artifact:" + path,
+                         "session_ref": f"session:{self.id}:{message['seq']}",
+                         "result": entries}, ensure_ascii=False
                     )
                     if len(content) < len(message["content"]):
                         message = {**message, "content": content}

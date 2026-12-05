@@ -76,14 +76,14 @@ def execution_manifest(work, permitted=(), protected=None):
         for name in files:
             path = Path(directory) / name
             relative = path.relative_to(work).as_posix()
+            if path.is_symlink() or not path.is_file():
+                entries[relative] = ("nonregular",)
+                continue
             if (
                 protected is not None
                 and relative in permitted
                 and relative not in protected
             ):
-                continue
-            if path.is_symlink() or not path.is_file():
-                entries[relative] = ("nonregular",)
                 continue
             with path.open("rb") as stream:
                 checksum = sha256()
@@ -470,11 +470,14 @@ async def execute(
                 for path in before.keys() | after.keys()
                 if before.get(path) != after.get(path)
                 and not (
-                    path not in before and path.startswith(directory_prefixes)
+                    path not in before
+                    and after.get(path, (None,))[0] not in ("link", "nonregular")
+                    and path.startswith(directory_prefixes)
                 )
                 and not (
                     allow_unlisted_results
                     and path not in before
+                    and after.get(path, (None,))[0] not in ("link", "nonregular")
                     and (
                         path.startswith("results/")
                         or "/results/" in path

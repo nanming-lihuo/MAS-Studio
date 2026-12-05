@@ -497,6 +497,10 @@ class Runner:
                 self.project["data"]["executor"],
                 scratch,
                 protect_workspace=True,
+                permitted_outputs=[
+                    path for path in self.project["data"].get("delivery_outputs", [])
+                    if Path(path).suffix.lower() in delivery.BINARY_OUTPUTS
+                ],
                 **options,
             )
 
@@ -569,6 +573,8 @@ class Runner:
                         "status": "completed",
                         "summary": f"原有回归实际执行 {result['total']} 条，通过：{result['passed']}",
                         "test_result": {k: v for k, v in result.items() if k != "log"},
+                        # Baseline execution does not start a stage attempt.
+                        "test_result_attempt": None,
                         "ended_at": now(),
                     },
                 )
@@ -1695,13 +1701,31 @@ class Runner:
         step_limit = min(resource_rounds, 2) if replan else node_steps if draft else resource_rounds
         if handoff_only:
             value = await call(prompt)
-            if set(value) - {"summary", "files", "use_checkpoint"} or (
+            handoff = value.get("handoff")
+            def handoff_text(text, limit):
+                return (
+                    isinstance(text, str) and bool(text.strip()) and len(text) <= limit
+                    and all(ch.isprintable() or ch in "\n\t" for ch in text)
+                    and not any(secret and secret in text for secret in self.providers.secrets())
+                )
+
+            valid_handoff = "handoff" not in value or (
+                isinstance(handoff, dict)
+                and not (set(handoff) - {"saved_files", "pending_verification", "next_step"})
+                and all(
+                    isinstance(item, list) and len(item) <= 20
+                    and all(handoff_text(path, 512) for path in item)
+                    if key == "saved_files" else handoff_text(item, 2000)
+                    for key, item in handoff.items()
+                )
+            )
+            if set(value) - {"summary", "files", "use_checkpoint", "handoff"} or (
                 value.get("use_checkpoint") is not True
                 or value.get("files") != {}
-                or not isinstance(value.get("summary"), str)
-                or not value["summary"].strip()
+                or not handoff_text(value.get("summary"), 2000)
+                or not valid_handoff
             ):
-                raise ModelOutputError("检查点交接须返回 use_checkpoint=true、空 files 和简短 summary；原始输出已保留")
+                raise ModelOutputError("检查点交接须返回 use_checkpoint=true、空 files、非空 summary 和可选的受限 handoff；原始输出已保留")
         else:
             async def clarify_upstream(arguments):
                 from .clarifications import dispatch
@@ -1754,6 +1778,8 @@ class Runner:
                 )
                 if source["id"] in allowed
             ]
+        if handoff_only and (not draft or not draft.files):
+            raise NodeIncomplete("当前节点没有已保存的草稿，不能提交空检查点；请继续读取当前源码并保存实际修改。")
         if (
             draft
             and value.get("use_checkpoint") is True
@@ -1762,6 +1788,16 @@ class Runner:
             if not draft.files and not value["files"]:
                 raise NodeIncomplete("当前节点没有已保存的草稿，不能提交空检查点；请继续读取当前源码并保存实际修改。")
             value["files"] = {**draft.files, **value["files"]}
+            if handoff_only and "handoff" in value:
+                # Informational claims only: never use these to select files or checks.
+                handoff_record = {
+                    "unverified": True,
+                    "draft_revision": draft.status()["revision"],
+                    "attempt": self.store.get(record["id"])["data"].get("attempt"),
+                    "information": value["handoff"],
+                }
+                self.store.patch(record["id"], {"checkpoint_handoff": handoff_record})
+                self.event("node.checkpoint_handoff", "保留未验证的模型交接信息", record["id"], **handoff_record)
         if not value.get("required_unread") and self.store.get(record["id"])["data"].get("required_unread"):
             record_unread([])
         if definition["kind"] == "review" and value.get("verdict") in {"pass", "changes_requested"} and data.get("candidate_snapshot"):
@@ -2032,11 +2068,10 @@ class Runner:
                     on_output=output.capture,
                     on_command=started,
                     protect_workspace=action != "syntax",
-                    permitted_outputs=(
-                        self.project["data"].get("delivery_outputs", [])
-                        if action == "short"
-                        else ()
-                    ),
+                    permitted_outputs=[
+                        path for path in self.project["data"].get("delivery_outputs", [])
+                        if action == "short" or Path(path).suffix.lower() in delivery.BINARY_OUTPUTS
+                    ],
                     working_directory=config.cwd if action == "short" else "",
                 )
                 log = executed.pop("log")
@@ -2274,6 +2309,7 @@ class Runner:
                  "attempt": source["data"].get("attempt"), "artifact_version": source["data"].get("artifact_version")}
                 for dep in definition.get("depends_on", []) if (source := index.predecessor(record, dep))
             ]
+        attempt = self.store.get(record["id"])["data"].get("attempt", 0) + 1
         self.store.patch(
             record["id"],
             {
@@ -2282,8 +2318,9 @@ class Runner:
                 "ended_at": None,
                 "interrupt_requested": False,
                 "decision_request": None,
+                "checkpoint_handoff": None,
                 **({"resolved_dependencies": resolved} if self.data().get("graph", {}).get("loops") else {}),
-                "attempt": self.store.get(record["id"])["data"].get("attempt", 0) + 1,
+                "attempt": attempt,
             },
         )
         self.event("node.started", definition["title"], record["id"])
@@ -2406,6 +2443,9 @@ class Runner:
                             if checkpoint.files:
                                 handoff_prompt = (
                                     "仅提交平台已保存的检查点。返回 {\"use_checkpoint\":true,\"files\":{},\"summary\":\"简短交接\"}。"
+                                    "可选 handoff 对象仅允许 saved_files（最多20个文本项，每项最多512字符）、"
+                                    "pending_verification 和 next_step（均为最多2000字符的非空纯文本）。"
+                                    "这些只是未验证信息，不执行任何建议、不据此推断文件或测试状态；不要返回其他字段。"
                                     "平台会重新自检。不要请求工具或声称未经验证的结果。已保存文件："
                                     + json.dumps(list(checkpoint.files)[:20], ensure_ascii=False)
                                 )
@@ -2606,6 +2646,7 @@ class Runner:
                 )
                 result.update(
                     test_result={k: v for k, v in test.items() if k != "log"},
+                    test_result_attempt=attempt,
                     code_version=data["candidate_version"],
                     tests_hash=tests_hash,
                 )

@@ -84,6 +84,7 @@ function newCreationConversation() {
   localStorage.setItem("mas.creation.conversation", creationConversation.value);
 }
 const FileWorkspace = defineAsyncComponent(() => import("./components/FileWorkspace.vue"));
+const KnowledgePanel = defineAsyncComponent(() => import("./components/KnowledgePanel.vue"));
 import ProviderSettings from "./components/ProviderSettings.vue";
 const ModelActivity = defineAsyncComponent(() => import("./components/ModelActivity.vue"));
 import LiveCallPreview from "./components/LiveCallPreview.vue";
@@ -123,6 +124,8 @@ const projects = ref<RecordData[]>([]),
   busy = ref(""),
   notice = ref(""),
   error = ref("");
+const presentationEnvironment = ref<any>(null);
+const presentationChecking = ref(false);
 const graph = ref<Graph>(),
   graphDirty = ref(false),
   selected = ref(""),
@@ -453,6 +456,16 @@ async function refreshProviders() {
   const r = await api("/providers");
   boot.value.providers = r.providers;
   boot.value.default_provider = r.default;
+}
+async function checkPresentationEnvironment() {
+  presentationChecking.value = true;
+  try {
+    presentationEnvironment.value = await api('/environment/presentation');
+  } catch (e: any) {
+    tell(e.message);
+  } finally {
+    presentationChecking.value = false;
+  }
 }
 async function navigateProject(id: string) {
   if (busy.value) {
@@ -1790,6 +1803,15 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 可信本地模式直接执行生成项目；隔离模式需要配置容器环境。模型推理由所选
                 API 提供。
               </p>
+              <button type="button" class="quiet small" :disabled="presentationChecking" @click="checkPresentationEnvironment">
+                {{ presentationChecking ? '正在检查…' : '检查演示文稿工具' }}
+              </button>
+              <div v-if="presentationEnvironment" class="field-hint">
+                <p>平台后端 python-pptx：{{ presentationEnvironment.authoring.python_pptx_detected ? '已发现' : '未发现' }}；
+                  LibreOffice：{{ presentationEnvironment.renderers.libreoffice.detected ? '已发现' : '未发现' }}；
+                  PowerPoint：{{ presentationEnvironment.renderers.powerpoint.detected ? '已注册' : '未注册' }}。</p>
+                <p>仅检测平台宿主机；软件存在不代表 PPTX 已制作或逐页渲染成功。缺少工具时应先选择复用或配置方案及安装目录，平台不会在这里自动安装。</p>
+              </div>
             </div>
             <div class="button-row">
               <button @click="backup">备份元数据</button>
@@ -2110,6 +2132,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               { id: 'brief', label: '需求与资料' },
               { id: 'graph', label: '协作拓扑' },
               { id: 'files', label: '文档与代码' },
+              { id: 'knowledge', label: '项目知识' },
             ]"
             :class="{ active: view === tab.id }"
             @click="tab.id === 'brief' ? editBrief() : (view = tab.id)"
@@ -2808,6 +2831,12 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 </template>
               </div>
             </section>
+            <KnowledgePanel
+              v-if="view === 'knowledge'"
+              :key="project.id"
+              :project-id="project.id"
+              :documents="detail?.documents || []"
+            />
             <FileWorkspace
               v-if="fileWorkspaceVisited"
               v-show="view === 'files'"
