@@ -4,7 +4,8 @@ import json
 from pathlib import PurePosixPath
 
 from . import compaction
-from .config import DomainError
+from .config import CallTokenBudgetExceeded, DomainError
+from .providers import OutputLimitReached
 from .security import digest, redact
 from .store import now, uid
 
@@ -334,8 +335,10 @@ class NodeSession:
         )
 
     def sync_replies(self, data):
-        if data.get("instruction"):
-            checksum = digest(data["instruction"])
+        from .resume import instruction_for_node
+
+        if instruction := instruction_for_node(data, self.record):
+            checksum = digest(instruction)
             with self.store.connect(transaction=True) as db:
                 row = db.execute(
                     "SELECT data FROM objects WHERE id=?", (self.id,)
@@ -349,7 +352,7 @@ class NodeSession:
                         self.record["id"],
                         "user",
                         redact(
-                            "用户对当前运行追加的指令：\n" + data["instruction"],
+                            "用户对当前运行追加的指令：\n" + instruction,
                             self.secrets,
                         ),
                         kind="human_reply",
@@ -450,12 +453,21 @@ class NodeSession:
         initial = next((m for m in messages if m.get("kind") == "task"), None)
         summary = state.get("summary", "")
         base = (initial or {}).get("content", "") + summary
-        recent = self.project_tool_results(
-            [m for m in messages if m["seq"] > cutoff and m.get("kind") != "task"],
-            input_limit, base,
-        )
+        history = [m for m in messages if m["seq"] > cutoff and m.get("kind") != "task"]
+        bounded_retry = False
+        if input_limit and history and history[-1].get("kind") == "format_retry":
+            keep = {"human_reply", "qa_feedback", "question", "recovery", "validation_focus"}
+            tail = {m["seq"] for m in history[-6:]}
+            selected = [
+                m for m in history
+                if m["seq"] in tail or m.get("kind") in keep or m.get("images")
+            ]
+            if compaction.estimate(base) + sum(compaction.message_tokens(m) for m in selected) < input_limit * 0.75:
+                history = selected
+                bounded_retry = True
+        recent = self.project_tool_results(history, input_limit, base)
         prefix = (
-            compaction.select_prefix(base, recent, input_limit) if summarize else []
+            compaction.select_prefix(base, recent, input_limit) if summarize and not bounded_retry else []
         )
         compacted = False
         if prefix:
@@ -476,19 +488,24 @@ class NodeSession:
                     self.record["id"],
                 )
                 fingerprint = digest(json.dumps([prefix, summary], ensure_ascii=False, sort_keys=True))
+                use_index = state.get("failed_compaction") == fingerprint
                 try:
-                    if state.get("failed_compaction") == fingerprint:
-                        replacement = (
-                            "此前摘要：\n" + summary + "\n压缩失败后的历史记录索引（片段不代表完整结论，必要时回查原会话）：\n"
-                            + f"原会话 {self.id}，消息 {prefix[0]['seq']}–{prefix[-1]['seq']}。\n"
-                            + "\n".join(
-                                f"消息 {message['seq']} {message.get('kind', message['role'])}："
-                                + message["content"][:400]
-                                for message in prefix[-6:]
-                            )
-                        )
-                    else:
+                    if not use_index:
                         replacement = await summarize(prefix, summary)
+                except OutputLimitReached as error:
+                    use_index = True
+                    self.store.event(
+                        self.run_id, "node.session_compaction_output_limit",
+                        {"session_id": self.id, "call_id": getattr(error, "call_id", None)},
+                        self.record["id"],
+                    )
+                except CallTokenBudgetExceeded:
+                    use_index = True
+                    self.store.event(
+                        self.run_id, "node.session_compaction_budget",
+                        {"session_id": self.id, "through": prefix[-1]["seq"]},
+                        self.record["id"],
+                    )
                 except BaseException as error:
                     if isinstance(error, DomainError):
                         self.store.patch(self.id, {"failed_compaction": fingerprint})
@@ -499,6 +516,16 @@ class NodeSession:
                         self.record["id"],
                     )
                     raise
+                if use_index:
+                    replacement = (
+                        "此前摘要：\n" + summary + "\n压缩失败后的历史记录索引（片段不代表完整结论，必要时回查原会话）：\n"
+                        + f"原会话 {self.id}，消息 {prefix[0]['seq']}–{prefix[-1]['seq']}。\n"
+                        + "\n".join(
+                            f"消息 {message['seq']} {message.get('kind', message['role'])}："
+                            + message["content"][:400]
+                            for message in prefix[-6:]
+                        )
+                    )
                 if replacement:
                     compacted = True
                     cutoff = prefix[-1]["seq"]
@@ -560,7 +587,7 @@ class NodeSession:
             )
         if compacted and (
             state.get("compaction_count", 0) >= 2
-            or state.get("failed_compaction") == fingerprint
+            or use_index
         ):
             old_id = self.id
             new_id = "session-" + uid()

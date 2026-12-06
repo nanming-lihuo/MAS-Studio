@@ -1,5 +1,18 @@
 import type { ExecutionConfig, Project, ProjectDraft, RecordData, RuntimeBudgetDraft } from "./types";
 
+export function executionRoundByNode(nodes: Pick<RecordData, "id" | "created_at" | "data">[]) {
+  const rounds = new Map<string, number>();
+  let repairRound = 1;
+  for (const node of [...nodes].sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+    const round = Number(node.data.round) || 1;
+    if (!node.data.member_of && node.data.definition?.kind === "implementation")
+      repairRound = Math.max(repairRound, round);
+    const correction = String(node.data.stage_id ?? "").startsWith("test_correction_");
+    rounds.set(node.id, correction ? Math.max(round, repairRound) : round);
+  }
+  return rounds;
+}
+
 export function projectDraft(providerId = ""): ProjectDraft {
   return {
     name: "",
@@ -70,6 +83,7 @@ export function runtimeBudgetDraft(
     max_tokens: budget.max_tokens == null ? null : Math.min(50000000, budget.max_tokens + 200000),
     max_rounds: budget.max_rounds,
     max_node_steps: budget.max_node_steps ?? 10,
+    max_node_checks: budget.max_node_checks ?? 6,
     max_resource_rounds: budget.max_resource_rounds ?? 4,
     resume,
     delivery_max_seconds: seconds == null ? undefined : Math.min(604800, seconds + 300),

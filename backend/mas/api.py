@@ -57,7 +57,7 @@ from .files import (
 )
 from .git_objects import MARKER, OBJECT_STORE, manifest
 from .executors import capabilities, preflight
-from . import database
+from . import database, execution_inputs
 from . import workspaces
 from . import attachments, document_evidence, experiment_jobs, pdf_pages, knowledge
 from .revision_text import append_feedback
@@ -976,6 +976,22 @@ async def change_run_model(id: str, body: RuntimeModelInput):
     return runtime_model.amend(store, id, **body.model_dump())
 
 
+class ExecutionInputBinding(BaseModel):
+    confirm: bool
+    attachment_id: str
+    prefix: str
+    sha256: str
+
+
+@app.post("/api/runs/{id}/execution-input")
+async def bind_execution_input(id: str, body: ExecutionInputBinding):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    if body.confirm is not True:
+        raise DomainError("请确认将已答复的 CSV 原件绑定到运行")
+    return execution_inputs.bind(store, run, body.attachment_id, body.prefix, body.sha256)
+
+
 @app.post("/api/runs/{id}/verify-candidate")
 async def verify_candidate(id: str, body: dict):
     run = store.get(id, "run")
@@ -1290,7 +1306,8 @@ async def control(id: str, body: dict):
                         },
                     ]
         result = resume_run(
-            store, run, updates, instruction, retry_steps, retry_only=retry_only
+            store, run, updates, instruction, retry_steps, retry_only=retry_only,
+            scope_instruction=body.get("retry_nodes_only") is True and not awaiting_input,
         )
         startup_worker()
         return result
@@ -1409,6 +1426,7 @@ def run_call_summary(record):
         **record,
         "data": {key: data.get(key) for key in (
             "node_id", "model", "status", "provider_id", "reasoning_effort", "error",
+            "node_attempt", "error_category",
         ) if key in data},
     }
 
@@ -1539,6 +1557,10 @@ async def call_content(
         "offset": offset,
         "status": d["status"],
         "usage": d.get("usage", {}),
+        "usage_known": d.get("usage_known"),
+        "reservation_tokens": d.get("reservation_tokens"),
+        "error": d.get("error"),
+        "error_category": d.get("error_category"),
         "model": d["model"],
         "provider_id": d["provider_id"],
         "reasoning_effort": d.get("reasoning_effort", "auto"),
@@ -2716,6 +2738,12 @@ async def assistant_job(body: dict):
     payload = body.get("payload") or {}
     if kind not in {"chat", "plan"} or not isinstance(payload, dict):
         raise DomainError("不支持的助手任务")
+    max_calls = body.get("max_calls", ASSISTANT_MAX_CALLS)
+    if type(max_calls) is not int or not 1 <= max_calls <= ASSISTANT_MAX_CALLS:
+        raise DomainError(f"领航调用上限须为 1 到 {ASSISTANT_MAX_CALLS} 的整数")
+    allow_fallback = body.get("allow_fallback", True)
+    if type(allow_fallback) is not bool:
+        raise DomainError("领航的供应商回退设置须为布尔值")
     p = project(pid) if pid else None
     if kind == "plan" and not p:
         raise DomainError("请先选择项目")
@@ -2771,10 +2799,11 @@ async def assistant_job(body: dict):
         "phase": "等待后台调度",
         "provider_id": provider_id,
         "model": model,
+        "allow_fallback": allow_fallback,
         "reasoning_effort": effort,
         "context_input_tokens": config.get("context_input_tokens"),
         "budget": {
-            "max_calls": ASSISTANT_MAX_CALLS,
+            "max_calls": max_calls,
             "max_tokens": 1_000_000,
             "output_tokens": min(
                 ASSISTANT_OUTPUT_TOKENS,

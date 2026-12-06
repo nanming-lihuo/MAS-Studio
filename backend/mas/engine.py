@@ -17,7 +17,7 @@ from .run_config import config_for, delivery_gap, entry_program
 from tempfile import TemporaryDirectory
 from .tracked_temp import tracked_temporary
 
-from .config import DomainError
+from .config import CallTokenBudgetExceeded, DomainError
 from .files import (
     root_for,
     copy_text,
@@ -34,8 +34,9 @@ from .files import (
     candidate_version,
 )
 from .graph import validate, inspect
-from .providers import ModelOutputError, Providers, ProviderFailure, RepeatedOutput, image_context, json_output
+from .providers import ModelOutputError, Providers, ProviderFailure, OutputLimitReached, RepeatedOutput, image_context, json_output
 from .prompts import BASE, DRAFT_EDITING, stage_instruction
+from .resume import instruction_for_node
 from .security import safe_path, digest, redact
 from .store import now, uid
 from .executors import ExecutionLog, LogLimitExceeded, execute
@@ -52,6 +53,7 @@ from . import (
     database,
     delivery,
     document_evidence,
+    execution_inputs,
     experiment_jobs,
     git_objects,
     pdf_pages,
@@ -62,6 +64,38 @@ from .catalog import current_reviews, run_evidence, write_report_index
 from .resources import Resources, ResourceLimitExceeded, VISUAL_SKILL_REF
 from .tool_runtime import ToolRuntime, recover as recover_tool
 from .skills import DOCUMENT_VISUAL_SKILL, catalog as skill_catalog, for_node
+
+def _parse_error_may_contain_edit(text):
+    """Only dismiss edit ambiguity for a complete, isolated non-edit envelope.
+
+    Incomplete objects, prose, multiple objects and tool tags may conceal an
+    unexecuted request. A stray closing delimiter cannot introduce one.
+    """
+    clean = text.strip()
+    if clean and not re.search(r'[{}<>`]', clean):
+        return False
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        value, end = json.JSONDecoder(object_pairs_hook=unique_object).raw_decode(clean)
+    except (ValueError, RecursionError):
+        return True
+    if not isinstance(value, dict) or not re.fullmatch(r"[\s}\]]+", clean[end:]):
+        return True
+    readonly = {"read", "search", "find", "view_pdf", "web_search"}
+    terminal = {"status", "summary", "files", "use_checkpoint", "handoff",
+                "required_unread", "decision_request", "questions"}
+    keys = set(value)
+    return not (bool(keys & readonly) and keys <= readonly | {"index_offset"}
+                or bool(keys & terminal) and keys <= terminal)
+
 
 TERMINAL = {
     "passed",
@@ -76,6 +110,10 @@ TERMINAL = {
 }
 
 
+class IncompleteDecisionOutput(ModelOutputError):
+    """A status label alone does not establish a question for the user."""
+
+
 class NodeDecision(DomainError):
     def __init__(self, value, role, secrets):
         def text(item, limit):
@@ -88,14 +126,22 @@ class NodeDecision(DomainError):
         questions = value.get("questions")
         if isinstance(questions, list):
             questions = "；".join(text(item, 240) for item in questions[:5])
-        question = text(
-            request.get("question") or questions or value.get("summary"), 800
-        )
+        question = text(request.get("question"), 800) or text(questions, 800)
         options = request.get("options")
+        missing = value.get("required_unread")
+        missing = (
+            [entry for item in missing[:12] if (entry := text(item, 500))]
+            if isinstance(missing, list) else []
+        )
+        reason = text(request.get("reason"), 1000)
+        if missing and not reason:
+            reason = ("尚未读取的依据：" + "；".join(missing))[:1000]
+        if not question and not missing:
+            raise IncompleteDecisionOutput("节点标记了需要答复，但没有说明具体问题或缺失资料")
         self.request = {
             "id": uid(),
-            "question": question or "请确认这一阶段需要采用的要求或定义。",
-            "reason": text(request.get("reason"), 1000),
+            "question": question or "请补充或指明以下缺失依据的位置。",
+            "reason": reason,
             "options": (
                 [option for item in options[:5] if (option := text(item, 400))]
                 if isinstance(options, list)
@@ -493,16 +539,22 @@ class Runner:
                 self.copy_candidate_suite(frozen, scratch)
             else:
                 copy_text(frozen, scratch)
-            return await execute(
+            data = self.data()
+            data_env = execution_inputs.stage(self.store, data, scratch) if include_new_tests else None
+            result = await execute(
                 self.project["data"]["executor"],
                 scratch,
                 protect_workspace=True,
+                data_env=data_env,
                 permitted_outputs=[
                     path for path in self.project["data"].get("delivery_outputs", [])
                     if Path(path).suffix.lower() in delivery.BINARY_OUTPUTS
                 ],
                 **options,
             )
+            if data_env:
+                result["execution_input"] = data["execution_input"]
+            return result
 
     async def prepare_baseline(self):
         data = self.data()
@@ -633,8 +685,8 @@ class Runner:
                 "可在最终 JSON 的 delete_files 中显式删除以下同名成果。若无需写文件，files 返回空对象；保留其他现有文件。允许删除的路径："
                 + json.dumps(definition["removable_outputs"], ensure_ascii=False)
             )
-        if data.get("instruction"):
-            parts.append("本轮追加指令（注意适用范围）：\n" + data["instruction"])
+        if instruction := instruction_for_node(data, record):
+            parts.append("本轮追加指令（注意适用范围）：\n" + instruction)
         if decisions := data.get("confirmed_decisions"):
             parts.append(
                 "本次运行此前答复的索引（其中源码和日志是历史版本，不能代替当前候选；完整答复见 evidence:runtime）：\n"
@@ -691,9 +743,10 @@ class Runner:
             "budget": data.get("budget"),
             "calls_reserved": data.get("calls_reserved", 0),
             "tokens_charged": data.get("tokens_charged", 0),
-            "instruction": data.get("instruction", ""),
+            "instruction": instruction_for_node(data, record),
             "input_revision": data.get("input_revision", 0),
             "confirmed_decisions": data.get("confirmed_decisions", []),
+            "execution_input": data.get("execution_input"),
             "scope": "平台记录的运行事实，不是模型生成声明。平台调用预算与项目算法求值预算不同；平台缺环境或额度会由执行器明确返回，不需要项目节点索取供应商内部账本或管理凭据。",
         }
         resources.add(
@@ -951,10 +1004,11 @@ class Runner:
             "\n节点执行规则：读取源码和原文、查日志、实现修复及运行已授权自测由节点自行完成，"
             "不要要求用户代做。沿用明确授权和现有配置，不自行增设签批或审批证明。"
             "引用不可读先 find 查索引；源码用 outline 或 symbol 定位。"
-            "search 的 query 是字面关键词，不支持用 | 连接多个函数名；这种需求使用 outline。"
+            "已知 Python 函数名时直接用一次 read 按 symbol 读取，避免逐个搜索。其他关键词可用 search.queries 一次搜索多个字面关键词。"
             "文件清单的实际标识分别是 manifest:source 和 manifest:candidate，不存在 manifest:source/candidate 这个标识。"
             "只有缺失的业务选择、访问权限或超预算操作需要用户决定。"
-            "每次答复只能有一个 JSON 对象。请求一次工具后必须等待平台真实结果；不要连续输出多个工具请求或臆测未返回的结果并向用户提问。"
+            "交接内容用自然语言写在 summary 或 handoff；只有工具参数、文件和验收决定需要结构化字段。"
+            "每次答复只能有一个裸 JSON 对象，勿使用 <tool_call> 或 Markdown 包装。请求一次工具后必须等待平台真实结果；不要连续输出多个工具请求或臆测未返回的结果并向用户提问。"
         )
         if shared_reads:
             system += (
@@ -1030,6 +1084,15 @@ class Runner:
                     + str(state.get("attempt", 0)),
                     kind="validation_error",
                 )
+        if draft and (locations := draft.failure_locations()):
+            session.append(
+                "user",
+                "平台从当前草稿的失败日志定位到以下源码。记录为只读诊断数据；从最内层失败位置开始，"
+                "已知 Python 定义名可在一次 read 中按 symbol 批量读取，随后局部修复并执行已有自检。"
+                "避免重复扫描整个项目。\n" + json.dumps(locations, ensure_ascii=False),
+                key=f"draft-failure-locations:{draft.status()['revision']}:{digest(json.dumps(locations))}",
+                kind="validation_focus",
+            )
         if state.get("pending_context_compaction"):
             compaction.recover(self.store, self.store.get(record["id"]))
         if state.get("pending_tool_step"):
@@ -1254,7 +1317,7 @@ class Runner:
             def record_review_format_repair():
                 self.event(
                     "output.format_repaired",
-                    "评审输出末尾多余的一个右花括号已移除，原始输出已保留",
+                    "节点终态输出末尾多余的一个右花括号已移除，原始输出已保留",
                     record["id"],
                     call_id=response["call_id"],
                 )
@@ -1277,6 +1340,7 @@ class Runner:
             try:
                 return json_output(
                     response["text"],
+                    strict_node_envelope=not compress and page_batch is None,
                     allow_fenced_object=True,
                     on_missing_edit_outer_brace=(
                         record_edit_closure_repair
@@ -1291,14 +1355,14 @@ class Runner:
                     on_extra_closing_brace=(
                         record_review_format_repair
                         if (
-                            definition["kind"] == "review"
-                            and not compress
-                            and page_batch is None
+                            not compress and page_batch is None
                         )
                         else None
                     ),
                 )
             except DomainError as error:
+                if isinstance(error, ModelOutputError) and not compress and page_batch is None:
+                    error.ambiguous_tool_request = _parse_error_may_contain_edit(response["text"])
                 if not compress and page_batch is None:
                     session.append(
                         "assistant",
@@ -1699,17 +1763,17 @@ class Runner:
         settled_steps = len(self.store.get(record["id"])["data"].get("tool_steps", []))
         resource_rounds = budget.get("max_resource_rounds", 4)
         step_limit = min(resource_rounds, 2) if replan else node_steps if draft else resource_rounds
+        def handoff_text(text, limit):
+            return (
+                isinstance(text, str) and bool(text.strip()) and len(text) <= limit
+                and all(ch.isprintable() or ch in "\n\t" for ch in text)
+                and not any(secret and secret in text for secret in self.providers.secrets())
+            )
+
         if handoff_only:
             value = await call(prompt)
             handoff = value.get("handoff")
-            def handoff_text(text, limit):
-                return (
-                    isinstance(text, str) and bool(text.strip()) and len(text) <= limit
-                    and all(ch.isprintable() or ch in "\n\t" for ch in text)
-                    and not any(secret and secret in text for secret in self.providers.secrets())
-                )
-
-            valid_handoff = "handoff" not in value or (
+            valid_handoff = "handoff" not in value or handoff_text(handoff, 2000) or (
                 isinstance(handoff, dict)
                 and not (set(handoff) - {"saved_files", "pending_verification", "next_step"})
                 and all(
@@ -1722,7 +1786,7 @@ class Runner:
             if set(value) - {"summary", "files", "use_checkpoint", "handoff"} or (
                 value.get("use_checkpoint") is not True
                 or value.get("files") != {}
-                or not handoff_text(value.get("summary"), 2000)
+                or not handoff_text(value.get("summary", handoff), 2000)
                 or not valid_handoff
             ):
                 raise ModelOutputError("检查点交接须返回 use_checkpoint=true、空 files、非空 summary 和可选的受限 handoff；原始输出已保留")
@@ -1768,6 +1832,8 @@ class Runner:
                 on_web_search=(lookup_public if web_permission != "deny" else None),
                 on_clarify=clarify_upstream if definition.get('depends_on') and not replan else None,
             )
+        if "summary" not in value and isinstance(value.get("files"), dict) and handoff_text(value.get("handoff"), 2000):
+            value["summary"] = value["handoff"]
         if isinstance(request := value.get("decision_request"), dict):
             refs = request.get("source_refs")
             allowed = refs[:8] if isinstance(refs, list) else []
@@ -1786,9 +1852,11 @@ class Runner:
             and isinstance(value.get("files"), dict)
         ):
             if not draft.files and not value["files"]:
+                if definition["kind"] == "tests":
+                    raise ModelOutputError("测试节点没有已保存的草稿，请直接在 files 提交实际新增测试，省略 use_checkpoint")
                 raise NodeIncomplete("当前节点没有已保存的草稿，不能提交空检查点；请继续读取当前源码并保存实际修改。")
             value["files"] = {**draft.files, **value["files"]}
-            if handoff_only and "handoff" in value:
+            if handoff_only and "handoff" in value and not self.store.get(record["id"])["data"].get("interrupted_edit_guard"):
                 # Informational claims only: never use these to select files or checks.
                 handoff_record = {
                     "unverified": True,
@@ -1930,8 +1998,10 @@ class Runner:
                 )
             ]
         count = sum(item["attempt"] == attempt for item in checks)
-        if not submission and len(checks) >= self.data()["budget"].get("max_node_checks", 6):
-            return {"error": "节点草稿试跑预算已用完"}
+        if not submission:
+            max_checks = self.data()["budget"].get("max_node_checks", 6)
+            if len(checks) >= max_checks:
+                return {"error": f"节点草稿试跑预算已用完（累计已用 {len(checks)}/{max_checks}）"}
         if not submission and not checkpoint and count >= 2:
             return {"error": "本次节点尝试的两次自检已用完"}
         if not isinstance(request, dict) or request.get("action") not in (
@@ -2058,6 +2128,7 @@ class Runner:
                         record["id"],
                         action=action,
                     )
+                data_env = execution_inputs.stage(self.store, data, scratch) if action != "syntax" else None
                 executed = await execute(
                     executor,
                     scratch,
@@ -2065,6 +2136,7 @@ class Runner:
                     min(60, data["budget"]["test_timeout"]),
                     program=program,
                     runtime_env=runtime_env,
+                    data_env=data_env,
                     on_output=output.capture,
                     on_command=started,
                     protect_workspace=action != "syntax",
@@ -2076,6 +2148,8 @@ class Runner:
                 )
                 log = executed.pop("log")
                 result.update(executed)
+                if data_env:
+                    result["execution_input"] = data["execution_input"]
                 # The executor appends integrity failures after stdout capture.
                 if executed.get("integrity_changes"):
                     output.capture("\n" + log.rsplit("\n", 1)[-1])
@@ -2210,11 +2284,14 @@ class Runner:
             )
             files = {}
             for result in results:
+                # Do not let a different member's question conceal an error.
+                # Member questions are already persisted by member().
+                if isinstance(result, BaseException) and not isinstance(result, NodeDecision):
+                    raise result
+            for result in results:
                 if isinstance(result, NodeDecision):
                     raise result
             for p, result in zip(packages, results):
-                if isinstance(result, BaseException):
-                    raise result
                 if not isinstance(result.get("files"), dict) or set(
                     result["files"]
                 ) != set(p["files"]):
@@ -2353,17 +2430,22 @@ class Runner:
                         + previous_error
                     )
                 response_attempts = 3 if kind == "implementation" else 2
-                format_retry_used = False
-                handoff_prompt = ""
-                for response_attempt in range(response_attempts):
+                format_retries = 0
+                last_retry_steps = 0
+                check_failures = 0
+                interrupted_edit_guard = self.store.get(record["id"])["data"].get(
+                    "interrupted_edit_guard"
+                )
+                single_draft = kind in {"implementation", "tests"} and definition.get("mode", "single") == "single"
+                # One extra correction is only available after a durably saved edit.
+                total_attempts = response_attempts + int(kind == "implementation") + int(single_draft)
+                for response_attempt in range(total_attempts):
                     try:
                         value = (
                             await self.team(record, prompt)
                             if definition.get("mode", "single") != "single"
-                            else await self.model(record, BASE, handoff_prompt, handoff_only=True)
-                            if handoff_prompt else await self.model(record, BASE, prompt)
+                            else await self.model(record, BASE, prompt)
                         )
-                        handoff_prompt = ""
                         if value.get("status") == "needs_input":
                             raise NodeDecision(
                                 value, definition["title"], self.providers.secrets()
@@ -2373,6 +2455,25 @@ class Runner:
                                 "节点明确报告尚未完成，未发布本次文件或完成阶段。"
                                 + redact(str(value.get("summary", "")), self.providers.secrets())[:1200]
                             )
+                        if interrupted_edit_guard is not None:
+                            steps = self.store.get(record["id"])["data"].get("tool_steps", [])
+                            later_steps = steps[interrupted_edit_guard["tool_steps"]:]
+                            saved_draft = NodeDraft(self, record, Resources())
+                            saved_revision = saved_draft.status()["revision"]
+                            baseline_hash = interrupted_edit_guard.get("files_hash")
+                            saved_hash = digest(json.dumps(saved_draft.files, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+                            if saved_revision <= interrupted_edit_guard["revision"] or not any(
+                                step.get("status") == "succeeded"
+                                and "draft:edit" in step.get("effects", [])
+                                for step in later_steps
+                            ) or not isinstance(baseline_hash, str) or saved_hash == baseline_hash or (
+                                not isinstance(value.get("files"), dict)
+                                or any(value["files"].get(path) != content for path, content in saved_draft.files.items())
+                            ):
+                                raise NodeIncomplete(
+                                    "上次无效的工具请求未执行，草稿未产生新修改。"
+                                    "请检查原调用和草稿，再恢复同一节点。"
+                                )
                         deletions = self.stage_deletions(
                             definition, record["data"]["round"], value
                         )
@@ -2413,7 +2514,8 @@ class Runner:
                                         self.store, self.store.get(record["id"]),
                                         self.providers.secrets(),
                                     ).append("user", feedback, kind="validation_error")
-                                if response_attempt == response_attempts - 1:
+                                check_failures += 1
+                                if check_failures >= response_attempts:
                                     raise DomainError(
                                         f"节点提交前{check_name}仍未通过，草稿已保存，可继续同一节点。"
                                         + (" 日志：" + validation["log"] if validation.get("log") else "")
@@ -2422,36 +2524,61 @@ class Runner:
                                 continue
                         break
                     except DomainError as e:
-                        if isinstance(e, ProviderFailure) and not isinstance(e, RepeatedOutput):
+                        ambiguous = (
+                            isinstance(e, (OutputLimitReached, RepeatedOutput))
+                            or isinstance(e, ModelOutputError) and getattr(e, "ambiguous_tool_request", False)
+                        )
+                        if ambiguous and kind == "implementation" and definition.get("mode", "single") == "single":
+                            baseline_draft = NodeDraft(self, record, Resources())
+                            interrupted_edit_guard = {
+                                "revision": baseline_draft.status()["revision"],
+                                "files_hash": digest(json.dumps(baseline_draft.files, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
+                                "tool_steps": len(self.store.get(record["id"])["data"].get("tool_steps", [])),
+                            }
+                            self.store.patch(record["id"], {
+                                "interrupted_edit_guard": interrupted_edit_guard,
+                            })
+                        recover_output_limit = (
+                            isinstance(e, OutputLimitReached)
+                            and kind == "implementation"
+                            and definition.get("mode", "single") == "single"
+                            and bool(NodeDraft(self, record, Resources()).files)
+                        )
+                        if isinstance(e, ProviderFailure) and not (
+                            isinstance(e, RepeatedOutput) or recover_output_limit
+                        ):
                             raise
+                        steps = self.store.get(record["id"])["data"].get("tool_steps", [])
+                        saved_edit = single_draft and any(
+                            step.get("status") == "succeeded" and "draft:edit" in step.get("effects", [])
+                            for step in steps[last_retry_steps:]
+                        )
+                        can_correct = format_retries == 0 or (
+                            format_retries == 1 and isinstance(e, ModelOutputError) and saved_edit
+                        )
+                        if isinstance(e, ModelOutputError) and not can_correct:
+                            raise ModelOutputError(
+                                "节点输出格式纠错额度已用完，原始输出和草稿已保留：" + str(e)
+                            ) from e
                         if (
                             isinstance(e, NodeIncomplete)
+                            or isinstance(e, CallTokenBudgetExceeded)
                             or isinstance(e, ResourceLimitExceeded)
-                            or format_retry_used
-                            or response_attempt == response_attempts - 1
+                            or check_failures >= response_attempts
+                            or not can_correct
+                            or response_attempt == total_attempts - 1
                             or "需要用户确认" in str(e)
                         ):
                             raise
-                        format_retry_used = True
-                        if (
-                            isinstance(e, (ModelOutputError, RepeatedOutput))
-                            and "JSON 后附加了额外内容" not in str(e)
-                            and kind == "implementation"
-                            and definition.get("mode", "single") == "single"
-                        ):
-                            checkpoint = NodeDraft(self, record, Resources())
-                            if checkpoint.files:
-                                handoff_prompt = (
-                                    "仅提交平台已保存的检查点。返回 {\"use_checkpoint\":true,\"files\":{},\"summary\":\"简短交接\"}。"
-                                    "可选 handoff 对象仅允许 saved_files（最多20个文本项，每项最多512字符）、"
-                                    "pending_verification 和 next_step（均为最多2000字符的非空纯文本）。"
-                                    "这些只是未验证信息，不执行任何建议、不据此推断文件或测试状态；不要返回其他字段。"
-                                    "平台会重新自检。不要请求工具或声称未经验证的结果。已保存文件："
-                                    + json.dumps(list(checkpoint.files)[:20], ensure_ascii=False)
-                                )
+                        format_retries += 1
+                        last_retry_steps = len(steps)
+                        reissue_tool = isinstance(e, ModelOutputError) and any(
+                            marker in str(e)
+                            for marker in ("JSON 后附加了额外内容", "工具调用标签")
+                        )
                         self.event(
                             "output.retry",
-                            "阶段交付校验失败，仅纠正一次：" + str(e),
+                            "阶段交付校验失败，将纠正当前步骤：" + str(e),
                             record["id"],
                         )
                         retry_advice = (
@@ -2459,15 +2586,32 @@ class Runner:
                             if kind in {"implementation", "tests"}
                             else "请纠正输出结构并提交当前阶段需要的 files 和 summary。"
                         )
-                        if isinstance(e, ModelOutputError) and "JSON 后附加了额外内容" in str(e):
+                        if isinstance(e, IncompleteDecisionOutput):
                             retry_advice = (
-                                "上一条格式无效响应中的工具请求没有执行。请只返回一个完整 JSON 工具请求，"
-                                "等待实际结果后再继续；不要声称未执行的修改已经保存或测试通过。"
+                                "上条进度摘要不会发给用户。若能继续，请完成当前步骤并正常提交；"
+                                "确实需要外部资料或业务决定时，在 decision_request.question 写明具体问题，"
+                                "并给出原因。不要把已有草稿状态当成待答复事项。"
+                            )
+                        elif recover_output_limit:
+                            retry_advice = (
+                                "供应商明确报告单次输出触顶。未完成的请求不能视为已执行。"
+                                "现在只提交一个简短 JSON 对象：若已有确切代码锚点，只用 draft.edit.replace 修改一处；"
+                                "缺少锚点时，用 read 请求一个具体符号或短行段。不要重写文件，不输出文字说明。"
+                            )
+                        elif reissue_tool or ambiguous:
+                            retry_advice = (
+                                "上一条格式无效响应中的工具请求没有执行。请只返回一个完整 JSON 对象，不要附加说明或多个动作；"
+                                "等待实际结果后再继续，不要声称未执行的修改已经保存或测试通过。"
                             )
                         elif kind == "implementation" and not NodeDraft(self, record, Resources()).files:
                             retry_advice = (
                                 "当前没有已保存的草稿，不得声称提交检查点。请纠正输出结构并继续当前节点，用合法的单个 JSON 请求工具，"
                                 "等待实际结果后局部修改并保存草稿、自测。不要通过提交无关文档来填充 files。"
+                            )
+                        elif kind == "tests" and not NodeDraft(self, record, Resources()).files:
+                            retry_advice = (
+                                "当前测试节点无草稿，省略 use_checkpoint。请阅读冻结候选，在 files 里提交实际新增的测试及摘要；"
+                                "确有资料缺项时，按待确认事项格式提出具体问题。"
                             )
                         if (
                             kind == "tests" and self.project["data"]["profile"] in {"standard", "light"}
@@ -2482,7 +2626,7 @@ class Runner:
                             ).append(
                                 "user",
                                 "平台交付校验失败：" + str(e) + "。" + retry_advice,
-                                kind="validation_error",
+                                kind="format_retry" if isinstance(e, (ModelOutputError, OutputLimitReached, RepeatedOutput)) else "validation_error",
                             )
                         prompt += (
                             "\n前次响应未能提交可用产物，原因："
@@ -2490,6 +2634,8 @@ class Runner:
                             + "。"
                             + retry_advice
                         )
+                else:
+                    raise DomainError("节点提交尝试达到总上限，草稿和日志已保留")
                 self.require_settled_tools(record)
                 files = value["files"]
                 produced_artifacts = []

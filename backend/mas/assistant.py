@@ -411,6 +411,11 @@ class Assistant:
                         project_id=self.job["project_id"],
                         reasoning_effort=self.data.get("reasoning_effort") or "auto",
                         max_output=output_limit or self.data["budget"]["output_tokens"],
+                        **(
+                            {"allow_fallback": False}
+                            if self.data.get("allow_fallback") is False
+                            else {}
+                        ),
                     )
                 )["text"],
                 allow_extra_data=True,

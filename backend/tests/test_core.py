@@ -70,15 +70,43 @@ def test_running_tool_budget_can_increase_past_the_project_default_cap(store):
         "calls_reserved": 4, "tokens_charged": 12000,
     })
     updated = amend(store, run["id"], {
-        "max_node_steps": 38, "max_resource_rounds": 13,
+        "max_node_steps": 68, "max_resource_rounds": 13,
     })["data"]
-    assert updated["budget"]["max_node_steps"] == 38
+    assert updated["budget"]["max_node_steps"] == 68
     assert updated["budget"]["max_resource_rounds"] == 13
     assert (updated["calls_reserved"], updated["tokens_charged"]) == (4, 12000)
     with pytest.raises(DomainError):
-        amend(store, run["id"], {"max_node_steps": 61})
+        amend(store, run["id"], {"max_node_steps": 121})
     with pytest.raises(DomainError):
         amend(store, run["id"], {"max_resource_rounds": 61})
+
+
+@pytest.mark.parametrize("value", [True, False, None, 0, 1, 5, 21, 6.0, "7"])
+def test_node_check_budget_rejects_invalid_amendments(store, value):
+    run = store.create("run", {
+        "budget": {"max_calls": 60, "max_tokens": 300000},
+        "calls_reserved": 4, "tokens_charged": 12000,
+    })
+    with pytest.raises(DomainError):
+        amend(store, run["id"], {"max_node_checks": value})
+    assert store.get(run["id"])["data"] == run["data"]
+
+
+def test_node_check_budget_amendment_bounds_and_usage(store):
+    run = store.create("run", {
+        "budget": {"max_calls": 60, "max_tokens": 300000},
+        "calls_reserved": 4, "tokens_charged": 12000,
+    })
+    assert amend(store, run["id"], {"max_node_checks": 6})["data"]["budget"]["max_node_checks"] == 6
+    updated = amend(store, run["id"], {"max_node_checks": 20})["data"]
+    assert updated["budget"]["max_node_checks"] == 20
+    assert (updated["calls_reserved"], updated["tokens_charged"]) == (4, 12000)
+    with pytest.raises(DomainError):
+        amend(store, run["id"], {"max_node_checks": 19})
+    low = store.create("run", {"budget": {
+        "max_calls": 60, "max_tokens": 300000, "max_node_checks": 1,
+    }})
+    assert amend(store, low["id"], {"max_node_checks": 1})["data"]["budget"]["max_node_checks"] == 1
 
 
 def test_planning_prompt_calls_for_data_provenance_without_fixed_node_count():
@@ -345,7 +373,13 @@ def test_repetitive_generation_gets_one_bounded_correction(store, tmp_path, repe
     runner = build_runner(store, tmp_path, RepetitionRunner)
     asyncio.run(runner.run_job())
     assert runner.attempts == 2
-    assert runner.data()['status'] == ('waiting_provider' if repeats_twice else 'passed')
+    assert runner.data()['status'] == ('waiting_provider' if repeats_twice else 'failed')
+    implementation = runner.latest()['implementation']['data']
+    if not repeats_twice:
+        assert '上次无效的工具请求未执行' in implementation['error']
+        assert not (runner.work / 'service.py').exists()
+    # test_repeated_output_can_continue_after_valid_local_edits exercises the
+    # successful correction with real draft.edit tool steps and a checked commit.
 
 
 @pytest.mark.parametrize("status", ["blocked", "incomplete", "failed", "error"])
@@ -764,10 +798,13 @@ def test_legacy_node_recovers_listed_pdf_pages_at_final_step(
         return {"text": json.dumps(result), "call_id": "fixture"}
 
     monkeypatch.setattr(runner.providers, "generate", generate)
-    assert (
-        asyncio.run(runner.model(node, "fixture", "task"))["summary"]
-        == "Evidence available"
-    )
+    result = asyncio.run(runner.model(node, "fixture", "task"))
+    if response_kind == "needs_input":
+        assert result == {"status": "needs_input", "required_unread": missing}
+        assert seen_pages == []
+        assert document_evidence.shared_pages(store, doc["id"]) == []
+        return
+    assert result["summary"] == "Evidence available"
     assert seen_pages == [12, 13, 14, 15, 16, 18, 19, 20]
     assert runner.data()["skill_snapshot"] == []
     assert len(document_evidence.shared_pages(store, doc["id"])) == 8
@@ -901,10 +938,9 @@ def test_document_skill_automatically_retrieves_pages_and_shares_evidence(
             first_call = False
             assert "转写保留顺序" not in prompt
             value = {
-                "status": "needs_input",
-                "decision_request": {
-                    "question": "请平台回传 required.pdf 第 1–4 页的原页"
-                },
+                "required_document_pages": {
+                    "ref": "doc:" + doc["id"], "pages": [1, 2, 3, 4]
+                }
             }
         else:
             assert all(f"Page {page} checked" in prompt for page in range(1, 5))
@@ -934,6 +970,51 @@ def test_document_skill_automatically_retrieves_pages_and_shares_evidence(
     )
     assert asyncio.run(runner.model(later, "fixture", "task"))["summary"] == "Verified"
     assert observed == [[1, 2, 3], [4]]
+
+
+@pytest.mark.parametrize("include_page_request", [False, True])
+def test_pending_document_pages_preserve_redacted_missing_evidence_without_reading(
+    store, tmp_path, monkeypatch, include_page_request
+):
+    from PIL import Image
+    from mas import document_evidence
+    from mas.providers import image_context
+    from mas.skills import snapshot
+
+    runner = build_runner(store, tmp_path, Runner)
+    source = tmp_path / "pending.pdf"
+    Image.new("RGB", (24, 20), "white").save(source)
+    doc = store.create(
+        "document", {"name": source.name, "source_path": str(source), "text": "indexed"},
+        project_id=runner.project["id"],
+    )
+    runner.update(document_ids=[doc["id"]], document_visuals_via_skill=True,
+                  skill_snapshot=snapshot(store, {}))
+    node = runner.ensure_node(runner.data()["graph"]["nodes"][0], 1)
+    secret = "fixture-secret-token-123456"
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(image_context.get())
+        response = {
+            "status": "needs_input",
+            "required_unread": ["第1页原页未读取 " + secret, "x" * 2000],
+        }
+        if include_page_request:
+            response["required_document_pages"] = {"ref": "doc:" + doc["id"], "pages": [1]}
+        return {"text": json.dumps(response), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    monkeypatch.setattr(runner.providers, "secrets", lambda: [secret])
+    asyncio.run(runner.stage(node))
+    result = store.get(node["id"])["data"]
+    assert result["status"] == "needs_input"
+    reason = result["decision_request"]["reason"]
+    assert "第1页原页未读取" in reason and "[已脱敏]" in reason
+    assert len(reason) <= 1000 and secret not in json.dumps(result, ensure_ascii=False)
+    assert len(calls) == 1 and not calls[0]
+    assert document_evidence.shared_pages(store, doc["id"]) == []
+    assert secret not in json.dumps(store.events(runner.id), ensure_ascii=False)
 
 
 def test_single_page_transcription_uses_shared_evidence_and_preserves_long_text(
@@ -1208,6 +1289,28 @@ def test_office_busy_conversion_reports_actionable_prerequisite(tmp_path, monkey
     with pytest.raises(ValueError, match='拒绝后台转换'):
         office_preview.as_pdf(str(source), (source.stat().st_size, 0, 0))
     assert cleaned == [True]
+
+
+def test_parallel_member_error_is_not_hidden_by_other_member_question(store, tmp_path):
+    from mas.providers import ProviderOutcomeUnknown
+
+    class MixedRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record['data']['team_slot'].endswith(' 1'):
+                return {'status': 'needs_input', 'decision_request': {'question': 'Confirm?'}}
+            raise ProviderOutcomeUnknown('provider result unknown', 502)
+
+    runner = build_runner(store, tmp_path, MixedRunner)
+    definition = {'id': 'team-mixed', 'title': 'Team', 'kind': 'implementation',
+                  'role': 'build', 'mode': 'parallel',
+                  'work_packages': [{'files': ['a.py']}, {'files': ['b.py']}]}
+    parent = runner.ensure_node(definition, 1)
+    with pytest.raises(ProviderOutcomeUnknown):
+        asyncio.run(runner.team(parent, 'build'))
+    members = [n for n in store.list('node', parent_id=runner.id, limit=1000)
+               if n['data'].get('member_of') == parent['id']]
+    assert sorted(n['data']['status'] for n in members) == ['interrupted', 'needs_input']
+    assert next(n for n in members if n['data']['status'] == 'needs_input')['data']['decision_request']
 
 
 def test_team_search_approval_survives_new_member_attempt(store, tmp_path, monkeypatch):
@@ -2036,6 +2139,39 @@ def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp
     asyncio.run(run_checks())
     assert not (runner.work / "draft.py").exists()
     assert len(store.get(record["id"])["data"]["development_checks"]) == 2
+
+
+def test_node_check_budget_resume_and_amendment_preserve_accumulated_checks(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    request = {"action": "syntax", "target": "draft.py", "files": {"draft.py": "value = 1\n"}}
+
+    async def exercise():
+        for attempt in range(1, 4):
+            store.patch(record["id"], {"attempt": attempt})
+            for _ in range(2):
+                assert (await runner.check_development_draft(record, request))["passed"]
+        saved = store.get(record["id"])["data"]["development_checks"]
+        reopened = Store(store.path)
+        resumed = Runner(reopened, runner.id, "resumed-worker")
+        reopened.patch(record["id"], {"attempt": 4})
+        error = (await resumed.check_development_draft(record, request))["error"]
+        assert "累计已用 6/6" in error
+        assert reopened.get(record["id"])["data"]["development_checks"] == saved
+        amend(reopened, runner.id, {"max_node_checks": 8})
+        assert reopened.get(record["id"])["data"]["development_checks"] == saved
+        for _ in range(2):
+            assert (await resumed.check_development_draft(record, request))["passed"]
+        error = (await resumed.check_development_draft(record, request))["error"]
+        assert "累计已用 8/8" in error
+        assert len(reopened.get(record["id"])["data"]["development_checks"]) == 8
+        assert (await resumed.check_development_draft(record, request, submission=True))["passed"]
+        state = reopened.get(record["id"])["data"]
+        assert len(state["development_checks"]) == 8
+        assert len(state["submission_checks"]) == 1
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("check", ["draft", "frozen"])

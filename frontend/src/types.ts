@@ -123,6 +123,7 @@ export interface RuntimeBudgetDraft {
   max_tokens: number | null;
   max_rounds: number;
   max_node_steps?: number;
+  max_node_checks?: number;
   max_resource_rounds?: number;
   resume: boolean;
   delivery_max_seconds?: number;

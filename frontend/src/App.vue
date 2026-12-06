@@ -95,7 +95,7 @@ const SkillManager = defineAsyncComponent(() => import("./components/SkillManage
 import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
-import { latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
+import { executionRoundByNode, latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import type {
   ReplyAttachment,
   DeliveryCheck,
@@ -191,6 +191,7 @@ const modal = ref(""),
   creationDraft = ref<ProjectDraft>(projectDraft()),
   feedback = ref(""),
   instruction = ref(""),
+  retryNodesOnly = ref(false),
   documentForm = ref<any>({ name: "团队规范.md", text: "" }),
   folder = ref<any>(),
   folderInput = ref(""),
@@ -209,19 +210,23 @@ const runningStages = computed(() =>
     (n) => !n.data.member_of && n.data.status === "running",
   ),
 );
+const executionRounds = computed(() => executionRoundByNode(run.value?.nodes ?? []));
+function visibleStageRound(node: RecordData) {
+  return executionRounds.value.get(node.id) ?? (Number(node.data.round) || 1);
+}
 const runRounds = computed(() =>
   [
     ...new Set(
       (run.value?.nodes || [])
         .filter((n) => !n.data.member_of)
-        .map((n) => Number(n.data.round) || 1),
+        .map(visibleStageRound),
     ),
   ].sort((a, b) => a - b),
 );
 const visibleRunRound = computed(
   () =>
     selectedRunRound.value ??
-    runningStages.value[0]?.data.round ??
+    (runningStages.value[0] ? visibleStageRound(runningStages.value[0]) : undefined) ??
     runRounds.value.at(-1) ??
     1,
 );
@@ -231,7 +236,7 @@ const canvasGraph = computed(() => {
   const stages = run.value.nodes.filter(
     (r) =>
       !r.data.member_of &&
-      (Number(r.data.round) || 1) === visibleRunRound.value,
+      visibleStageRound(r) === visibleRunRound.value,
   );
   if (visibleRunRound.value > 1) {
     // Repair rounds run successive attempts. These arrows show execution order.
@@ -355,6 +360,18 @@ const agentCount = computed(
 const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
 );
+const unknownModelCalls = computed(() => {
+  const detail = run.value;
+  if (!detail) return [];
+  const waiting = new Map(detail.nodes
+    .filter((node) => node.data.status === "waiting_provider")
+    .map((node) => [node.id, node.data.attempt] as const));
+  return detail.calls.filter((call) =>
+    call.data.error_category === "provider_outcome_unknown" &&
+    waiting.has(call.data.node_id) &&
+    waiting.get(call.data.node_id) === call.data.node_attempt
+  );
+});
 const runModelDraft = ref({ provider_id: "", model: "", reasoning_effort: "", allow_fallback: false, context_input_tokens: null as number | null, output_tokens: null as number | null });
 const runModelBinding = computed(() => run.value?.run.data.runtime_model_override ?? run.value?.run.data);
 function providerName(id: string) {
@@ -390,6 +407,7 @@ const retryOnlyUnknownWaiters = computed(() => {
 });
 watch(() => run.value?.run.id, () => {
   instruction.value = "";
+  retryNodesOnly.value = false;
   decisionReplies.value = {};
   decisionFiles.value = {};
   legacyReplyFiles.value = [];
@@ -414,7 +432,7 @@ const submittedReplies = computed(() => {
 const stageStatus = computed(() => nodeRunStatus(stageRun.value?.data));
 watch(runningStages, (stages) => {
   const stage = stages.find(
-    (item) => item.data.round === visibleRunRound.value,
+    (item) => visibleStageRound(item) === visibleRunRound.value,
   );
   if (view.value === "graph" && runtimeMode.value && !selected.value && stage)
     selectNode(stage.data.stage_id);
@@ -530,9 +548,7 @@ async function choose(id: string) {
   graph.value = clone(detail.value!.graph.data.graph);
   graphDirty.value = false;
   if (detail.value!.runs.length)
-    await chooseRun(
-      detail.value!.recommended_run_id || detail.value!.runs[0].id,
-    );
+    await chooseRun(detail.value!.runs[0].id);
   if (!current()) return;
   const cached = readDraft("graph." + id);
   if (cached?.version === detail.value!.graph.version && !active.value) {
@@ -687,7 +703,7 @@ async function setRunArchived(id: string, archive: boolean) {
     if (project.value?.id !== projectId) return;
     detail.value = updated;
     if (archive && run.value?.run.id === id) {
-      const next = updated.recommended_run_id || updated.runs[0]?.id;
+      const next = updated.runs[0]?.id;
       if (next) await chooseRun(next);
       else {
         events?.close();
@@ -1057,7 +1073,7 @@ async function restoreProject(id: string) {
 function openBudget() {
   const data = run.value!.run.data;
   const execution = (data.delivery_supplement ?? data.project_snapshot)?.execution_config;
-  budgetDraft.value = runtimeBudgetDraft(data.budget, !active.value && !awaitingInput.value && !deliveryWaiting.value, execution, data);
+  budgetDraft.value = runtimeBudgetDraft(data.budget, false, execution, data);
   modal.value = "budget";
 }
 function useProjectModelForRun() {
@@ -1299,6 +1315,9 @@ async function control(action: string) {
     const result = await post<RecordData>("/runs/" + id + "/control", {
       action,
       instruction: instruction.value,
+      ...(action === "resume" && !humanReply && !active.value && retryNodesOnly.value
+        ? { retry_nodes_only: true }
+        : {}),
       node_id: stageRun.value?.id,
       ...(["correct_tests", "repair_delivery"].includes(action) ? { confirm: true } : {}),
       ...(action === "repair_delivery" ? { use_confirmed_fix_scope: continueSavedDeliveryDraft.value } : {}),
@@ -1311,6 +1330,7 @@ async function control(action: string) {
     if (run.value?.run.id !== id) return;
     modal.value = "";
     instruction.value = "";
+    retryNodesOnly.value = false;
     decisionReplies.value = {};
     decisionFiles.value = {};
     legacyReplyFiles.value = [];
@@ -1354,9 +1374,10 @@ async function verifyCandidate() {
 function viewRunningStage(stageId: string) {
   view.value = "graph";
   runtimeMode.value = true;
-  selectedRunRound.value = run.value?.nodes.find(
+  const stage = run.value?.nodes.find(
     (n) => n.data.stage_id === stageId,
-  )?.data.round;
+  );
+  selectedRunRound.value = stage ? visibleStageRound(stage) : undefined;
   selectNode(stageId);
 }
 async function revise() {
@@ -2019,7 +2040,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                   class="small quiet"
                   @click="viewRunningStage(stage.data.stage_id)"
                 >
-                  <Activity :size="14" />第 {{ stage.data.round }} 轮 ·
+                  <Activity :size="14" />第 {{ visibleStageRound(stage) }} 轮 ·
                   {{ stage.data.definition.title }}
                 </button>
               </template>
@@ -3497,7 +3518,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 max="20"
             /></label>
             <label>每个执行节点的累计工具步骤
-              <input v-model.number="budgetDraft.max_node_steps" type="number" min="2" max="60" />
+              <input v-model.number="budgetDraft.max_node_steps" type="number" min="2" max="120" />
+            </label>
+            <label>每个节点的累计草稿检查次数
+              <input v-model.number="budgetDraft.max_node_checks" type="number" min="1" max="20" />
             </label>
             <label>资料读取轮次
               <input v-model.number="budgetDraft.max_resource_rounds" type="number" min="1" max="60" />
@@ -3509,6 +3533,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               <input v-model.number="budgetDraft.delivery_max_evaluations" type="number" min="1" />
             </label>
           </div>
+          <p class="field-hint">草稿检查次数按节点跨尝试累计，语法检查、短测和回归共享此额度；提交前检查另计。</p>
           <label v-if="!awaitingInput && !deliveryWaiting"
             ><input
               type="checkbox"
@@ -3848,6 +3873,15 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           <p v-else>
             将沿用已确认的拓扑和已完成的阶段。失败或中断的节点会发起新的模型请求，之前的可见输出、耗时和预算记录会保留。
           </p>
+          <section v-if="unknownModelCalls.length" class="risk-note">
+            <p>部分模型调用结果未知。请先核对原调用和已保留的用量预留，再决定是否继续。</p>
+            <div class="button-row">
+              <button v-for="call in unknownModelCalls" :key="call.id" class="small" type="button"
+                :disabled="!!busy" @click="task('打开调用记录', () => showContext(call.id, 'output'))">
+                查看原调用 {{ call.id.slice(0, 8) }}
+              </button>
+            </div>
+          </section>
           <p v-if="!awaitingInput" class="risk-note">
             追加指令可能与既有设计、契约或上游产物冲突。涉及功能或结构变化，建议使用“提出修改”建立新轮次。
           </p>
@@ -3887,6 +3921,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             <label>待确认事项的答复<textarea v-model="instruction" rows="5" /></label>
           </ReplyAttachments>
           <label v-else-if="!numberedDecisions.length">本次追加指令（可选）<textarea v-model="instruction" rows="5" /></label>
+          <label v-if="!numberedDecisions.length && !awaitingInput && !active && instruction.trim()">
+            <input type="checkbox" v-model="retryNodesOnly" />仅发给本次重试的节点
+          </label>
           <section v-if="!numberedDecisions.length && !active && unknownTools.length">
             <p>这些工具未能确认执行结果。核对文件或日志后，可允许重试。</p>
             <label v-for="tool in unknownTools" :key="tool.id">
@@ -4149,7 +4186,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         <button
           v-if="modal === 'budget'"
           class="primary"
-          :disabled="!!busy"
+          :disabled="!!busy || !Number.isInteger(budgetDraft.max_node_checks) || budgetDraft.max_node_checks! < 1 || budgetDraft.max_node_checks! > 20"
           @click="extendBudget"
         >
           确认追加预算</button
@@ -4332,6 +4369,16 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         </button>
       </header>
       <div class="modal-body">
+        <div v-if="callView.error_category === 'provider_outcome_unknown'" class="risk-note">
+          <p>{{ callView.error }}</p>
+          <p>{{ callView.total ? "已保留部分输出。" : "平台未收到可见输出。" }}
+            <template v-if="callView.usage_known === false">
+              供应商实际用量待确认。<template v-if="callView.reservation_tokens != null">
+                运行预算保留 {{ callView.reservation_tokens.toLocaleString() }} Token 的预留。
+              </template>
+            </template>
+          </p>
+        </div>
         <div class="button-row">
           <button @click="rawContext = false">可读视图</button
           ><button @click="rawContext = true">原始记录</button>

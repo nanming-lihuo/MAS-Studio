@@ -4,19 +4,84 @@ import json
 
 import pytest
 
-from mas.config import DomainError
+from mas.config import CallTokenBudgetExceeded, DomainError
+from mas import compaction
 from mas.decisions import answer
-from mas.engine import Runner
+from mas.engine import Runner, _parse_error_may_contain_edit
 from mas.node_session import NodeSession
-from mas.providers import ProviderFailure, Providers, json_output
+from mas.node_draft import NodeDraft
+from mas.providers import ModelOutputError, OutputLimitReached, ProviderFailure, Providers, RepeatedOutput, json_output
 from mas.runtime_model import amend as switch_model
 from mas.resources import Resources, ResourceLimitExceeded
 from mas.budgets import amend as amend_budget
-from mas.resume import resume_run
+from mas.resume import instruction_for_node, resume_run
 from mas.store import Store
 from mas.tool_runtime import ToolRuntime
 from mas.files import write_batch, file_bytes
 from test_core import build_runner, FixtureRunner
+
+
+@pytest.mark.parametrize('text', [
+    'Let me read the test file before patching.',
+    '准备修改 X[test_end:]，确认 "日期" 之后再保存。',
+])
+def test_explanatory_text_without_object_does_not_claim_edit(text):
+    assert not _parse_error_may_contain_edit(text)
+    with pytest.raises(ModelOutputError):
+        json_output(text, strict_node_envelope=True)
+
+
+@pytest.mark.parametrize('outcome', ['fixed', 'format_exhausted', 'checks_exhausted', 'provider_unknown'])
+def test_implementation_submission_and_format_retry_budgets_are_independent(tmp_path, monkeypatch, outcome):
+    class RetryRunner(FixtureRunner):
+        calls = 0
+
+        async def model(self, record, system, prompt, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                if outcome == 'provider_unknown':
+                    raise ProviderFailure('供应商结果未知', 502)
+                raise ModelOutputError('JSON 格式错误', 502)
+            if outcome == 'format_exhausted' and self.calls == 3:
+                raise ModelOutputError('JSON 格式错误', 502)
+            return {'files': {'service.py': f'value = {self.calls}\n'}, 'summary': 'draft'}
+
+    store = Store(tmp_path / 'retry.sqlite3')
+    runner = build_runner(store, tmp_path, RetryRunner)
+    definition = next(n for n in runner.data()['graph']['nodes'] if n['kind'] == 'implementation')
+    record = runner.ensure_node(definition, 1)
+    session = NodeSession(store, record)
+    session.start('implementation')
+    checks = []
+    monkeypatch.setattr(runner, 'implementation_checks', lambda *args: [{'action': 'short'}])
+
+    async def check(record, request, submission=False):
+        passed = outcome == 'fixed' and len(checks) == 2
+        result = {'action': 'short', 'attempt': 1, 'passed': passed, 'log': f'log-{len(checks) + 1}', 'excerpt': 'failure'}
+        checks.append(result)
+        store.patch(record['id'], {'submission_checks': checks[:]})
+        return result
+
+    monkeypatch.setattr(runner, 'check_development_draft', check)
+    asyncio.run(runner.stage(record))
+    state = store.get(record['id'])['data']
+    assert state['session_id'] == session.id
+    assert state['submission_checks'] == checks
+    if outcome == 'fixed':
+        assert runner.calls == 4 and [c['passed'] for c in checks] == [False, False, True]
+        assert state['status'] == 'completed'
+        assert (runner.work / 'service.py').read_text(encoding='utf-8') == 'value = 4\n'
+    else:
+        assert state['status'] == ('waiting_provider' if outcome == 'provider_unknown' else 'failed')
+        assert runner.calls == {'format_exhausted': 3, 'checks_exhausted': 4, 'provider_unknown': 2}[outcome]
+        assert len(checks) == (3 if outcome == 'checks_exhausted' else 1)
+        assert state['draft_checkpoint']['revision'] == len(checks)
+        assert not (runner.work / 'service.py').exists()
+        if outcome == 'format_exhausted':
+            assert '输出格式纠错额度已用完' in state['error']
+        if outcome == 'checks_exhausted':
+            assert '提交前短测仍未通过' in state['error'] and 'log-3' in state['error']
+    assert len([e for e in store.events(runner.id) if e['type'] == 'output.retry']) == (0 if outcome == 'provider_unknown' else 1)
 
 
 def test_context_update_sends_changed_fields_and_old_sessions_get_full_refresh(tmp_path):
@@ -230,6 +295,90 @@ def test_literal_search_explains_unsupported_alternatives():
     assert "字面匹配" in result["note"]
 
 
+def test_batch_search_uses_exact_current_source_in_one_tool_round():
+    resources = Resources()
+    resources.add("file:main.py", "main.py", lambda: "def first(): pass\ndef second(): pass")
+    resources.add("read-cache:old", "main.py", lambda: pytest.fail("searched stale cache"))
+    replies = iter([
+        {"search": {"queries": ["FIRST", "second", "missing"], "scope": "file:main.py"}},
+        {"summary": "done"},
+    ])
+    observed = []
+
+    async def call(prompt):
+        return next(replies)
+
+    asyncio.run(resources.complete(
+        call, "task", lambda *args: None, rounds=1, on_tool_result=observed.extend,
+    ))
+    assert observed == [{
+        "results": [
+            {"query": "first", "matches": [{"ref": "file:main.py", "line": 1}]},
+            {"query": "second", "matches": [{"ref": "file:main.py", "line": 2}]},
+            {"query": "missing", "matches": []},
+        ],
+        "limited": False,
+    }]
+
+
+def test_failed_check_focus_uses_current_draft_paths_and_stops_after_edit(tmp_path):
+    store = Store(tmp_path / "focus.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(node for node in runner.data()["graph"]["nodes"] if node["kind"] == "implementation")
+    record = runner.ensure_node(definition, 1)
+    draft = NodeDraft(runner, record, Resources())
+    scratch = runner.root.resolve() / ".development-test"
+    draft.save({
+        "revision": 1,
+        "files": {"service.py": "def main():\n    return run()\n"},
+        "last_check": {
+            "passed": False,
+            "log": "check.log",
+            "excerpt": (
+                f'  File "{scratch / "service.py"}", line 2, in main\n'
+                f'  File "{tmp_path / "service.py"}", line 1, in external\n'
+            ),
+        },
+    })
+    assert draft.failure_locations() == [{
+        "ref": "file:service.py", "failure_line": 2, "symbol_in_trace": "main",
+        "start_line": 1, "end_line": 2, "source_excerpt": "def main():\n    return run()",
+    }]
+    draft.edit({"replace": [{"path": "service.py", "old": "return run()", "new": "return 42"}]})
+    assert draft.failure_locations() == []
+
+
+def test_draft_replace_accepts_crlf_anchor_from_source_reader(tmp_path):
+    store = Store(tmp_path / "draft-newlines.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(node for node in runner.data()["graph"]["nodes"] if node["kind"] == "implementation")
+    record = runner.ensure_node(definition, 1)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({"files": {"service.py": "def main():\n    return 1\n"}})
+    draft.edit({"replace": [{"path": "service.py", "old": "def main():\r\n    return 1",
+                             "new": "def main():\r\n    return 2"}]})
+    assert draft.files["service.py"] == "def main():\n    return 2\n"
+
+
+def test_retry_instruction_only_reaches_the_interrupted_nodes(tmp_path):
+    store = Store(tmp_path / "resume-scope.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    runner.update(status="failed", instruction="Project requirement")
+    store.finish(runner.id, "test-worker")
+    definitions = runner.data()["graph"]["nodes"]
+    impl = runner.ensure_node(next(x for x in definitions if x["kind"] == "implementation"), 1)
+    tests = runner.ensure_node(next(x for x in definitions if x["kind"] == "tests"), 1)
+    store.patch(impl["id"], {"status": "failed"})
+    resumed = resume_run(
+        store, store.get(runner.id), {"instruction": "Submit the saved checkpoint"},
+        "Submit the saved checkpoint", [], scope_instruction=True,
+    )["data"]
+    assert instruction_for_node(resumed, impl) == "Project requirement\n\nSubmit the saved checkpoint"
+    assert instruction_for_node(resumed, tests) == "Project requirement"
+    assert "Submit the saved checkpoint" in runner.context(impl)
+    assert "Submit the saved checkpoint" not in runner.context(tests)
+
+
 @pytest.mark.parametrize("read_current", [True, False])
 def test_review_requires_reading_the_current_candidate_before_a_verdict(tmp_path, monkeypatch, read_current):
     store = Store(tmp_path / "review-proof.sqlite3")
@@ -336,7 +485,32 @@ def test_active_model_switch_applies_to_next_call_in_same_node(tmp_path, monkeyp
     assert runner.data()["status"] == "running"
 
 
-def test_failed_compaction_is_not_sent_twice_and_session_is_renewed(tmp_path):
+def test_format_retry_uses_short_history_without_losing_confirmed_replies(tmp_path):
+    store = Store(tmp_path / "format-retry.sqlite3")
+    run = store.create("run", {})
+    node = store.create("node", {}, parent_id=run["id"])
+    session = NodeSession(store, node)
+    session.start("Verify all outputs")
+    session.append("user", "Confirmed input source", kind="human_reply")
+    session.append("user", "old body " + "x" * 15000, kind="tool_result")
+    for i in range(7):
+        session.append("user", f"tool step {i}", kind="tool_result")
+    session.append("user", "Return one valid JSON request", kind="format_retry")
+
+    async def summarize(prefix, previous):
+        pytest.fail("no extra model request should be needed for this retry")
+
+    projection = asyncio.run(session.project(summarize, 8000))
+    sent = "\n".join(message["content"] for message in projection)
+    assert "Verify all outputs" in sent
+    assert "Confirmed input source" in sent
+    assert "old body" not in sent
+    assert projection[-1]["content"] == "Return one valid JSON request"
+    assert any("old body" in message["content"] for message in session.messages())
+
+
+@pytest.mark.parametrize("failure", ["empty", "output_limit", "reservation"])
+def test_failed_compaction_is_not_sent_twice_and_session_is_renewed(tmp_path, failure):
     store = Store(tmp_path / "renew.sqlite3")
     run = store.create("run", {})
     node = store.create("node", {}, parent_id=run["id"])
@@ -350,11 +524,31 @@ def test_failed_compaction_is_not_sent_twice_and_session_is_renewed(tmp_path):
 
     async def summarize(prefix, previous):
         calls.append(prefix)
+        if failure == "reservation":
+            async def over_budget(_prompt):
+                raise CallTokenBudgetExceeded("摘要请求预留额度不足")
+
+            return await compaction.summarize(over_budget, prefix, previous)
+        if failure == "output_limit":
+            async def capped_provider(prompt):
+                error = OutputLimitReached("摘要输出触顶")
+                error.call_id = "summary-cap"
+                raise error
+
+            return await compaction.summarize(capped_provider, prefix, previous)
         return None
 
-    with pytest.raises(DomainError):
-        asyncio.run(session.project(summarize, input_limit=6000))
+    if failure == "empty":
+        with pytest.raises(DomainError):
+            asyncio.run(session.project(summarize, input_limit=6000))
     projection = asyncio.run(session.project(summarize, input_limit=6000))
+    if failure == "output_limit":
+        event = next(event for event in store.events(run["id"])
+                     if event["type"] == "node.session_compaction_output_limit")
+        assert event["data"]["call_id"] == "summary-cap"
+    if failure == "reservation":
+        assert any(event["type"] == "node.session_compaction_budget"
+                   for event in store.events(run["id"]))
     assert len(calls) == 1
     assert session.id != old_id
     assert store.get(node["id"])["data"]["session_id"] == session.id
@@ -507,7 +701,7 @@ def test_pending_session_only_replays_unprocessed_model_responses(tmp_path):
     assert session.pending() is None
 
 
-def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monkeypatch):
+def test_truncated_draft_edit_cannot_close_old_checkpoint(tmp_path, monkeypatch):
     store = Store(tmp_path / "short-handoff.sqlite3")
     runner = build_runner(store, tmp_path, Runner)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
@@ -515,7 +709,7 @@ def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monke
     requests = []
     raw = [
         json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
-        '{"files": {',
+        '{"draft":{"action":"edit","replace":[{"path":"service.py","old":"VALUE = 1","new":"VALUE =',
         json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved draft",
                     "handoff": {"saved_files": ["invented.py"],
                                 "pending_verification": "Adam compatibility pending",
@@ -529,17 +723,92 @@ def test_invalid_json_closes_saved_draft_without_replaying_tools(tmp_path, monke
     monkeypatch.setattr(runner.providers, "generate", generate)
     asyncio.run(runner.stage(record))
     result = store.get(record["id"])["data"]
-    assert result["status"] == "completed", result.get("error")
+    assert result["status"] == "failed"
+    assert "草稿未产生新修改" in result["error"]
     assert len(result["tool_steps"]) == 1
-    assert len(requests) == 3 and requests[-1][1] is None
-    assert "use_checkpoint" in requests[-1][0]
-    assert "pending_verification" in requests[-1][0]
-    assert result["checkpoint_handoff"]["unverified"] is True
-    assert result["checkpoint_handoff"]["draft_revision"] == result["draft_checkpoint"]["revision"]
-    assert result["checkpoint_handoff"]["attempt"] == result["attempt"]
-    assert result["checkpoint_handoff"]["information"]["pending_verification"] == "Adam compatibility pending"
+    assert len(requests) == 3
+    assert result["draft_checkpoint"]["revision"] == 1
+    assert result.get("checkpoint_handoff") is None
     assert not (runner.work / "invented.py").exists()
+    assert not (runner.work / "service.py").exists()
+
+
+def test_wrapped_tool_executes_once_before_publishing(tmp_path, monkeypatch):
+    store = Store(tmp_path / "wrapped-tool.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    edit = {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}
+    replies = iter([
+        '<tool_call>' + json.dumps({"draft": edit}) + '</tool_call>',
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved edit"}),
+    ])
+    edits = []
+    original_edit = NodeDraft.edit
+
+    def track_edit(self, request):
+        edits.append(request)
+        return original_edit(self, request)
+
+    async def generate(*args, **kwargs):
+        return {"text": next(replies), "call_id": "wrapped"}
+
+    monkeypatch.setattr(NodeDraft, "edit", track_edit)
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    assert result["status"] == "completed", result.get("error")
+    assert edits == [edit]
+    assert len(result["tool_steps"]) == 1
+    assert result["draft_checkpoint"]["revision"] == 1
     assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+@pytest.mark.parametrize("invalid", [
+    '<tool_call>{"draft":{"action":"edit","files":{"service.py":"BAD"}}}',
+    '<tool_call>{"draft":{"action":"edit","files":{"service.py":"BAD"}}}</tool_call>'
+    '<tool_call>{"draft":{"action":"edit","files":{"service.py":"BAD"}}}</tool_call>',
+    json.dumps({"draft": {"action": "edit", "files": {"service.py": "BAD"}}, "read": []}),
+    json.dumps({"draft": {"action": "edit", "files": {"service.py": "BAD"}},
+                "status": "needs_input", "decision_request": {"question": "Proceed?"}}),
+], ids=["unclosed-tag", "multiple-envelopes", "multiple-actions", "action-and-decision"])
+def test_invalid_tool_requires_valid_reissue_before_publishing(tmp_path, monkeypatch, invalid):
+    store = Store(tmp_path / "invalid-wrapped-tool.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    edit = {"action": "edit", "files": {"service.py": "VALUE = 2\n"}}
+    replies = iter([invalid, json.dumps({"draft": edit}),
+                    json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved edit"})])
+    edits = []
+    requests = []
+    original_edit = NodeDraft.edit
+
+    def track_edit(self, request):
+        edits.append(request)
+        return original_edit(self, request)
+
+    async def generate(*args, **kwargs):
+        if len(requests) == 1:
+            assert edits == []
+            state = store.get(record["id"])["data"]
+            assert not state.get("tool_steps")
+            assert not state.get("draft_checkpoint")
+            assert not (runner.work / "service.py").exists()
+        requests.append(args[3])
+        return {"text": next(replies), "call_id": f"invalid-{len(requests)}"}
+
+    monkeypatch.setattr(NodeDraft, "edit", track_edit)
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    result = store.get(record["id"])["data"]
+    assert result["status"] == "completed", result.get("error")
+    assert len(requests) == 3
+    assert edits == [edit]
+    assert len(result["tool_steps"]) == 1
+    assert result["draft_checkpoint"]["revision"] == 1
+    assert len([event for event in store.events(runner.id) if event["type"] == "output.retry"]) == 1
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 2\n"
 
 
 @pytest.mark.parametrize("extra", [
@@ -558,16 +827,14 @@ def test_handoff_rejects_control_or_unbounded_fields(tmp_path, monkeypatch, extr
     runner = build_runner(store, tmp_path, Runner)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
     record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({'files': {'service.py': 'VALUE = 1\n'}})
     reply = {"use_checkpoint": True, "files": {}, "summary": "Saved"} | extra
-    outputs = iter([
-        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
-        '{"files": {', json.dumps(reply),
-    ])
     async def generate(*args, **kwargs):
-        return {"text": next(outputs), "call_id": "fixture"}
+        return {"text": json.dumps(reply), "call_id": "fixture"}
 
     monkeypatch.setattr(runner.providers, "generate", generate)
-    asyncio.run(runner.stage(record))
+    with pytest.raises(ModelOutputError):
+        asyncio.run(runner.model(record, 'system', 'handoff', handoff_only=True))
     result = store.get(record["id"])["data"]
     assert result["status"] != "completed"
     assert result.get("checkpoint_handoff") is None
@@ -586,18 +853,15 @@ def test_handoff_rejects_unsafe_summary_without_leaking(tmp_path, monkeypatch, s
     runner = build_runner(store, tmp_path, Runner)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
     record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({'files': {'service.py': 'VALUE = 1\n'}})
     monkeypatch.setattr(runner.providers, "secrets", lambda: ["fixture-private-token-78432"])
-    outputs = iter([
-        json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
-        '{"files": {',
-        json.dumps({"use_checkpoint": True, "files": {}, "summary": summary}),
-    ])
 
     async def generate(*args, **kwargs):
-        return {"text": next(outputs), "call_id": "fixture"}
+        return {"text": json.dumps({"use_checkpoint": True, "files": {}, "summary": summary}), "call_id": "fixture"}
 
     monkeypatch.setattr(runner.providers, "generate", generate)
-    asyncio.run(runner.stage(record))
+    with pytest.raises(ModelOutputError):
+        asyncio.run(runner.model(record, 'system', 'handoff', handoff_only=True))
     result = store.get(record["id"])["data"]
     events = store.events(runner.id)
     assert result["status"] != "completed"
@@ -606,6 +870,66 @@ def test_handoff_rejects_unsafe_summary_without_leaking(tmp_path, monkeypatch, s
     assert marker not in json.dumps(result, ensure_ascii=False)
     assert marker not in json.dumps(events, ensure_ascii=False)
     assert not (runner.work / "service.py").exists()
+
+
+@pytest.mark.parametrize('max_steps', [0, 1])
+@pytest.mark.parametrize('text_field', ['summary', 'handoff'])
+def test_clean_saved_checkpoint_can_be_delivered_without_tool_steps(tmp_path, monkeypatch, max_steps, text_field):
+    store = Store(tmp_path / 'clean-handoff.sqlite3')
+    runner = build_runner(store, tmp_path, Runner)
+    runner.update(budget={**runner.data()['budget'], 'max_node_steps': max_steps})
+    definition = next(n for n in runner.data()['graph']['nodes'] if n['kind'] == 'implementation')
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({'files': {'service.py': 'VALUE = 1\n'}})
+
+    async def generate(*args, **kwargs):
+        return {'text': json.dumps({'use_checkpoint': True, 'files': {}, text_field: 'Saved'}), 'call_id': 'clean'}
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record['id'])['data']
+    assert state['status'] == 'completed', state.get('error')
+    assert state['summary'] == 'Saved'
+    assert not state.get('unresolved_model_output')
+    assert (runner.work / 'service.py').read_text(encoding='utf-8') == 'VALUE = 1\n'
+
+
+def test_explicit_valid_handoff_preserves_unverified_metadata(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'explicit-handoff.sqlite3')
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()['graph']['nodes'] if n['kind'] == 'implementation')
+    record = runner.new_node(definition)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({'files': {'service.py': 'VALUE = 1\n'}})
+
+    async def generate(*args, **kwargs):
+        return {'text': json.dumps({'use_checkpoint': True, 'files': {}, 'summary': 'Saved',
+                                    'handoff': {'pending_verification': 'Still pending'}}), 'call_id': 'fixture'}
+
+    monkeypatch.setattr(runner.providers, 'generate', generate)
+    value = asyncio.run(runner.model(record, 'system', 'handoff', handoff_only=True))
+    assert value['files']['service.py'] == 'VALUE = 1\n'
+    handoff = store.get(record['id'])['data']['checkpoint_handoff']
+    assert handoff['unverified'] is True
+    assert handoff['information']['pending_verification'] == 'Still pending'
+
+
+def test_guarded_handoff_does_not_record_unverified_metadata(tmp_path, monkeypatch):
+    store = Store(tmp_path / "guarded-handoff.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": {"revision": 1, "tool_steps": 0}})
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps({"use_checkpoint": True, "files": {}, "summary": "saved",
+                                    "handoff": {"pending_verification": "pending"}}), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.model(store.get(record["id"]), "system", "handoff", handoff_only=True))
+    assert not store.get(record["id"])["data"].get("checkpoint_handoff")
+    assert not any(e["type"] == "node.checkpoint_handoff" for e in store.events(runner.id))
 
 
 def test_handoff_without_saved_draft_is_rejected(tmp_path, monkeypatch):
@@ -625,7 +949,30 @@ def test_handoff_without_saved_draft_is_rejected(tmp_path, monkeypatch):
     assert "checkpoint_handoff" not in store.get(record["id"])["data"]
 
 
-def test_handoff_check_failure_retains_draft_and_unverified_information(tmp_path, monkeypatch):
+def test_test_node_can_correct_an_empty_checkpoint(tmp_path, monkeypatch):
+    store = Store(tmp_path / "test-checkpoint.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "tests")
+    record = runner.new_node(definition)
+    replies = iter([
+        {"use_checkpoint": True, "files": {}, "summary": "Saved"},
+        {"status": "needs_input", "decision_request": {
+            "question": "Which source file is the observed data?",
+            "reason": "The candidate contains synthetic input.",
+            "options": ["Provide the original dataset"],
+        }},
+    ])
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps(next(replies)), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    assert store.get(record["id"])["data"]["status"] == "needs_input"
+    assert len([event for event in store.events(runner.id) if event["type"] == "output.retry"]) == 1
+
+
+def test_repeated_output_cannot_force_checkpoint_handoff(tmp_path, monkeypatch):
     store = Store(tmp_path / "handoff-check-failure.sqlite3")
     runner = build_runner(store, tmp_path, Runner)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
@@ -638,7 +985,10 @@ def test_handoff_check_failure_retains_draft_and_unverified_information(tmp_path
         '{"files": {',
     ])
     async def generate(*args, **kwargs):
-        return {"text": next(outputs), "call_id": "fixture"}
+        text = next(outputs)
+        if text == '{"files": {':
+            raise RepeatedOutput('模型输出重复', 502)
+        return {"text": text, "call_id": "fixture"}
 
     async def fail_check(record, request, submission=False):
         assert submission
@@ -651,15 +1001,13 @@ def test_handoff_check_failure_retains_draft_and_unverified_information(tmp_path
     result = store.get(record["id"])["data"]
     assert result["status"] != "completed"
     assert result["checkpoint_handoff"] is None
-    event = next(e for e in store.events(runner.id) if e["type"] == "node.checkpoint_handoff")
-    assert event["data"]["information"]["pending_verification"] == "Compatibility unresolved"
-    assert event["data"]["draft_revision"] == 1
-    assert event["data"]["attempt"] == 1
-    assert result["draft_checkpoint"]["last_check"]["passed"] is False
+    assert not any(e["type"] == "node.checkpoint_handoff" for e in store.events(runner.id))
+    assert result["draft_checkpoint"]["revision"] == 1
+    assert result["draft_checkpoint"]["last_check"] is None
     assert not (runner.work / "service.py").exists()
 
 
-def test_failed_handoff_check_then_repair_does_not_reuse_old_handoff(tmp_path, monkeypatch):
+def test_repeated_output_can_continue_after_valid_local_edits(tmp_path, monkeypatch):
     store = Store(tmp_path / "handoff-repair.sqlite3")
     runner = build_runner(store, tmp_path, Runner)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
@@ -667,15 +1015,19 @@ def test_failed_handoff_check_then_repair_does_not_reuse_old_handoff(tmp_path, m
     outputs = iter([
         json.dumps({"draft": {"action": "edit", "files": {"service.py": "VALUE = 1\n"}}}),
         '{"files": {',
-        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved",
-                    "handoff": {"pending_verification": "Old uncertainty"}}),
         json.dumps({"draft": {"action": "edit", "replace": [
-            {"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 2"}]}}),
+            {"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 15"}]}}),
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Saved"}),
+        json.dumps({"draft": {"action": "edit", "replace": [
+            {"path": "service.py", "old": "VALUE = 15", "new": "VALUE = 2"}]}}),
         json.dumps({"use_checkpoint": True, "files": {}, "summary": "Repaired"}),
     ])
     checks = iter([False, True])
     async def generate(*args, **kwargs):
-        return {"text": next(outputs), "call_id": "fixture"}
+        text = next(outputs)
+        if text == '{"files": {':
+            raise RepeatedOutput('模型输出重复', 502)
+        return {"text": text, "call_id": "fixture"}
 
     async def check(record, request, submission=False):
         return {"passed": next(checks), "action": "short", "error": "failed check"}
@@ -686,13 +1038,8 @@ def test_failed_handoff_check_then_repair_does_not_reuse_old_handoff(tmp_path, m
     asyncio.run(runner.stage(record))
     result = store.get(record["id"])["data"]
     assert result["status"] == "completed", result.get("error")
-    assert result["checkpoint_handoff"] is None
-    assert result["draft_checkpoint"]["revision"] > 1
     assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 2\n"
-    event = next(e for e in store.events(runner.id) if e["type"] == "node.checkpoint_handoff")
-    assert event["data"]["draft_revision"] == 1
-    assert event["data"]["attempt"] == 1
-    assert event["data"]["information"]["pending_verification"] == "Old uncertainty"
+    assert not any(e["type"] == "node.checkpoint_handoff" for e in store.events(runner.id))
 
 
 def test_duplicated_read_and_wait_reply_can_recover_only_the_read():
@@ -706,7 +1053,8 @@ def test_duplicated_read_and_wait_reply_can_recover_only_the_read():
         json_output(read + '{"draft":{"action":"edit"}}', on_read_footer=callback)
 
 
-def test_resume_submits_saved_edit_after_output_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_output_limit_recovery_preserves_saved_edit(tmp_path, monkeypatch, retry_succeeds):
     class IncrementalRunner(FixtureRunner):
         async def model(self, record, system, prompt):
             if record["data"]["definition"]["kind"] == "implementation":
@@ -724,8 +1072,12 @@ def test_resume_submits_saved_edit_after_output_limit(tmp_path, monkeypatch):
 
     async def generate(self, *args, **kwargs):
         messages.append((args[2], kwargs["history"], args[3]))
-        if len(messages) == 2:
-            raise ProviderFailure("模型报告达到输出上限")
+        if len(messages) == 2 or (len(messages) == 3 and not retry_succeeds):
+            raise OutputLimitReached("模型报告达到输出上限")
+        if (len(messages) == 3 and retry_succeeds) or (len(messages) == 4 and not retry_succeeds):
+            return {"text": json.dumps({"draft": {"action": "edit", "replace": [
+                {"path": "service.py", "old": "a+b", "new": "a + b"},
+            ]}}), "call_id": "edit-3"}
         value = (
             {
                 "draft": {
@@ -740,24 +1092,317 @@ def test_resume_submits_saved_edit_after_output_limit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Providers, "generate", generate)
     asyncio.run(runner.run_job())
+    if retry_succeeds:
+        assert runner.data()["status"] == "passed", runner.data()
+        assert len(messages) == 4
+        assert b"a + b" in file_bytes(runner.work, "service.py")
+        return
+    assert len(messages) == 3
     assert runner.data()["status"] == "waiting_provider"
     node = runner.latest()["implementation"]
     assert node["data"]["draft_checkpoint"]["revision"] == 1
     assert b"a-b" in file_bytes(runner.work, "service.py")
 
+    store.finish(runner.id, "test-worker")
     reopened = Store(store.path)
-    reopened.patch(node["id"], {"status": "pending"})
-    reopened.patch(runner.id, {"status": "queued"})
+    resume_run(reopened, reopened.get(runner.id), {}, "", [])
+    assert reopened.claim("resumed-worker") == runner.id
     resumed = IncrementalRunner(reopened, runner.id, "resumed-worker")
     asyncio.run(resumed.run_job())
     assert resumed.data()["status"] == "passed", resumed.data()
-    assert file_bytes(resumed.work, "service.py").replace(b"\r\n", b"\n") == (
-        b"# Keep this comment\ndef add(a,b): return a+b\n"
+    assert resumed.latest()["implementation"]["id"] == node["id"]
+    assert len(messages) == 5
+
+
+@pytest.mark.parametrize("bad_output", [
+    '{"read":[{"ref":"file:service.py"}]}}',
+    '这是一段无法作为平台请求解析的说明文字。',
+    'Let me read the test file before patching.',
+    '准备修改 X[test_end:]，确认 "日期" 之后再保存。',
+    '{"status":"incomplete","summary":"unfinished"}}}',
+    '{"use_checkpoint":true,"files":{},"summary":"done"}}}',
+])
+def test_non_edit_parse_error_retries_checkpoint_in_real_stage(tmp_path, monkeypatch, bad_output):
+    store = Store(tmp_path / "non-edit-format.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    outputs = iter([bad_output, json.dumps({"use_checkpoint": True, "files": {}, "summary": "saved"})])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert not state.get("interrupted_edit_guard")
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_invalid_decision_and_later_format_error_recover_to_delivery(tmp_path, monkeypatch):
+    class RecoveryRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return await Runner.model(self, record, system, prompt)
+            return await super().model(record, system, prompt)
+
+    store = Store(tmp_path / "automatic-recovery.sqlite3")
+    runner = build_runner(store, tmp_path, RecoveryRunner)
+    runner.project["data"].update(delivery_entry="service.py", delivery_outputs=["result.csv"])
+    script = (
+        "from pathlib import Path\n"
+        "def add(a, b): return a + b\n"
+        "if __name__ == '__main__':\n"
+        "    Path('result.csv').write_text('sum\\n5\\n', encoding='utf-8')\n"
     )
-    assert len(messages) == 3
-    assert "还剩一轮工具请求" in messages[1][0]
-    assert "先搜索并读取目标行" in messages[2][0]
-    assert "当前草稿检查点，请从该版本继续" in messages[2][0]
+    replies = iter([
+        json.dumps({"status": "needs_input", "summary": "Saved the progress summary", "files": {}}),
+        json.dumps({"draft": {"action": "edit", "files": {"service.py": script}}}),
+        "I will now submit the saved checkpoint.",
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "Submit the saved implementation"}),
+    ])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(replies), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.run_job())
+    state = runner.data()
+    assert state["status"] == "passed", state.get("message")
+    assert state["delivery_check"]["passed"]
+    assert state["delivery_check"]["outputs"][0]["path"] == "result.csv"
+    node = runner.latest()["implementation"]["data"]
+    assert node["attempt"] == 1 and node["draft_checkpoint"]["revision"] == 1
+    events = store.events(runner.id)
+    assert sum(event["type"] == "output.retry" for event in events) == 2
+    assert not any(event["type"] == "node.needs_input" for event in events)
+    assert not state.get("confirmed_decisions")
+
+
+def test_terminal_extra_brace_repaired_in_real_stage(tmp_path, monkeypatch):
+    store = Store(tmp_path / "terminal-repair.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(1)
+        return {"text": '{"use_checkpoint":true,"files":{},"summary":"done"}}', "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert len(calls) == 1
+    assert any(e["type"] == "output.format_repaired" for e in store.events(runner.id))
+
+
+def test_non_edit_parse_error_then_budget_exhaustion_does_not_create_guard(tmp_path, monkeypatch):
+    store = Store(tmp_path / "non-edit-budget.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    calls = 0
+
+    async def generate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"text": '{"read":[{"ref":"file:service.py"}]}}', "call_id": "invalid"}
+        raise CallTokenBudgetExceeded("预算已耗尽")
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] != "completed"
+    assert not state.get("interrupted_edit_guard")
+    assert state["draft_checkpoint"]["revision"] == 1
+    assert not (runner.work / "service.py").exists()
+
+
+@pytest.mark.parametrize("edit_request", [
+    {"files": {"service.py": "VALUE = 1\n"}},
+    {"replace": [{"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 1"}]},
+    {"replace": [{"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 2"},
+                 {"path": "service.py", "old": "VALUE = 2", "new": "VALUE = 1"}]},
+])
+def test_noop_edit_cannot_clear_guard_in_real_stage(tmp_path, monkeypatch, edit_request):
+    store = Store(tmp_path / "guard-noop.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": {"revision": 1, "tool_steps": 0}})
+    outputs = iter([json.dumps({"draft": {"action": "edit", **edit_request}}),
+                    json.dumps({"use_checkpoint": True, "files": {}, "summary": "saved"})])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "failed"
+    assert state["draft_checkpoint"]["revision"] == 1
+    assert state["interrupted_edit_guard"]["revision"] == 1
+    assert not (runner.work / "service.py").exists()
+
+
+@pytest.mark.parametrize("failure", ["ambiguous", "output_limit", "repeated"])
+@pytest.mark.parametrize("submission", ["checkpoint", "direct"])
+def test_interrupted_edit_guard_survives_stage_reentry(tmp_path, monkeypatch, failure, submission):
+    store = Store(tmp_path / "persistent-guard.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    calls = 0
+
+    async def generate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"text": '{"files": {', "call_id": "invalid"}
+        if calls == 2:
+            if failure == "ambiguous":
+                return {"text": '{"draft":{"action":"edit","files":', "call_id": "ambiguous"}
+            if failure == "output_limit":
+                raise OutputLimitReached("output limit")
+            raise RepeatedOutput("repeated output", 502)
+        result = ({"use_checkpoint": True, "files": {}, "summary": "saved"}
+                  if submission == "checkpoint" else
+                  {"files": {"service.py": "VALUE = 1\n"}, "summary": "saved"})
+        return {"text": json.dumps(result), "call_id": "resume"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] != "completed"
+    assert state["interrupted_edit_guard"]["revision"] == 1
+    reopened = Store(store.path)
+    resumed = Runner(reopened, runner.id, "resumed-worker")
+    monkeypatch.setattr(resumed.providers, "generate", generate)
+    asyncio.run(resumed.stage(reopened.get(record["id"])))
+    state = reopened.get(record["id"])["data"]
+    assert state["status"] == "failed"
+    assert "草稿未产生新修改" in state["error"]
+    assert state["interrupted_edit_guard"]["revision"] == 1
+    assert not (runner.work / "service.py").exists()
+
+
+@pytest.mark.parametrize("step_status", ["failed", "unknown", "succeeded-check"])
+def test_interrupted_edit_guard_does_not_accept_unrelated_revision_or_unsettled_edit(tmp_path, monkeypatch, step_status):
+    store = Store(tmp_path / "guard-unsettled.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": {"revision": 1, "tool_steps": 0}})
+    draft.save({"revision": 2, "files": draft.files, "last_check": None})
+    step = ({"status": "succeeded", "effects": ["draft:run"]} if step_status == "succeeded-check"
+            else {"status": step_status, "effects": ["draft:edit"]})
+    store.patch(record["id"], {"tool_steps": [step]})
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps({"use_checkpoint": True, "files": {}, "summary": "saved"}),
+                "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(store.get(record["id"])))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "failed"
+    assert "草稿未产生新修改" in state["error"]
+    assert not (runner.work / "service.py").exists()
+
+
+@pytest.mark.parametrize("case", ["override", "revert", "valid", "legacy"])
+def test_guard_requires_net_change_and_preserved_draft_in_stage(tmp_path, monkeypatch, case):
+    store = Store(tmp_path / "guard-net-change.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    outputs = [
+        '{"draft":{"action":"edit","files":',
+        json.dumps({"draft": {"action": "edit", "replace": [
+            {"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 2"}]}}),
+    ]
+    if case == "revert":
+        outputs.append(json.dumps({"draft": {"action": "edit", "replace": [
+            {"path": "service.py", "old": "VALUE = 2", "new": "VALUE = 1"}]}}))
+    result = {"use_checkpoint": True, "files": {}, "summary": "saved"}
+    if case == "override":
+        result["files"] = {"service.py": "VALUE = 1\n"}
+    outputs.append(json.dumps(result))
+    replies = iter(outputs)
+
+    async def generate(*args, **kwargs):
+        if case == "legacy" and store.get(record["id"])["data"].get("interrupted_edit_guard"):
+            guard = dict(store.get(record["id"])["data"]["interrupted_edit_guard"])
+            if "files_hash" in guard:
+                guard.pop("files_hash")
+                store.patch(record["id"], {"interrupted_edit_guard": guard})
+        return {"text": next(replies), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    if case == "legacy":
+        # Reenter after the first response so the stage reads the legacy guard.
+        first = next(replies)
+        async def first_only(*args, **kwargs):
+            return {"text": first, "call_id": "fixture"}
+        monkeypatch.setattr(runner.providers, "generate", first_only)
+        # A second format failure exhausts correction and preserves the guard.
+        asyncio.run(runner.stage(record))
+        guard = dict(store.get(record["id"])["data"]["interrupted_edit_guard"])
+        guard.pop("files_hash")
+        store.patch(record["id"], {"interrupted_edit_guard": guard})
+        monkeypatch.setattr(runner.providers, "generate", generate)
+        asyncio.run(runner.stage(store.get(record["id"])))
+    else:
+        asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    if case == "valid":
+        assert state["status"] == "completed", state.get("error")
+        assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    else:
+        assert state["status"] == "failed", state
+        assert not (runner.work / "service.py").exists()
+
+
+def test_interrupted_edit_guard_allows_edit_after_stage_reentry(tmp_path, monkeypatch):
+    store = Store(tmp_path / "persistent-guard-repair.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    outputs = iter([
+        '{"files": {',
+        '{"draft":{"action":"edit","files":',
+        json.dumps({"draft": {"action": "edit", "replace": [
+            {"path": "service.py", "old": "VALUE = 1", "new": "VALUE = 2"}]}}),
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "repaired"}),
+    ])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(outputs), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    assert store.get(record["id"])["data"]["interrupted_edit_guard"]["revision"] == 1
+    reopened = Store(store.path)
+    resumed = Runner(reopened, runner.id, "resumed-worker")
+    monkeypatch.setattr(resumed.providers, "generate", generate)
+    asyncio.run(resumed.stage(reopened.get(record["id"])))
+    state = reopened.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert state["draft_checkpoint"]["revision"] == 2
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 2\n"
 
 
 def test_node_conversation_survives_question_restart_and_real_debugging(
@@ -1207,9 +1852,10 @@ def test_mixed_draft_edit_requests_a_local_patch_without_writing():
     async def unexpected_write(request):
         pytest.fail(f"Malformed draft reached the edit tool: {request}")
 
-    asyncio.run(Resources().complete(call, "task", lambda *_: None, on_draft=unexpected_write))
-    assert "须位于 draft 内" in prompts[-1]
-    assert "短小的 replace" in prompts[-1]
+    with pytest.raises(DomainError, match="本次工具请求均未执行") as exc:
+        asyncio.run(Resources().complete(call, "task", lambda *_: None, on_draft=unexpected_write))
+    assert getattr(exc.value, "ambiguous_tool_request", False)
+    assert len(prompts) == 1
 
 
 @pytest.mark.parametrize("repair_only", [False, True])
