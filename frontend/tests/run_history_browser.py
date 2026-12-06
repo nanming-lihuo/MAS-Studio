@@ -16,7 +16,7 @@ def check_run_history(page, url, store, project_id):
         detail = response.json()
         detail['runs'] = initial['items']
         detail['runs_page'] = {key: initial[key] for key in ('has_more', 'next_cursor', 'limit')}
-        detail['recommended_run_id'] = initial['items'][0]['id']
+        detail['recommended_run_id'] = older['id']
         route.fulfill(response=response, json=detail)
 
     page.route(route_url, small_initial_page)
@@ -24,6 +24,8 @@ def check_run_history(page, url, store, project_id):
         page.reload()
         selector = page.get_by_label('选择运行记录')
         expect(selector.locator('option')).to_have_count(2)
+        assert older['id'] != initial['items'][0]['id']
+        expect(selector).to_have_value(initial['items'][0]['id'])
         with page.expect_response(lambda response: '/runs/page?' in response.url) as loaded:
             page.get_by_role('button', name='加载更早运行', exact=True).click()
         assert loaded.value.ok, loaded.value.text()
@@ -31,5 +33,7 @@ def check_run_history(page, url, store, project_id):
         expect(page.get_by_role('button', name='加载更早运行', exact=True)).to_have_count(0)
         selector.select_option(older['id'])
         expect(selector).to_have_value(older['id'])
+        page.reload()
+        expect(selector).to_have_value(initial['items'][0]['id'])
     finally:
         page.unroute(route_url, small_initial_page)

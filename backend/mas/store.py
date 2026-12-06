@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import DATA, DomainError
+from .config import DATA, CallTokenBudgetExceeded, DomainError
 from .loops import scope as loop_scope, LoopBudgetExceeded
 from .schema import migrate
 from . import pagination
@@ -501,7 +501,7 @@ class Store:
                 and data.get("tokens_charged", 0) + estimated_tokens
                 > budget["max_tokens"]
             ):
-                raise DomainError("剩余 token 预算不足以预留本次输入及输出")
+                raise CallTokenBudgetExceeded("剩余 token 预算不足以预留本次输入及输出")
             data["calls_reserved"] = data.get("calls_reserved", 0) + 1
             data["tokens_charged"] = data.get("tokens_charged", 0) + estimated_tokens
             if loop:

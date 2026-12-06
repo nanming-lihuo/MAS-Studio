@@ -928,6 +928,37 @@ def test_budget_extension_preserves_usage_and_completed_nodes(client):
     )
 
 
+def test_planning_call_cap_stops_structural_retry(client, monkeypatch):
+    import asyncio
+    from mas.assistant import Assistant
+    from mas.providers import operation_context
+
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    project = make_project(client)
+    body = {"kind": "plan", "project_id": project["id"],
+            "max_calls": 1, "allow_fallback": False}
+    for invalid in (0, True, 33):
+        assert client.post("/api/assistant/jobs", json={**body, "max_calls": invalid}).status_code == 422
+
+    requests = []
+
+    async def generate(self, provider, model, system, prompt, **kwargs):
+        assert kwargs["allow_fallback"] is False
+        self.store.reserve_call(operation_context.get(), 128)
+        requests.append(prompt)
+        return {"text": '{"summary":"missing graph"}'}
+
+    monkeypatch.setattr(Providers, "generate", generate)
+    response = client.post("/api/assistant/jobs", json=body)
+    response.raise_for_status()
+    job_id = response.json()["id"]
+    asyncio.run(Assistant(module.store, job_id).run())
+    data = module.store.get(job_id)["data"]
+    assert data["status"] == "budget_exhausted"
+    assert data["calls_reserved"] == 1
+    assert len(requests) == 1
+
+
 def run_assistant_fixture(client, monkeypatch, pid, response):
     import asyncio
     from mas.assistant import Assistant
@@ -1837,6 +1868,48 @@ def test_reply_attachments_resume_waiting_node(client, monkeypatch, tmp_path, nu
     assert data["status"] == "queued" and data["input_revision"] == 1
     assert data["confirmed_decisions"][0]["attachment_ids"] == ids
     assert module.store.get(node["id"])["data"]["status"] == "pending"
+
+
+def test_confirmed_csv_can_bind_original_bytes_to_a_stopped_run(client, monkeypatch, tmp_path):
+    import asyncio
+
+    from mas.executors import execute
+    from mas.security import digest
+
+    monkeypatch.setattr(module.attachments, "DATA", tmp_path)
+    monkeypatch.setattr(module.execution_inputs, "DATA", tmp_path)
+    project = module.store.create("project", {"name": "Dataset fixture"})
+    run = module.store.create(
+        "run", {"status": "failed", "execution_mode": "trusted_local"},
+        project_id=project["id"],
+    )
+    original = b"date,value\r\n2020-01-01,13\r\n"
+    attachment = client.post(
+        "/api/assistant/attachments", params={"project_id": project["id"]},
+        files={"file": ("values.csv", original)},
+    ).raise_for_status().json()
+    body = {"confirm": True, "attachment_id": attachment["id"],
+            "prefix": "STATION", "sha256": digest(original)}
+    endpoint = f"/api/runs/{run['id']}/execution-input"
+    assert client.post(endpoint, json=body).status_code == 409
+    module.store.patch(run["id"], {"confirmed_decisions": [{"attachment_ids": [attachment["id"]]}]})
+    assert client.post(endpoint, json={**body, "sha256": "0" * 64}).status_code == 409
+    bound = client.post(endpoint, json=body).raise_for_status().json()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = module.execution_inputs.stage(module.store, bound["data"], scratch)
+    assert Path(env["STATION_CSV"]).read_bytes() == original
+    assert env["STATION_SHA256"] == digest(original)
+    child = (
+        "import hashlib, os, pathlib;"
+        " blob = pathlib.Path(os.environ['STATION_CSV']).read_bytes();"
+        " assert hashlib.sha256(blob).hexdigest() == os.environ['STATION_SHA256']"
+    )
+    result = asyncio.run(execute("python", scratch, "trusted_local", data_env=env,
+                                 program=["python", "-c", child], protect_workspace=True))
+    assert result["passed"] is True
+    assert result["integrity_changes"] == []
+    assert client.post(endpoint, json={**body, "prefix": "OTHER"}).status_code == 409
 
 
 @pytest.mark.parametrize("mode", ["records", "files"])

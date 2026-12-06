@@ -312,8 +312,11 @@ async def execute(
     allow_unlisted_results=True,
     working_directory="",
     on_spawn=None,
+    data_env=None,
 ):
     await preflight(executor, mode)
+    if mode != "trusted_local" and data_env:
+        raise DomainError("CSV 原件执行输入当前只支持可信本地模式")
     if mode != "trusted_local" and runtime_env:
         raise DomainError(
             "隔离执行当前禁止联网，MySQL 任务请选择明确授权的可信本地模式"
@@ -350,6 +353,7 @@ async def execute(
         CI="true",
         NO_COLOR="1",
     )
+    env.update(data_env or {})
     env.update(
         {
             k: str(v)

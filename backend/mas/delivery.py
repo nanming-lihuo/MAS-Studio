@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import database, experiment_jobs
+from . import database, execution_inputs, experiment_jobs
 from .executors import (
     LOG_LIMIT,
     ExecutionLog,
@@ -350,6 +350,7 @@ async def run_batches(
     secrets,
     capture,
     started,
+    data_env=None,
 ):
     explicit = bool(config.batches)
     batches = config.batches or [
@@ -363,6 +364,7 @@ async def run_batches(
                 config_identity(config),
                 project["delivery_entry"],
                 project["delivery_outputs"],
+                *([data["execution_input"]] if data_env else []),
             ],
             sort_keys=True,
         )
@@ -494,6 +496,7 @@ async def run_batches(
                     data["execution_mode"],
                     timeout,
                     runtime_env=runtime_env,
+                    data_env=data_env,
                     on_output=capture_job,
                     on_command=started,
                     program=argv,
@@ -685,6 +688,9 @@ async def verify(runner):
                 evidence["workspace_ref"] = scratch.relative_to(root_for(runner.project)).as_posix()
                 evidence["evidence_directories"] = config_for(project).evidence_directories
             copy_text(Path(data["candidate_snapshot"]), scratch)
+            data_env = execution_inputs.stage(runner.store, data, scratch)
+            if data_env:
+                evidence["execution_input"] = data["execution_input"]
             expected = project["delivery_outputs"]
             published = root_for(runner.project) / "workspace"
             candidate_conflicts = [
@@ -724,6 +730,7 @@ async def verify(runner):
                 secrets,
                 capture,
                 started,
+                data_env,
             )
     except asyncio.CancelledError:
         interrupted = True

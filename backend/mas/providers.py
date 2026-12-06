@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 import time
 from contextvars import ContextVar
@@ -20,6 +21,14 @@ image_context = ContextVar("mas_assistant_images", default=None)
 
 class ProviderFailure(DomainError):
     pass
+
+
+class OutputLimitReached(ProviderFailure):
+    """The provider explicitly reported reaching its output limit."""
+
+
+class ProviderOutcomeUnknown(ProviderFailure):
+    category = "provider_outcome_unknown"
 
 
 class RepeatedOutput(ProviderFailure):
@@ -294,6 +303,8 @@ class Providers:
                             history=history,
                         )
                     except ProviderFailure as e:
+                        if isinstance(e, ProviderOutcomeUnknown):
+                            raise
                         last_error = e
                         if (attempt == 0 and p.get("reasoning_effort") != "auto"
                                 and getattr(e, "category", None) == "unsupported_reasoning"):
@@ -597,7 +608,7 @@ class Providers:
                 if kind == "response.incomplete" or status == "incomplete":
                     reason = (response.get("incomplete_details") or {}).get("reason")
                     if reason == "max_output_tokens":
-                        raise ProviderFailure(output_limit_message, 502)
+                        raise OutputLimitReached(output_limit_message, 502)
                     if reason == "content_filter":
                         raise ProviderFailure("模型服务因内容过滤停止生成", 502)
                     raise ProviderFailure("模型服务将响应标记为未完成，原因未识别", 502)
@@ -645,7 +656,7 @@ class Providers:
                     usage = {**usage, **(value.get("usage") or {})}
                     anthropic_stop_reason = (value.get("delta") or {}).get("stop_reason")
                     if anthropic_stop_reason == "max_tokens":
-                        raise ProviderFailure(output_limit_message, 502)
+                        raise OutputLimitReached(output_limit_message, 502)
                     if anthropic_stop_reason == "tool_use":
                         raise ProviderFailure("模型返回原生工具调用，当前平台请求未声明该工具", 502)
                 elif kind == "message_stop":
@@ -656,7 +667,7 @@ class Providers:
                     usage = value.get("usage") or usage
                     anthropic_stop_reason = value.get("stop_reason")
                     if anthropic_stop_reason == "max_tokens":
-                        raise ProviderFailure(output_limit_message, 502)
+                        raise OutputLimitReached(output_limit_message, 502)
                     if anthropic_stop_reason == "tool_use":
                         raise ProviderFailure("模型返回原生工具调用，当前平台请求未声明该工具", 502)
                     finished = anthropic_stop_reason == "end_turn"
@@ -668,7 +679,7 @@ class Providers:
                         if not part.get("thought")
                     )
                     if candidate.get("finishReason") == "MAX_TOKENS":
-                        raise ProviderFailure(output_limit_message, 502)
+                        raise OutputLimitReached(output_limit_message, 502)
                     if candidate.get("finishReason"):
                         finished = True
                 usage = value.get("usageMetadata", usage)
@@ -681,7 +692,7 @@ class Providers:
                     if isinstance(content, str):
                         text += content
                     if choice.get("finish_reason") == "length":
-                        raise ProviderFailure(output_limit_message, 502)
+                        raise OutputLimitReached(output_limit_message, 502)
                     if choice.get("finish_reason"):
                         finished = True
             if len(text) > 1_500_000:
@@ -718,7 +729,8 @@ class Providers:
                             if response.status == 400 and parameters
                             else ""
                         )
-                        raise ProviderFailure(
+                        failure_type = ProviderOutcomeUnknown if response.status >= 500 else ProviderFailure
+                        raise failure_type(
                             f"模型服务 HTTP {response.status}" + note, 502
                         )
                     if "text/event-stream" in response.headers.get("Content-Type", ""):
@@ -749,7 +761,7 @@ class Providers:
                     else:
                         consume(await response.json())
             if not finished:
-                raise ProviderFailure("响应流中断，未收到完成事件，保留部分输出", 502)
+                raise ProviderOutcomeUnknown("响应流中断，未收到完成事件，保留部分输出", 502)
             if not text.strip():
                 raise ProviderFailure("模型未返回可见正文", 502)
             flush(True)
@@ -811,6 +823,12 @@ class Providers:
                 message = f"模型连接异常中断（已收到 {len(text)} 字符）"
             else:
                 message = "模型响应处理失败，已保留收到的输出"
+            unknown = isinstance(e, ProviderOutcomeUnknown) or (
+                isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError, UnicodeError))
+                and not isinstance(e, aiohttp.ClientConnectorError)
+            )
+            if unknown:
+                message = f"模型调用结果未知（调用 {call_id}），请先核对记录：{message}"
             self.store.patch(
                 call_id,
                 {
@@ -820,7 +838,7 @@ class Providers:
                         else "failed"
                     ),
                     "error": message,
-                    "error_category": getattr(e, "category", None),
+                    "error_category": ProviderOutcomeUnknown.category if unknown else getattr(e, "category", None),
                     "ended_at": now(),
                     "seconds": round(time.monotonic() - started, 2),
                     "usage_known": False,
@@ -829,6 +847,10 @@ class Providers:
             # Unknown provider usage retains the conservative reservation.
             if isinstance(e, asyncio.CancelledError):
                 raise
+            if unknown:
+                failure = ProviderOutcomeUnknown(message, 502)
+                failure.call_id = call_id
+                raise failure from None
             if isinstance(e, ProviderFailure):
                 e.call_id = call_id
                 raise
@@ -865,9 +887,124 @@ def recover_chat_answer(text, start):
         return None
 
 
+def strict_node_json_output(text, on_missing_edit_outer_brace=None, on_extra_closing_brace=None):
+    """Accept exactly one unambiguous, complete node request envelope."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(_value):
+        raise ValueError("non-finite JSON number")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique_object,
+                               parse_constant=invalid_constant, parse_float=finite_float)
+    clean = text.strip()
+
+    def decode_object(source, start=0):
+        value, end = decoder.raw_decode(source, start)
+        if not isinstance(value, dict):
+            raise ValueError("not a JSON object")
+        return value, end
+
+    # Parsing first protects JSON strings containing fence or tool-tag literals.
+    try:
+        value, end = decode_object(clean)
+    except (ValueError, RecursionError):
+        value, end = None, 0
+    if value is not None:
+        suffix = clean[end:].strip()
+        if not suffix:
+            return value
+        # Only known terminal fields are allowed; unknown fields could be
+        # current or future tools. Validate the terminal marker as well.
+        terminal_fields = {"status", "decision_request", "reason", "summary",
+                           "files", "verdict", "issues", "requirements",
+                           "required_unread", "handoff", "use_checkpoint",
+                           "delete_files"}
+        files = value.get("files")
+        decision = value.get("decision_request")
+        is_terminal = (
+            (isinstance(files, dict) and all(
+                isinstance(path, str) and isinstance(content, str)
+                for path, content in files.items()))
+            or (value.get("status") == "needs_input" and isinstance(decision, dict))
+        )
+        if (on_extra_closing_brace and suffix == "}" and is_terminal
+                and not set(value) - terminal_fields
+                and ("status" not in value or value["status"] in
+                     ("needs_input", "completed", "blocked", "incomplete", "failed", "error"))
+                and ("decision_request" not in value or
+                     (value.get("status") == "needs_input" and isinstance(decision, dict)))
+                and ("verdict" not in value or value["verdict"] in ("pass", "changes_requested"))):
+            on_extra_closing_brace()
+            return value
+
+    if on_missing_edit_outer_brace and clean.endswith("}"):
+        try:
+            value, end = decode_object(clean + "}")
+            draft = value.get("draft")
+            replacements = draft.get("replace") if isinstance(draft, dict) else None
+            if (end == len(clean) + 1 and set(value) == {"draft"}
+                    and isinstance(draft, dict)
+                    and set(draft) == {"action", "replace"} and draft["action"] == "edit"
+                    and isinstance(replacements, list) and 1 <= len(replacements) <= 100
+                    and all(isinstance(item, dict) and set(item) == {"path", "old", "new"}
+                            and all(isinstance(item[field], str) for field in ("path", "old", "new"))
+                            for item in replacements)):
+                on_missing_edit_outer_brace()
+                return value
+        except (ValueError, RecursionError):
+            pass
+
+    # Surrounding prose can negate or quote a request; its intent cannot be
+    # established safely by a parser, so only standalone envelopes execute.
+    opening = re.match(r'```json[ \t]*\r?\n|<tool_call>', clean)
+    if opening:
+        is_fence = opening.group().startswith('```')
+        start = opening.end()
+        while start < len(clean) and clean[start].isspace():
+            start += 1
+        try:
+            value, end = decode_object(clean, start)
+            rest = clean[end:]
+            closing = (re.match(r'[ \t]*\r?\n```[ \t]*(?=\r?\n|$)', rest)
+                       if is_fence else re.match(r'\s*</tool_call>', rest))
+            if closing and not rest[closing.end():].strip():
+                return value
+        except (ValueError, RecursionError):
+            pass
+
+    if re.search(r'<\s*/?\s*tool_call\b', clean, re.IGNORECASE):
+        message = "模型输出包含工具调用标签而非平台要求的 JSON；工具请求未执行，原始输出已保留"
+    else:
+        try:
+            json.loads(clean)
+        except json.JSONDecodeError as error:
+            message = ("模型在 JSON 后附加了额外内容，原始输出已保留"
+                       if error.msg == "Extra data" else
+                       "模型输出不是有效的 JSON 对象，原始输出已保留"
+                       if not clean.startswith(('{', '[')) else
+                       "模型输出的 JSON 格式错误或不完整，原始输出已保留")
+        else:
+            message = ("模型输出的 JSON 格式错误或不完整，原始输出已保留"
+                       if clean.startswith('{') else "模型输出应为 JSON 对象")
+    raise ModelOutputError(message) from None
+
+
 def json_output(
     text,
     *,
+    strict_node_envelope=False,
     on_extra_closing_brace=None,
     on_read_footer=None,
     on_missing_edit_outer_brace=None,
@@ -875,6 +1012,10 @@ def json_output(
     allow_fenced_object=False,
     allow_plain_answer=False,
 ):
+    if strict_node_envelope:
+        return strict_node_json_output(
+            text, on_missing_edit_outer_brace, on_extra_closing_brace
+        )
     clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     if allow_fenced_object:
         blocks = re.findall(r"(?m)^```json[ \t]*\r?\n([\s\S]*?)^```[ \t]*$", text)
@@ -906,6 +1047,15 @@ def json_output(
                             for item in replacements)):
                 on_missing_edit_outer_brace()
                 return repaired
+        def readonly_search(search):
+            if not isinstance(search, dict):
+                return False
+            terms = search.get("queries")
+            return isinstance(search.get("query"), str) or (
+                isinstance(terms, list) and 0 < len(terms) <= 4
+                and all(isinstance(term, str) and term.strip() for term in terms)
+            )
+
         if on_read_footer and error.msg == "Extra data":
             def readonly_request(value):
                 if (isinstance(value, dict) and isinstance(value.get("find"), str)
@@ -915,7 +1065,7 @@ def json_output(
                     return True
                 return isinstance(value, dict) and len(value) == 1 and (
                     (isinstance(value.get("read"), list) and bool(value["read"]))
-                    or (isinstance(value.get("search"), dict) and isinstance(value["search"].get("query"), str))
+                    or readonly_search(value.get("search"))
                     or isinstance(value.get("find"), str)
                 )
 
@@ -954,7 +1104,7 @@ def json_output(
                 key = next(iter(readonly))
                 if (
                     (key == "read" and isinstance(readonly[key], list) and readonly[key])
-                    or (key == "search" and isinstance(readonly[key], dict) and isinstance(readonly[key].get("query"), str))
+                    or (key == "search" and readonly_search(readonly[key]))
                 ):
                     on_read_footer()
                     return readonly

@@ -12,3 +12,7 @@ class DomainError(Exception):
     def __init__(self, message, code=422):
         self.message, self.code = message, code
         super().__init__(message)
+
+
+class CallTokenBudgetExceeded(DomainError):
+    """The next request was refused locally before submission to a provider."""

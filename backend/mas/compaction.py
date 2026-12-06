@@ -2,7 +2,8 @@
 
 import json
 
-from .config import DomainError
+from .config import CallTokenBudgetExceeded, DomainError
+from .providers import OutputLimitReached
 
 
 def serialized(items):
@@ -80,6 +81,8 @@ async def summarize(call, prefix, previous=""):
     prompt = summary_prompt(prefix, previous)
     try:
         value = await call(prompt)
+    except (CallTokenBudgetExceeded, OutputLimitReached):
+        raise
     except DomainError:
         return None
     summary = value.get("summary")

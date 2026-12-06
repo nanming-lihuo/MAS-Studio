@@ -24,7 +24,17 @@ def retry_only_unknown_waiters(nodes, retry_steps):
     )
 
 
-def resume_run(store, original, updates, instruction, retry_steps, *, retry_only=False):
+def instruction_for_node(data, record):
+    instruction = data.get('instruction') or ''
+    scoped = data.get('retry_instruction') or {}
+    owner = record['data'].get('member_of') or record['id']
+    if owner in scoped.get('node_ids', []):
+        return '\n\n'.join(filter(None, (instruction, scoped['text'])))
+    return instruction
+
+
+def resume_run(store, original, updates, instruction, retry_steps, *, retry_only=False,
+               scope_instruction=False):
     run_id = original['id']
     with store.connect(transaction=True) as db:
         row = db.execute("SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)).fetchone()
@@ -63,6 +73,18 @@ def resume_run(store, original, updates, instruction, retry_steps, *, retry_only
         interrupted = {(node['data'].get('interrupted_tool_step') or {}).get('id'): node['id'] for node in nodes}
         if set(retry_steps) - interrupted.keys():
             raise DomainError('部分工具记录已变化，请刷新', 409)
+        if instruction and scope_instruction:
+            recipients = [
+                node['id'] for node in nodes
+                if requeue and node['data'].get('status') in RETRYABLE
+                and not node['data'].get('member_of')
+            ]
+            if not recipients:
+                raise DomainError('没有可接收追加指令的中断节点', 409)
+            updates = {**updates, 'instruction': data.get('instruction', ''),
+                       'retry_instruction': {'node_ids': recipients, 'text': instruction}}
+        elif instruction:
+            updates = {**updates, 'retry_instruction': None}
         at = now()
         for node in nodes:
             state = node['data']

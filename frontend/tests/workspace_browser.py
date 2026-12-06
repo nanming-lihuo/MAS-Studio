@@ -667,9 +667,31 @@ def run_browser(url, storage):
             )["id"]
             for state in ("cancelled", "waiting_provider")
         ][::-1]
+        definition = graph["nodes"][0]
+        waiting_model = store.create("node", {
+            "stage_id": definition["id"], "definition": definition, "round": 1,
+            "status": "waiting_provider", "attempt": 2,
+        }, project_id=ids[0], parent_id=runs[0])
+        uncertain_calls = [
+            store.create("call", {
+                "node_id": waiting_model["id"], "node_attempt": attempt,
+                "provider_id": "fixture", "model": "fixture", "status": "failed",
+                "error_category": "provider_outcome_unknown", "error": "模型调用结果未知",
+                "output": "partial output", "usage_known": False, "reservation_tokens": 512,
+            }, project_id=ids[0], parent_id=runs[0])
+            for attempt in (1, 2)
+        ]
         page.reload()
         selector = page.get_by_label("选择运行记录")
         expect(selector).to_have_value(runs[0])
+        page.get_by_role("button", name="恢复运行 " + runs[0][:8]).click()
+        expect(page.get_by_role("button", name="查看原调用 " + uncertain_calls[0]["id"][:8])).to_have_count(0)
+        page.get_by_role("button", name="查看原调用 " + uncertain_calls[1]["id"][:8]).click()
+        context = page.locator(".context-modal")
+        expect(context.get_by_text("已保留部分输出", exact=False)).to_be_visible()
+        expect(context.get_by_text("512 Token", exact=False)).to_be_visible()
+        context.locator("header button").click()
+        page.locator(".modal footer").get_by_role("button", name="关闭", exact=True).click()
         selector.select_option(runs[1])
         expect(
             page.get_by_role("button", name="恢复运行 " + runs[1][:8])
@@ -690,6 +712,27 @@ def run_browser(url, storage):
         store.event(
             runs[0], "run.paused", {"message": "fixture reached stage boundary"}
         )
+        page.get_by_role("button", name="追加运行预算", exact=True).click()
+        checks = page.get_by_label("每个节点的累计草稿检查次数")
+        expect(checks).to_have_value(str(data["budget"].get("max_node_checks", 6)))
+        expect(checks).to_have_attribute("min", "1")
+        expect(checks).to_have_attribute("max", "20")
+        expect(page.get_by_text("草稿检查次数按节点跨尝试累计", exact=False)).to_be_visible()
+        expect(page.get_by_role("checkbox", name="额度追加后继续执行")).not_to_be_checked()
+        checks.fill("21")
+        expect(page.get_by_role("button", name="确认追加预算")).to_be_disabled()
+        checks.fill("0")
+        expect(page.get_by_role("button", name="确认追加预算")).to_be_disabled()
+        checks.fill("9")
+        page.get_by_label("新的请求总上限").fill(str(data["budget"]["max_calls"]))
+        page.get_by_label("新的 Token 总上限").fill(str(data["budget"]["max_tokens"]))
+        with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/budget")) as increased_checks:
+            page.get_by_role("button", name="确认追加预算").click()
+        assert increased_checks.value.ok, increased_checks.value.text()
+        payload = increased_checks.value.request.post_data_json
+        assert payload["max_node_checks"] == 9 and payload["resume"] is False
+        assert store.get(runs[0])["data"]["budget"]["max_node_checks"] == 9
+        assert store.get(runs[0])["data"]["status"] == "paused"
         page.get_by_role("button", name="继续", exact=True).click()
         page.locator(".modal").get_by_role(
             "button", name="继续运行", exact=True
@@ -765,7 +808,8 @@ def run_browser(url, storage):
         page.get_by_role("button", name="追加运行预算").click()
         page.get_by_label("实验总时长（秒）").fill("120")
         page.get_by_label("声明求值总上限").fill("200")
-        expect(page.get_by_label("额度追加后继续执行")).to_be_checked()
+        expect(page.get_by_label("额度追加后继续执行")).not_to_be_checked()
+        page.get_by_label("额度追加后继续执行").check()
         with page.expect_response(
             lambda r: r.request.method == "POST" and r.url.endswith("/budget")
         ) as increased:

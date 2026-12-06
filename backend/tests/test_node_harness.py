@@ -1,4 +1,6 @@
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
@@ -6,9 +8,213 @@ from mas import compaction, public_search
 from mas.assistant import Assistant
 from mas.config import DomainError
 from mas.decisions import answer
-from mas.providers import Providers
+from mas.providers import ModelOutputError, Providers
 from mas.resources import Resources
 from mas.store import Store
+
+
+@pytest.mark.parametrize("response", [
+    {"read": [{"ref": "file:a"}], "draft": {"action": "edit"}},
+    {"web_search": "term", "clarify": {"question": "why"}},
+    {"draft": {"action": "edit"}, "status": "needs_input"},
+    {"read": [{"ref": "file:a"}], "decision_request": {"permission": True}},
+    {"read": [{"ref": "file:a"}], "view_pdf": {"ref": "doc:a", "page": 1}},
+    {"draft": {"action": "edit"}, "status": "incomplete"},
+    {"draft": {"action": "edit"}, "files": {"a.py": "value = 1"}},
+    {"read": [{"ref": "file:a"}], "summary": "done"},
+    {"draft": {"action": "edit"}, "unexpected": "ignored before"},
+    {"read": [], "index_offset": 1},
+])
+def test_ambiguous_tool_responses_never_execute(response):
+    resources = Resources()
+    calls = []
+    resources.add("file:a", "a", lambda: calls.append("read") or "content")
+
+    async def call(_):
+        return response
+
+    async def tool(value):
+        calls.append(value)
+        return {}
+
+    with pytest.raises(ModelOutputError, match="多个工具动作或同时包含工具动作") as error:
+        asyncio.run(resources.complete(call, "task", lambda *_: calls.append("on_read"),
+                                       on_draft=tool, on_web_search=tool, on_clarify=tool))
+    assert error.value.ambiguous_tool_request is True
+    assert calls == []
+
+
+def test_unavailable_tool_is_not_treated_as_final():
+    resources = Resources()
+    resources.add("file:a", "a", lambda: "content")
+
+    async def call(_):
+        return {"draft": {"action": "edit"}}
+
+    with pytest.raises(ModelOutputError, match="当前节点不可用") as error:
+        asyncio.run(resources.complete(call, "task", lambda *_: None))
+    assert error.value.ambiguous_tool_request is True
+
+
+def test_ambiguous_reissue_is_rejected_before_reserved_step():
+    responses = iter([
+        {"read": [{"ref": "file:a"}]},
+        {"draft": {"action": "edit"}, "search": {"query": "x"}},
+    ])
+    executed = []
+
+    async def call(_):
+        return next(responses)
+
+    async def draft(value):
+        executed.append(value)
+        return {}
+
+    with pytest.raises(DomainError, match="多个工具动作"):
+        asyncio.run(Resources().complete(call, "task", lambda *_: executed.append("read"),
+                                         on_draft=draft, rounds=1, reserve_edit_steps=1))
+    assert executed == []
+
+
+def test_single_read_batch_and_single_draft_execute_once():
+    resources = Resources()
+    reads, edits = [], []
+    for name in ("a", "b"):
+        resources.add("file:" + name, name,
+                      lambda name=name: reads.append(name) or name)
+    responses = iter([
+        {"read": [{"ref": "file:a"}, {"ref": "file:b"}]},
+        {"draft": {"action": "edit"}},
+        {"summary": "done"},
+    ])
+
+    async def call(_):
+        return next(responses)
+
+    async def draft(value):
+        edits.append(value)
+        return {"ok": True}
+
+    result = asyncio.run(resources.complete(call, "task", lambda *_: None,
+                                            on_draft=draft, rounds=2))
+    assert result == {"summary": "done"}
+    assert reads == ["a", "b"]
+    assert edits == [{"action": "edit"}]
+
+
+@pytest.mark.parametrize("decision", [
+    {"status": "needs_input"},
+    {"decision_request": {"question": "Confirm?"}},
+    {"decision_request": {}},
+])
+def test_automatic_pages_do_not_replace_pending_decision(decision):
+    resources = Resources()
+    resources.visual_sources["doc:a"] = Path("a.pdf")
+    response = {**decision, "required_document_pages": {"ref": "doc:a", "pages": [1]}}
+    pages = []
+
+    async def call(_):
+        return response.copy()
+
+    async def read_pages(request):
+        pages.append(request)
+        return {}
+
+    result = asyncio.run(resources.complete(call, "task", lambda *_: None,
+                                            page_images={}, on_document_pages=read_pages,
+                                            on_unread=lambda *_: None))
+    assert result == {**response, "status": "needs_input"}
+    assert pages == []
+
+
+def test_ambiguous_response_is_rejected_without_available_tools():
+    async def call(_):
+        return {"read": [], "status": "needs_input"}
+
+    with pytest.raises(DomainError, match="多个工具动作或同时包含工具动作"):
+        asyncio.run(Resources().complete(call, "task", lambda *_: None))
+
+
+def test_find_offset_and_terminal_domain_fields_are_allowed():
+    resources = Resources()
+    requests = iter([{"find": "a", "index_offset": 1},
+                     {"summary": "done", "domain_field": "preserved"}])
+    observations = []
+
+    async def call(_):
+        return next(requests)
+
+    value = asyncio.run(resources.complete(call, "task", lambda *_: None,
+                                           on_tool_result=observations.append, rounds=1,
+                                           on_draft=lambda _: None))
+    assert value["domain_field"] == "preserved"
+    assert len(observations) == 1
+
+
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_bare_decision_is_normalized_for_engine(with_tools):
+    async def call(_):
+        return {"decision_request": {"question": "Confirm?"}}
+
+    async def draft(_):
+        pytest.fail("A decision must not execute a tool")
+
+    result = asyncio.run(Resources().complete(
+        call, "task", lambda *_: None, on_draft=draft if with_tools else None,
+    ))
+    assert result == {"status": "needs_input", "decision_request": {"question": "Confirm?"}}
+
+
+@pytest.mark.parametrize("outcome", ["corrected", "old_checkpoint", "exhausted", "decision"])
+def test_mixed_draft_through_engine_retries_safely(tmp_path, monkeypatch, outcome):
+    from mas.engine import Runner
+    from mas.files import file_bytes, write_batch
+    from test_core import FixtureRunner, build_runner
+
+    class DevelopingRunner(FixtureRunner):
+        async def model(self, record, system, prompt, **kwargs):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return await Runner.model(self, record, system, prompt, **kwargs)
+            return await super().model(record, system, prompt, **kwargs)
+
+    store = Store(tmp_path / "mixed.sqlite3")
+    runner = build_runner(store, tmp_path, DevelopingRunner)
+    runner.update(budget={**runner.data()["budget"], "max_node_steps": 4})
+    write_batch(runner.root.parent.parent / "workspace", {"service.py": "def add(a,b): return a-b\n"})
+    initial = {"draft": {"action": "edit", "replace": [
+        {"path": "service.py", "old": "a-b", "new": "a+b"}]}}
+    mixed = {"draft": {"action": "edit", "replace": [
+        {"path": "service.py", "old": "a+b", "new": "a + b"}]},
+        "files": {"service.py": "should not execute"}}
+    corrected = {"draft": mixed["draft"]}
+    checkpoint = {"use_checkpoint": True, "files": {}, "summary": "Saved"}
+    followup = {"corrected": corrected, "old_checkpoint": checkpoint,
+                "exhausted": mixed, "decision": {"decision_request": {"question": "Confirm?"}}}[outcome]
+    responses = iter([initial, mixed, followup, checkpoint])
+    calls = []
+
+    async def generate(self, *args, **kwargs):
+        calls.append(kwargs.get("history", []))
+        return {"text": json.dumps(next(responses)), "call_id": f"fixture-{len(calls)}"}
+
+    monkeypatch.setattr(Providers, "generate", generate)
+    asyncio.run(runner.run_job())
+    node = runner.latest()["implementation"]["data"]
+    assert len([e for e in store.events(runner.id) if e["type"] == "output.retry"]) == 1
+    assert node["draft_checkpoint"]["revision"] == (2 if outcome == "corrected" else 1)
+    if outcome == "corrected":
+        assert runner.data()["status"] == "passed"
+        assert b"a + b" in file_bytes(runner.work, "service.py")
+        assert len(calls) == 4
+    else:
+        assert b"a-b" in file_bytes(runner.work, "service.py")
+        assert len(calls) == 3
+        if outcome == "decision":
+            assert node["status"] == "needs_input"
+            assert node["decision_request"]["question"] == "Confirm?"
+        else:
+            assert node["status"] == "failed"
+            assert ("纠错额度已用完" if outcome == "exhausted" else "草稿未产生新修改") in node["error"]
 
 
 @pytest.mark.parametrize("corrected", [True, False])

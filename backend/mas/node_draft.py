@@ -1,6 +1,8 @@
 """Persistent, per-node edits. Only final stage publication writes shared files."""
 
 import json
+import re
+from pathlib import Path
 from .config import DomainError
 from .files import root_for
 from .security import digest, safe_path
@@ -65,6 +67,46 @@ class NodeDraft:
         else:
             self.resources.items.pop("log:draft", None)
 
+    def failure_locations(self):
+        check = self.state.get("last_check") or {}
+        if check.get("passed") is not False or not check.get("log"):
+            return []
+        frames = re.findall(
+            r'^\s*File "([^"\r\n]+)", line (\d{1,7})(?:, in ([^\r\n]+))?',
+            check.get("excerpt", "")[-6000:],
+            re.MULTILINE,
+        )
+        locations = []
+        used = set()
+        root = self.runner.root.resolve()
+        for filename, number, symbol in reversed(frames):
+            try:
+                path = Path(filename).relative_to(root)
+            except ValueError:
+                continue
+            if len(path.parts) < 2 or not path.parts[0].startswith(".development-"):
+                continue
+            name = Path(*path.parts[1:]).as_posix()
+            if name not in self.files or name in used:
+                continue
+            lines = self.files[name].splitlines()
+            line = int(number)
+            if not 1 <= line <= len(lines):
+                continue
+            used.add(name)
+            start, end = max(1, line - 5), min(len(lines), line + 5)
+            locations.append({
+                "ref": "file:" + name,
+                "failure_line": line,
+                "symbol_in_trace": symbol[:100],
+                "start_line": start,
+                "end_line": end,
+                "source_excerpt": "\n".join(lines[start - 1:end])[:1000],
+            })
+            if len(locations) == 3:
+                break
+        return locations
+
     def save(self, state):
         self.path.parent.mkdir(exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
@@ -113,7 +155,14 @@ class NodeDraft:
                     raise DomainError("待替换文件不存在或过大")
                 updated[path] = target.read_text(encoding="utf-8")
             source = updated[path]
-            if not isinstance(source, str) or source.count(old) != 1:
+            if not isinstance(source, str):
+                raise DomainError("待替换文件的正文无效")
+            if "\r\n" not in source:
+                old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+            elif "\n" not in source.replace("\r\n", ""):
+                old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+                new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+            if source.count(old) != 1:
                 raise DomainError("旧文本须在当前版本中唯一匹配，请重新读取文件")
             if patch.get("sha256") and patch["sha256"] != digest(source):
                 raise DomainError("文件版本已变化，请重新读取文件")
@@ -121,6 +170,16 @@ class NodeDraft:
         self.runner.validate_draft_files(self.record["data"]["definition"], updated)
         if sum(len(text.encode("utf-8")) for text in updated.values()) > 8_000_000:
             raise DomainError("节点草稿总量超出 8 MB")
+        def changed(path, text):
+            if path in self.files:
+                return self.files[path] != text
+            target = safe_path(self.runner.work, path)
+            if not target.is_file():
+                return True
+            return target.read_text(encoding="utf-8") != text
+
+        if not any(changed(path, text) for path, text in updated.items()):
+            raise DomainError("草稿修改没有内容变化，未保存新版本")
         self.save(
             {
                 "revision": self.state["revision"] + 1,

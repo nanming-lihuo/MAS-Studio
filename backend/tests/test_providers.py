@@ -5,8 +5,112 @@ from aiohttp import web
 import pytest
 from mas.store import Store
 from mas.config import DomainError
-from mas.providers import Providers, ProviderFailure, json_output
+from mas.providers import Providers, ProviderFailure, ProviderOutcomeUnknown, json_output
 from mas import database
+
+
+@pytest.mark.parametrize('raw', [
+    '{"read":[{"ref":"file:a.py"}]}',
+    '```json\n{"read":[{"ref":"file:a.py"}]}\n```',
+    '<tool_call>\n{"read":[{"ref":"file:a.py"}]}\n</tool_call>',
+])
+def test_strict_node_accepts_unique_complete_envelopes(raw):
+    assert json_output(raw, strict_node_envelope=True) == {"read": [{"ref": "file:a.py"}]}
+
+
+def test_strict_node_ignores_envelope_syntax_inside_json_strings():
+    value = {"draft": {"text": '```json\n<tool_call>{["x"]}</tool_call>\n``` \\\"'}}
+    encoded = json.dumps(value)
+    for raw in (encoded, '```json\n' + encoded + '\n```',
+                '<tool_call>' + encoded + '</tool_call>'):
+        assert json_output(raw, strict_node_envelope=True) == value
+
+
+@pytest.mark.parametrize('raw', [
+    '{"read":[]} {"read":[]}',
+    '{"search":{"query":"x"}',
+    '{"a":1,"a":2}',
+    '{"a":{"b":1,"b":2}}',
+    '{"a":NaN}', '{"a":Infinity}', '{"a":-Infinity}', '{"a":1e9999}',
+    'Do not execute this example:\n```json\n{"read":[]}\n```',
+    'I will not execute <tool_call>{"read":[]}</tool_call>',
+    '“<tool_call>{"read":[]}</tool_call>”',
+    '以下只是示例，不要执行：\n```json\n{"read":[]}\n```',
+    '<tool_call>{"read":[]}</tool_call> 请不要执行以上内容。',
+    '说明文字\n```json\n{"read":[]}\n```',
+    '```json\n{"read":[]}\n```\n接下来执行读取。',
+    '示例 {"x":1}\n```json\n{"read":[]}\n```',
+    '```json\n{"read":[]}\n```\n示例 {"x":1}',
+    '```json\n{"read":[]}\n```\n```json\n{"read":[]}\n```',
+    '```json\n{"read":[]}\n```\n```',
+    '```json\n<tool_call>{"read":[]}</tool_call>\n```',
+    '```json\n{"read":[]}',
+    '<tool_call id="x">{"read":[]}</tool_call>',
+    '<tool_call>{"read":[]}</tool_call><tool_call>{"read":[]}</tool_call>',
+    '<tool_call><tool_call>{"read":[]}</tool_call></tool_call>',
+    '<tool_call>{"read":[]}',
+    '<tool_call>{"read":[]}</tool_call> </tool_call>',
+    '<tool_call>{"read":[]} {"read":[]}</tool_call>',
+    '[{"read":[]}]',
+])
+def test_strict_node_rejects_ambiguous_and_invalid_output(raw):
+    with pytest.raises(DomainError):
+        json_output(raw, strict_node_envelope=True, on_read_footer=pytest.fail,
+                    on_missing_edit_outer_brace=pytest.fail,
+                    on_extra_closing_brace=pytest.fail, allow_extra_data=True)
+
+
+@pytest.mark.parametrize('value', [
+    {"verdict": "changes_requested", "files": {"docs/review.md": "Review }"}},
+    {"summary": "完成", "files": {}, "issues": []},
+    {"status": "needs_input", "decision_request": {"question": "Continue?"}},
+])
+def test_strict_node_recovers_single_extra_brace_on_terminal(value):
+    raw = json.dumps(value, ensure_ascii=False) + ' \n} \t'
+    repaired = []
+    assert json_output(raw, strict_node_envelope=True,
+                       on_extra_closing_brace=lambda: repaired.append(True)) == value
+    assert repaired == [True]
+    with pytest.raises(DomainError):
+        json_output(raw, strict_node_envelope=True)
+
+
+@pytest.mark.parametrize('raw', [
+    '{"verdict":"pass","files":{}}}}',
+    '{"verdict":"pass","files":{}}} {}',
+    '{"verdict":"pass","files":{}} {} }',
+    '{"verdict":"pass","verdict":"pass","files":{}}}',
+    '{"verdict":"pass","files":{"a":"x","a":"y"}}}',
+    '{"verdict":"pass","files":{},"issues":[{"x":NaN}]} }',
+    '{"verdict":"pass","files":{},"issues":[{"x":1e9999}]} }',
+    '{"verdict":"pass","files":{},"read":[]} }',
+    '{"verdict":"pass","files":{},"draft":{"action":"edit"}}}',
+    '{"verdict":"pass","files":{},"actions":[]} }',
+    '{"verdict":"pass","files":{},"unknown_tool":{}}}',
+    '{"status":"needs_input","decision_request":{},"check":{}}}',
+    '{"status":"needs_input","decision_request":{},"files":[],"read":[]} }',
+    '{"verdict":"pass","files":[]} }',
+    '{"verdict":"maybe","files":{}}}',
+    '{"files":{},"status":"running"}}',
+    '{"read":[]} }',
+    '{} }',
+    '```json\n{"verdict":"pass","files":{}}}\n```',
+    '<tool_call>{"verdict":"pass","files":{}}}</tool_call>',
+    'example {"verdict":"pass","files":{}}}',
+])
+def test_strict_node_extra_brace_rejects_unsafe_and_ambiguous(raw):
+    with pytest.raises(DomainError):
+        json_output(raw, strict_node_envelope=True,
+                    on_extra_closing_brace=lambda: pytest.fail('unexpected repair'))
+
+
+def test_strict_node_extra_brace_callback_errors_propagate():
+    def callback():
+        raise ValueError('callback failed')
+
+    with pytest.raises(ValueError, match='callback failed'):
+        json_output('{"verdict":"pass","files":{}}}', strict_node_envelope=True,
+                    on_extra_closing_brace=callback)
 
 
 @pytest.mark.parametrize(('raw', 'message'), [
@@ -18,6 +122,14 @@ from mas import database
 def test_invalid_json_diagnostics_do_not_execute_wrapped_requests(raw, message):
     with pytest.raises(DomainError, match=message):
         json_output(raw, on_read_footer=lambda: pytest.fail('must not recover'))
+
+
+def test_batched_search_keeps_only_the_first_readonly_request():
+    request = {"search": {"queries": ["init", "forward"], "scope": "file:model.py"}}
+    raw = json.dumps(request) + "\n" + json.dumps({"read": [{"ref": "file:model.py"}]})
+    repaired = []
+    assert json_output(raw, on_read_footer=lambda: repaired.append(True)) == request
+    assert repaired == [True]
 
 
 def test_lax_assistant_recovery_never_extracts_actions_from_tool_tags():
@@ -830,6 +942,55 @@ def test_reasoning_parameter_downgrades_only_after_explicit_gateway_rejection(
                 assert len(received) == 1
                 assert not any(event['type'] == 'provider.reasoning_downgraded'
                                for event in store.events(run['id']))
+        finally:
+            await server.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [200, 504])
+def test_unknown_provider_outcome_preserves_call_without_resending(tmp_path, status):
+    async def scenario():
+        requests = []
+
+        async def handle(request):
+            requests.append(await request.json())
+            if status != 200:
+                return web.Response(status=status)
+            return web.Response(
+                text='data: {"choices":[{"delta":{"content":"part"}}]}\n\n',
+                content_type="text/event-stream",
+            )
+
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", handle)
+        server = web.AppRunner(app)
+        await server.setup()
+        try:
+            site = web.TCPSite(server, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            store = Store(tmp_path / "unknown-provider.sqlite3")
+            providers = Providers(store)
+            for provider_id in ("backup", "primary"):
+                providers.save(provider_id, {
+                    "name": provider_id, "base_url": f"http://127.0.0.1:{port}",
+                    "protocol": "chat", "model": "fixture-model", "api_key": "fixture-secret",
+                    "enabled": True, "stream": True,
+                    "fallback_id": "backup" if provider_id == "primary" else None,
+                })
+            run = store.create("run", {"budget": {"max_calls": 3, "max_tokens": 30000}})
+            with pytest.raises(ProviderOutcomeUnknown) as raised:
+                await providers.generate("primary", None, "system", "task", run_id=run["id"])
+            assert len(requests) == 1
+            call = store.get(raised.value.call_id, "call")["data"]
+            assert call["error_category"] == "provider_outcome_unknown"
+            assert raised.value.call_id in call["error"]
+            assert call["usage_known"] is False
+            assert call["output"] == ("part" if status == 200 else "")
+            usage = store.get(run["id"])["data"]
+            assert usage["calls_reserved"] == 1
+            assert usage["tokens_charged"] == call["reservation_tokens"] > 0
         finally:
             await server.cleanup()
 

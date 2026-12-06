@@ -20,18 +20,24 @@ def amend(store, id, values):
             ("max_calls", 10000),
             ("max_tokens", 50000000),
             ("max_rounds", 20),
-            ("max_node_steps", 60),
+            ("max_node_steps", 120),
             ("max_resource_rounds", 60),
+            ("max_node_checks", 20),
         ]:
             if key in values:
                 value = values[key]
                 if value is None and key in {"max_calls", "max_tokens"}:
                     new[key] = None
                     continue
+                previous = old.get(key, {
+                    "max_node_steps": 10,
+                    "max_resource_rounds": 4,
+                    "max_node_checks": 6,
+                }.get(key)) or 0
                 if (
                     not isinstance(value, int)
                     or isinstance(value, bool)
-                    or value < (old.get(key, {"max_node_steps": 10, "max_resource_rounds": 4}.get(key)) or 0)
+                    or value < max(1 if key == "max_node_checks" else 0, previous)
                     or value > upper
                 ):
                     raise DomainError(f"{key} 必须不小于当前上限且不能超过 {upper}")

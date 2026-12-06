@@ -38,6 +38,16 @@ def test_other_incomplete_or_combined_actions_remain_errors(raw):
         json_output(raw, on_missing_edit_outer_brace=pytest.fail)
 
 
+@pytest.mark.parametrize('raw', [
+    '{"draft":{"action":"edit","replace":[{"path":"a","path":"b","old":"x","new":"y"}]}',
+    '{"draft":{"action":"edit","replace":[{"path":"a","old":"x","new":"y"}],"other":1}',
+    '{"draft":{"action":"edit","replace":[{"path":"a","old":"x","new":"y"}]} {}',
+])
+def test_strict_node_never_repairs_ambiguous_edit(raw):
+    with pytest.raises(DomainError):
+        json_output(raw, strict_node_envelope=True, on_missing_edit_outer_brace=pytest.fail)
+
+
 def test_node_records_repair_and_applies_original_replacement_once(tmp_path, monkeypatch):
     store = Store(tmp_path / 'closure.sqlite3')
     runner = build_runner(store, tmp_path, Runner)
