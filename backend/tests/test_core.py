@@ -2723,6 +2723,132 @@ def test_correct_new_test_reuses_product_and_preserves_baseline(store, tmp_path)
     assert correction["test_result"]["passed"]
 
 
+@pytest.mark.parametrize(
+    "protected, approved, interrupted",
+    [(False, True, False), (True, True, False), (False, False, False), (False, True, True)],
+)
+def test_disputed_test_is_paired_with_saved_draft_before_delivery(
+    store, tmp_path, monkeypatch, protected, approved, interrupted
+):
+    class PairRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            stage = record["data"]["stage_id"]
+            if stage.startswith(("test_correction_pair_", "test_correction_review_pair_")):
+                return await Runner.model(self, record, system, prompt)
+            result = await super().model(record, system, prompt)
+            if record["data"]["definition"]["kind"] == "implementation":
+                if protected and stage == "implementation":
+                    result["files"]["service.py"] = "def add(a,b): return 6\n"
+                result["files"]["service.py"] += (
+                    "if __name__ == '__main__':\n"
+                    "    from pathlib import Path\n"
+                    "    Path('results.csv').write_text(f'value\\n{add(2,3)}\\n')\n"
+                )
+            if stage == "tests" and not protected:
+                result["files"]["tests/test_service.py"] = result["files"]["tests/test_service.py"].replace(",5)", ",6)")
+            return result
+
+        def operator(self, stage):
+            return "-" if stage == "implementation" else "+"
+
+    runner = build_runner(store, tmp_path, PairRunner)
+    settings = {"auto_correct_added_tests": True, "delivery_entry": "service.py", "delivery_outputs": ["results.csv"]}
+    runner.project["data"].update(settings)
+    runner.update(project_snapshot={**runner.data()["project_snapshot"], **settings})
+    root = Path(runner.project["data"]["root"]) / "workspace"
+    if protected:
+        write_batch(root, {"service.py": "def add(a,b): return 6\n",
+                           "tests/test_protected.py": "import unittest\nfrom service import add\nclass TestAdd(unittest.TestCase):\n def test_protected(self): self.assertEqual(add(2,3),6)\n"})
+    calls = []
+
+    async def expert_reply(provider, model, system, prompt, project, run, node_id, **kwargs):
+        node = store.get(node_id)["data"]
+        assert node["stage_id"].startswith(("test_correction_pair_", "test_correction_review_pair_"))
+        implementation = runner.latest()["fix_2"]["data"]
+        log = implementation["submission_checks"][-1]["log"]
+        refs = ["evidence:original-task", "evidence:test-sources", "file:tests/test_service.py",
+                "evidence:" + log, "repair-draft:service.py"]
+        review = node["stage_id"].startswith("test_correction_review_pair_")
+        if review:
+            refs = ["evidence:original-task", "evidence:proposed-test-patch",
+                    "file:tests/test_service.py", "repair-draft:service.py"]
+        index = calls.count(node_id)
+        calls.append(node_id)
+        if index < 2:
+            response = {"read": [{"ref": ref} for ref in refs[index * 3:(index + 1) * 3]]}
+        elif review:
+            response = {"verdict": "pass" if approved else "changes_requested",
+                        "reason": "Review result for the frozen scope.",
+                        "source_refs": refs}
+        else:
+            response = {"verdict": "correct_added_test", "reason": "The requirement states 2+3=5.",
+                        "source_refs": refs, "old": " self.assertEqual(add(2,3),6)\r\n",
+                        "new": " self.assertEqual(add(2,3),5)\r\n"}
+        return {"text": json.dumps(response), "call_id": f"expert-{index}"}
+
+    monkeypatch.setattr(runner.providers, "generate", expert_reply)
+    if interrupted:
+        from mas import engine
+        from mas.resume import resume_run
+
+        writes = 0
+
+        def interrupt_publication(root, files):
+            nonlocal writes
+            write_batch(root, files)
+            if root == runner.work and {"service.py", "tests/test_service.py"} <= files.keys() and not writes:
+                writes += 1
+                raise OSError("Interrupted after replacing the paired files")
+
+        monkeypatch.setattr(engine, "write_batch", interrupt_publication)
+    asyncio.run(runner.run_job())
+    if interrupted:
+        assert writes == 1
+        assert runner.data()["status"] == "failed"
+        assert runner.latest()["fix_2"]["data"]["paired_test_publication"]
+        store.finish(runner.id, "test-worker")
+        resume_run(store, store.get(runner.id), {}, "", [])
+        assert store.claim("test-worker") == runner.id
+        asyncio.run(runner.run_job())
+    state = runner.data()
+    if protected:
+        assert not calls
+        assert state["status"] != "passed"
+        assert runner.latest()["fix_2"]["data"]["submission_checks"][-1]["passed"] is False
+        assert b"add(2,3),6" in file_bytes(runner.work, "tests/test_protected.py")
+        return
+    if not approved:
+        assert len(set(calls)) == 2 and state["status"] != "passed"
+        assert b"add(2,3),6" in file_bytes(runner.work, "tests/test_service.py")
+        assert not state.get("delivery_check")
+        return
+    assert state["status"] == "passed", state.get("message")
+    assert len(set(calls)) == 2 and len(calls) == 6
+    assert b"add(2,3),5" in file_bytes(runner.work, "tests/test_service.py")
+    assert state["delivery_check"]["passed"]
+    assert runner.latest()["retest_2"]["data"]["test_result"]["passed"]
+    assert not runner.latest()["fix_2"]["data"]["paired_test_publication"]
+    assert sum(e["type"] == "test.paired_retest_passed" for e in store.events(runner.id)) == (2 if interrupted else 1)
+    assert sum(e["type"] == "test.paired_publication_recovered" for e in store.events(runner.id)) == int(interrupted)
+
+
+def test_paired_publication_does_not_overwrite_later_test_changes(store, tmp_path):
+    from mas.paired_test_repair import restore_pending_publication
+
+    runner = build_runner(store, tmp_path)
+    definition = next(node for node in runner.data()["graph"]["nodes"] if node["kind"] == "implementation")
+    record = runner.new_node(definition, 2)
+    path = "tests/test_example.py"
+    write_batch(runner.work, {path: "# newer update\n"})
+    store.patch(record["id"], {"paired_test_publication": {
+        "path": path, "before": "# before\n", "after_sha256": digest("# paired\n"),
+    }})
+    with pytest.raises(DomainError, match="测试文件已变化"):
+        restore_pending_publication(runner, record)
+    assert file_bytes(runner.work, path).decode().splitlines() == ["# newer update"]
+    assert store.get(record["id"])["data"]["paired_test_publication"]
+
+
 def test_new_implementation_corrects_syntax_before_independent_review(store, tmp_path):
     class InvalidThenCorrect(FixtureRunner):
         attempts = 0

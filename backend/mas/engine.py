@@ -56,6 +56,7 @@ from . import (
     execution_inputs,
     experiment_jobs,
     git_objects,
+    paired_test_repair,
     pdf_pages,
     public_search,
     workspaces,
@@ -775,6 +776,7 @@ class Runner:
             'evidence:test-sources', '原基线与新增测试的路径、哈希及来源记录（不授予纠正权限）',
             lambda: json.dumps(test_sources(self), ensure_ascii=False),
         )
+        paired_test_repair.reference_files(self, definition, resources)
         resources.add(
             "evidence:runtime",
             "本次运行、冻结基线、预算及已确认事项",
@@ -1981,7 +1983,8 @@ class Runner:
         return [{**base, "action": "syntax", "target": path} for path in targets]
 
     async def check_development_draft(
-        self, record, request, *, checkpoint=False, on_result=None, submission=False
+        self, record, request, *, checkpoint=False, on_result=None, submission=False,
+        paired_tests=None,
     ):
         current = self.store.get(record["id"])["data"]
         attempt = current.get("attempt", 0)
@@ -2112,6 +2115,8 @@ class Runner:
                         copy_text(self.work, scratch)
                 if files:
                     write_batch(scratch, files)
+                if paired_tests:
+                    write_batch(scratch, paired_tests["files"])
                 if submission:
                     for path in request.get("delete_files", []):
                         safe_path(scratch, path).unlink()
@@ -2148,6 +2153,9 @@ class Runner:
                 )
                 log = executed.pop("log")
                 result.update(executed)
+                if paired_tests:
+                    result["paired_expert"] = paired_tests["expert"]
+                    result["paired_suite"] = digest(json.dumps(self.suite_manifest(scratch), sort_keys=True))
                 if data_env:
                     result["execution_input"] = data["execution_input"]
                 # The executor appends integrity failures after stdout capture.
@@ -2402,6 +2410,10 @@ class Runner:
         )
         self.event("node.started", definition["title"], record["id"])
         try:
+            paired_tests = None
+            if kind == "implementation" and self.store.get(record["id"])["data"].get("paired_test_publication"):
+                async with self.write_lock:
+                    paired_test_repair.restore_pending_publication(self, record)
             if kind == "artifact_review":
                 self.store.patch(record["id"], {"artifact_targets": artifact_reviews.capture(self, definition)})
             if retest:
@@ -2493,11 +2505,31 @@ class Runner:
                                 draft = NodeDraft(
                                     self, self.store.get(record["id"]), Resources()
                                 )
+                                reusing_pair = False
+                                if (draft.files == value["files"]
+                                        and self.project["data"].get("auto_correct_added_tests") is True):
+                                    proposal = paired_test_repair.proposal_record(self, record)
+                                    reusing_pair = bool(proposal and proposal["data"].get("paired_test_proposal"))
                                 draft.save({
-                                    "revision": draft.status()["revision"] + 1,
+                                    "revision": draft.status()["revision"] + (0 if reusing_pair else 1),
                                     "files": value["files"],
                                     "last_check": validation,
                                 })
+                                if not deletions:
+                                    pair = await paired_test_repair.propose(self, record, draft, validation)
+                                    if pair:
+                                        for check in self.implementation_checks(record, value["files"], []):
+                                            evidence = await self.check_development_draft(
+                                                record, check, submission=True, paired_tests=pair
+                                            )
+                                            if (not evidence["passed"] or check["action"] == "regression"
+                                                    and (evidence["total"], evidence["skipped"])
+                                                    != (validation["total"], validation["skipped"])):
+                                                break
+                                        else:
+                                            if reviewer := await paired_test_repair.review(self, record, pair):
+                                                paired_tests = {**pair, "reviewer": reviewer}
+                                                break
                                 check_name = {
                                     "regression": "原回归",
                                     "syntax": "语法检查",
@@ -2654,6 +2686,19 @@ class Runner:
                     async with self.write_lock:
                         import difflib
 
+                        if paired_tests:
+                            draft = NodeDraft(self, record, Resources())
+                            if paired_tests["scope"] != paired_test_repair.scope(
+                                self, record, draft.status()["revision"], draft.files
+                            ):
+                                raise NodeIncomplete("配对复验后草稿、测试或要求已变化，未发布")
+                            products = {**products, **paired_tests["files"]}
+                            paired_test_repair.prepare_publication(self, record, paired_tests)
+                            self.event("test.paired_retest_passed", "配对复验通过，沿常规流程提交实现与新增测试",
+                                       record["id"], expert_id=paired_tests["expert"],
+                                       reviewer_id=paired_tests["reviewer"],
+                                       scope=paired_tests["scope"], draft_revision=paired_tests["revision"],
+                                       test_paths=sorted(paired_tests["files"]))
                         changes = []
                         for name, content in products.items():
                             target = safe_path(self.work, name)
@@ -2732,6 +2777,8 @@ class Runner:
                 "summary": str(value.get("summary", "阶段完成")),
                 "ended_at": now(),
             }
+            if paired_tests:
+                result["paired_test_publication"] = None
             if kind in {"document", "report"}:
                 result["produced_artifacts"] = produced_artifacts
             if kind == "artifact_review":
