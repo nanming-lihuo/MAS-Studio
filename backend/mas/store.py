@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -42,6 +43,7 @@ class Store:
         self.path = Path(path or DATA / "studio.sqlite3")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._connections = Connections(self.path, pool_size)
+        self._write_lock = threading.RLock()
         try:
             with self.connect() as db:
                 migrate(db)
@@ -52,16 +54,45 @@ class Store:
     def close(self):
         self._connections.close()
 
+    def _configure(self, db):
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=20000")
+        db.execute("PRAGMA foreign_keys=ON")
+
+    def _begin_write(self, db, attempts=4):
+        """Retry the one transient WAL error that a fresh connection clears.
+
+        In WAL mode ``BEGIN IMMEDIATE`` can report SQLITE_READONLY while another
+        connection re-initialises the shared-memory index. Re-opening at a later
+        moment restores write access. Only that message is retried; every other
+        error, and the last attempt, surface unchanged.
+        """
+        for attempt in range(attempts):
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                return db
+            except sqlite3.OperationalError as error:
+                if "readonly" not in str(error).lower() or attempt == attempts - 1:
+                    raise
+                db.close()
+                time.sleep(0.01 * (attempt + 1))
+                db = sqlite3.connect(self.path, timeout=20, check_same_thread=False)
+                self._configure(db)
+        return db
+
     @contextmanager
     def connect(self, transaction=False):
         db = self._connections.take()
         reusable = False
+        locked = False
         try:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA busy_timeout=20000")
-            db.execute("PRAGMA foreign_keys=ON")
+            self._configure(db)
             if transaction:
-                db.execute("BEGIN IMMEDIATE")
+                # Writing connections are handed one at a time in this process,
+                # so a WAL index rebuild cannot be observed halfway through.
+                self._write_lock.acquire()
+                locked = True
+                db = self._begin_write(db)
             yield db
             db.commit()
             reusable = True
@@ -72,7 +103,25 @@ class Store:
                 pass
             raise
         finally:
+            if locked:
+                self._write_lock.release()
             self._connections.release(db, reusable)
+
+    def _write(self, action, attempts=4):
+        """Repeat a whole write transaction only for the transient WAL state.
+
+        SQLITE_READONLY can appear when a WAL shared-memory index is rebuilt by
+        another connection; the rolled-back transaction leaves no partial
+        write, so the action is safe to repeat. Every other error, and the last
+        attempt, surface unchanged.
+        """
+        for attempt in range(attempts):
+            try:
+                return action()
+            except sqlite3.OperationalError as error:
+                if "readonly" not in str(error).lower() or attempt == attempts - 1:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
 
     @staticmethod
     def decode(row):
@@ -89,20 +138,24 @@ class Store:
 
     def create(self, kind, data, project_id=None, parent_id=None, id=None):
         id, at = id or uid(), now()
-        with self.connect() as db:
-            db.execute(
-                "INSERT INTO objects VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    id,
-                    kind,
-                    project_id,
-                    parent_id,
-                    1,
-                    at,
-                    at,
-                    json.dumps(data, ensure_ascii=False),
-                ),
-            )
+
+        def insert():
+            with self.connect(transaction=True) as db:
+                db.execute(
+                    "INSERT INTO objects VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        id,
+                        kind,
+                        project_id,
+                        parent_id,
+                        1,
+                        at,
+                        at,
+                        json.dumps(data, ensure_ascii=False),
+                    ),
+                )
+
+        self._write(insert)
         return self.get(id)
 
     def get(self, id, kind=None):
@@ -175,28 +228,34 @@ class Store:
                 return
 
     def update(self, id, data, version):
-        with self.connect(transaction=True) as db:
-            result = db.execute(
-                "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=? AND version=?",
-                (json.dumps(data, ensure_ascii=False), now(), id, version),
-            )
-            if not result.rowcount:
-                raise DomainError(
-                    "内容已被其他操作更新，请刷新后合并，未覆盖新版本。", 409
+        def write():
+            with self.connect(transaction=True) as db:
+                result = db.execute(
+                    "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=? AND version=?",
+                    (json.dumps(data, ensure_ascii=False), now(), id, version),
                 )
+                if not result.rowcount:
+                    raise DomainError(
+                        "内容已被其他操作更新，请刷新后合并，未覆盖新版本。", 409
+                    )
+
+        self._write(write)
         return self.get(id)
 
     def patch(self, id, updates):
-        with self.connect(transaction=True) as db:
-            row = db.execute("SELECT data FROM objects WHERE id=?", (id,)).fetchone()
-            if not row:
-                raise DomainError("记录不存在", 404)
-            data = json.loads(row[0])
-            data.update(updates)
-            db.execute(
-                "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
-                (json.dumps(data, ensure_ascii=False), now(), id),
-            )
+        def write():
+            with self.connect(transaction=True) as db:
+                row = db.execute("SELECT data FROM objects WHERE id=?", (id,)).fetchone()
+                if not row:
+                    raise DomainError("记录不存在", 404)
+                data = json.loads(row[0])
+                data.update(updates)
+                db.execute(
+                    "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
+                    (json.dumps(data, ensure_ascii=False), now(), id),
+                )
+
+        self._write(write)
         return self.get(id)
 
     def event(self, run_id, type, data, node_id=None):

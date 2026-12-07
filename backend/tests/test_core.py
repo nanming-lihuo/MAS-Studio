@@ -331,6 +331,16 @@ def build_runner(store, tmp_path, cls=FixtureRunner, *, profile="light"):
     return cls(store, r["id"], "test-worker")
 
 
+def test_node_context_accepts_engineering_standards_from_a_confirmed_graph_list(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    graph = runner.data()["graph"]
+    graph["engineering_standards"] = ["保留原测试", "检查输入来源"]
+    runner.update(graph=graph)
+    record = runner.new_node(graph["nodes"][0])
+    assert "工程约定：\n保留原测试\n检查输入来源" in runner.context(record)
+    assert runner.data()["graph"]["engineering_standards"] == ["保留原测试", "检查输入来源"]
+
+
 def test_review_can_read_upstream_short_report_and_delivery_failure(store, tmp_path):
     runner = build_runner(store, tmp_path)
     implementation = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")

@@ -34,7 +34,7 @@ def instruction_for_node(data, record):
 
 
 def resume_run(store, original, updates, instruction, retry_steps, *, retry_only=False,
-               scope_instruction=False):
+               scope_instruction=False, retry_artifact_review=None):
     run_id = original['id']
     with store.connect(transaction=True) as db:
         row = db.execute("SELECT * FROM objects WHERE id=? AND kind='run'", (run_id,)).fetchone()
@@ -73,10 +73,29 @@ def resume_run(store, original, updates, instruction, retry_steps, *, retry_only
         interrupted = {(node['data'].get('interrupted_tool_step') or {}).get('id'): node['id'] for node in nodes}
         if set(retry_steps) - interrupted.keys():
             raise DomainError('部分工具记录已变化，请刷新', 409)
+        review = None
+        if retry_artifact_review is not None:
+            row_review = db.execute(
+                "SELECT * FROM objects WHERE id=? AND kind='node' AND parent_id=?",
+                (retry_artifact_review, run_id),
+            ).fetchone()
+            review = store.decode(row_review) if row_review else None
+            state = review['data'] if review else {}
+            definition = state.get('definition', {})
+            if (
+                not requeue or nodes or not instruction or data.get('status') != 'needs_input'
+                or data.get('message') != '产物审阅尚未通过：' + definition.get('title', '')
+                or definition.get('kind') != 'artifact_review'
+                or state.get('status') != 'completed' or state.get('verdict') != 'changes_requested'
+                or not state.get('artifact_targets') or state.get('round', 1) != data.get('round', 1)
+            ):
+                raise DomainError('当前运行没有可单独复核的已完成产物审阅节点', 409)
+            nodes.append(review)
+            scope_instruction = True
         if instruction and scope_instruction:
             recipients = [
                 node['id'] for node in nodes
-                if requeue and node['data'].get('status') in RETRYABLE
+                if requeue and (node is review or node['data'].get('status') in RETRYABLE)
                 and not node['data'].get('member_of')
             ]
             if not recipients:
@@ -96,7 +115,7 @@ def resume_run(store, original, updates, instruction, retry_steps, *, retry_only
                 db.execute('INSERT INTO events(run_id,node_id,type,at,data) VALUES(?,?,?,?,?)',
                            (run_id, node['id'], 'node.tool_retry_authorized', at,
                             json.dumps({'message': '用户核查后允许重试工具', 'id': step['id']}, ensure_ascii=False)))
-            if requeue and state.get('status') in RETRYABLE:
+            if requeue and (node is review or state.get('status') in RETRYABLE):
                 state.update(status='pending', interrupt_requested=False, error='')
                 changed = True
             if changed:

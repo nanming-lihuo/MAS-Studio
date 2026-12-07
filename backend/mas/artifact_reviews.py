@@ -33,17 +33,21 @@ def capture(runner, definition):
     return {'version': digest(json.dumps(targets, sort_keys=True, ensure_ascii=False)), 'targets': targets}
 
 
+def unread_targets(state, captured):
+    reads = {(item.get('ref'), item.get('content_sha256'), item.get('source_sha256'))
+             for item in state.get('context_documents', []) if item.get('characters', 0) > 0}
+    return [file for target in captured['targets'] for file in target['files']
+            if ('artifact:' + file['path'], file.get('text_sha256', file['sha256']),
+                file['sha256'] if 'text_sha256' in file else None) not in reads]
+
+
 def verify_current(runner, record, *, require_reads=True):
     state = runner.store.get(record['id'])['data']
     captured = state.get('artifact_targets')
     if not captured or capture(runner, state['definition']) != captured:
         raise DomainError('审阅产物版本已变化，旧结论不能用于当前产物')
     if require_reads:
-        reads = state.get('context_documents', [])
-        missing = [file['path'] for target in captured['targets'] for file in target['files']
-                   if not any(item.get('ref') == 'artifact:' + file['path']
-                              and item.get('content_sha256') == file['sha256']
-                              and item.get('characters', 0) > 0 for item in reads)]
+        missing = [file['path'] for file in unread_targets(state, captured)]
         if missing:
             raise DomainError('产物审阅须先读取本版目标正文：' + '、'.join(missing[:3]))
     return captured

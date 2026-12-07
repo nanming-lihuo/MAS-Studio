@@ -205,6 +205,13 @@ def validate(graph, profile="standard"):
         )
     writers = [n for n in nodes if n.get("kind") == "implementation"]
     for n in nodes:
+        if "required_historical_reads" in n:
+            refs = n["required_historical_reads"]
+            if (n.get("kind") not in {"document", "report", "artifact_review"}
+                    or not graph.get("historical_delivery") or not isinstance(refs, list)
+                    or len(refs) > 128 or any(not isinstance(ref, str) or not ref.startswith(
+                        ("historical-output:", "historical-source:")) for ref in refs)):
+                raise DomainError("历史阅读要求须绑定确认版本以及有限的源码或交付引用")
         if any(key in n for key in ("logical_stage_id", "loop_id")):
             raise DomainError("logical_stage_id 与 loop_id 是运行实例保留字段，不能写入确认拓扑")
         for field in ("provider_id", "model", "reasoning_effort"):
@@ -320,6 +327,12 @@ def validate(graph, profile="standard"):
         if not (isinstance(max_rounds, int) and 1 <= max_rounds <= 20):
             raise DomainError("feedback_loop 的 max_rounds 须在 1–20 之间")
     validate_loops(graph, profile, by)
+    if "document_experts" in graph:
+        from .coordination import validate_pool
+        validate_pool(graph)
+    if graph.get("word_report") is not None:
+        from .word_reports import validate as validate_word_report
+        validate_word_report(graph, profile)
     done = set()
     ordered = []
     while len(done) < len(nodes):

@@ -723,6 +723,7 @@ class Providers:
                                     "模型服务 HTTP 400：明确拒绝思考强度参数", 502
                                 )
                                 failure.category = "unsupported_reasoning"
+                                failure.unbilled = True
                                 raise failure
                         note = (
                             f"；所请求的思考强度为 {p.get('reasoning_effort')}，请检查模型/网关是否支持该参数"
@@ -730,9 +731,15 @@ class Providers:
                             else ""
                         )
                         failure_type = ProviderOutcomeUnknown if response.status >= 500 else ProviderFailure
-                        raise failure_type(
+                        failure = failure_type(
                             f"模型服务 HTTP {response.status}" + note, 502
                         )
+                        # A 4xx rejection happens before the supplier processes the
+                        # request: no output and no billable usage can exist. Mark it
+                        # so the reservation is released instead of being charged.
+                        if response.status < 500:
+                            failure.unbilled = True
+                        raise failure
                     if "text/event-stream" in response.headers.get("Content-Type", ""):
                         event = []
                         event_name = ""
@@ -797,7 +804,7 @@ class Providers:
                     node_id,
                 )
             return {
-                "text": text,
+                "text": normalize_model_envelope(text),
                 "call_id": call_id,
                 "usage": usage,
                 "model": p["model"],
@@ -829,21 +836,44 @@ class Providers:
             )
             if unknown:
                 message = f"模型调用结果未知（调用 {call_id}），请先核对记录：{message}"
-            self.store.patch(
-                call_id,
-                {
-                    "status": (
-                        "interrupted"
-                        if isinstance(e, asyncio.CancelledError)
-                        else "failed"
-                    ),
-                    "error": message,
-                    "error_category": ProviderOutcomeUnknown.category if unknown else getattr(e, "category", None),
-                    "ended_at": now(),
-                    "seconds": round(time.monotonic() - started, 2),
-                    "usage_known": False,
-                },
+            # Only an explicitly rejected 4xx request with no output and no
+            # reported usage is known to be unbilled. Every other failure keeps
+            # the conservative reservation, so an uncertain outcome cannot
+            # silently overspend the run budget.
+            unbilled = (
+                getattr(e, "unbilled", False)
+                and not text.strip()
+                and not usage
+                and run_id is not None
+                and not isinstance(e, asyncio.CancelledError)
             )
+            patch = {
+                "status": (
+                    "interrupted"
+                    if isinstance(e, asyncio.CancelledError)
+                    else "failed"
+                ),
+                "error": message,
+                "error_category": ProviderOutcomeUnknown.category if unknown else getattr(e, "category", None),
+                "ended_at": now(),
+                "seconds": round(time.monotonic() - started, 2),
+                "usage_known": False,
+            }
+            if unbilled:
+                patch["reservation_released"] = reservation
+            self.store.patch(call_id, patch)
+            if unbilled:
+                self.store.settle_tokens(run_id, reservation, 0, node_id=node_id)
+                self.store.event(
+                    run_id,
+                    "call.budget_released",
+                    {
+                        "call_id": call_id,
+                        "released_tokens": reservation,
+                        "reason": message,
+                    },
+                    node_id,
+                )
             # Unknown provider usage retains the conservative reservation.
             if isinstance(e, asyncio.CancelledError):
                 raise
@@ -861,6 +891,10 @@ class Providers:
 
 class ModelOutputError(DomainError):
     pass
+
+
+class InvalidJsonEscape(ModelOutputError):
+    """A JSON string contains a backslash escape forbidden by JSON."""
 
 
 def recover_chat_answer(text, start):
@@ -885,6 +919,35 @@ def recover_chat_answer(text, start):
         return json.loads('"' + escaped + '"')
     except json.JSONDecodeError:
         return None
+
+
+def normalize_model_envelope(text):
+    """Drop provider reasoning wrappers that the platform never executes.
+
+    Some Anthropic-compatible gateways put a <think>...</think> reasoning block
+    or a lone, unclosed <tool_call> opener inside the text content itself. Only
+    a complete reasoning block (or lone opener) followed by exactly one
+    standalone JSON object is normalised; prose-wrapped, truncated or multiple
+    payloads keep the original text so strict parsing still rejects them. The
+    raw output remains in the call record for audit.
+    """
+    if not isinstance(text, str):
+        return text
+    source = text.strip()
+    candidates = []
+    if "</think>" in source:
+        candidates.append(source.rsplit("</think>", 1)[1].strip())
+    opener = re.match(r"<\s*tool_call\s*>", source, re.IGNORECASE)
+    if opener:
+        candidates.append(source[opener.end():].strip())
+    for candidate in candidates:
+        try:
+            value, end = json.JSONDecoder().raw_decode(candidate)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict) and end == len(candidate):
+            return candidate
+    return text
 
 
 def strict_node_json_output(text, on_missing_edit_outer_brace=None, on_extra_closing_brace=None):
@@ -948,6 +1011,26 @@ def strict_node_json_output(text, on_missing_edit_outer_brace=None, on_extra_clo
                 and ("verdict" not in value or value["verdict"] in ("pass", "changes_requested"))):
             on_extra_closing_brace()
             return value
+        # A model may close the terminal object one brace too early and then
+        # append the remaining terminal fields. Repair only when removing that
+        # single brace yields one standalone object of whitelisted fields; no
+        # prose, tool request or duplicate payload can survive the check.
+        if (on_extra_closing_brace and suffix.startswith(",")
+                and suffix.rstrip().endswith("}") and end > 0
+                and clean[end - 1] == "}"):
+            merged = clean[: end - 1] + suffix
+            try:
+                repaired, repaired_end = decode_object(merged)
+            except (ValueError, RecursionError):
+                repaired, repaired_end = None, 0
+            merge_fields = {"files", "summary", "status", "verdict", "issues", "reason"}
+            if (repaired is not None and repaired_end == len(merged)
+                    and not set(repaired) - merge_fields
+                    and isinstance(repaired.get("files"), dict)
+                    and all(isinstance(path, str) and isinstance(body, str)
+                            for path, body in repaired["files"].items())):
+                on_extra_closing_brace()
+                return repaired
 
     if on_missing_edit_outer_brace and clean.endswith("}"):
         try:
@@ -990,6 +1073,10 @@ def strict_node_json_output(text, on_missing_edit_outer_brace=None, on_extra_clo
         try:
             json.loads(clean)
         except json.JSONDecodeError as error:
+            if error.msg == r"Invalid \escape":
+                raise InvalidJsonEscape(
+                    "模型输出的 JSON 字符串含非法反斜杠转义，请检查公式、路径和 Markdown；原始输出已保留"
+                ) from None
             message = ("模型在 JSON 后附加了额外内容，原始输出已保留"
                        if error.msg == "Extra data" else
                        "模型输出不是有效的 JSON 对象，原始输出已保留"

@@ -34,7 +34,7 @@ from .files import (
     candidate_version,
 )
 from .graph import validate, inspect
-from .providers import ModelOutputError, Providers, ProviderFailure, OutputLimitReached, RepeatedOutput, image_context, json_output
+from .providers import InvalidJsonEscape, ModelOutputError, Providers, ProviderFailure, OutputLimitReached, RepeatedOutput, image_context, json_output
 from .prompts import BASE, DRAFT_EDITING, stage_instruction
 from .resume import instruction_for_node
 from .security import safe_path, digest, redact
@@ -50,8 +50,11 @@ from . import (
     artifact_loops,
     attachments,
     compaction,
+    coordination,
+    word_reports,
     database,
     delivery,
+    delivery_references,
     document_evidence,
     execution_inputs,
     experiment_jobs,
@@ -533,7 +536,7 @@ class Runner:
             if name.startswith(("tests/", "src/test/"))
         }
 
-    async def execute_frozen(self, frozen, *, include_new_tests=False, **options):
+    async def execute_frozen(self, frozen, *, include_new_tests=False, include_bound_input=False, **options):
         with tracked_temporary(self.store, self.id, self.run["project_id"], self.root, ".verification-") as temporary:
             scratch = Path(temporary)
             if include_new_tests:
@@ -541,7 +544,7 @@ class Runner:
             else:
                 copy_text(frozen, scratch)
             data = self.data()
-            data_env = execution_inputs.stage(self.store, data, scratch) if include_new_tests else None
+            data_env = execution_inputs.stage(self.store, data, scratch) if include_new_tests or include_bound_input else None
             result = await execute(
                 self.project["data"]["executor"],
                 scratch,
@@ -573,7 +576,7 @@ class Runner:
                 or list((self.work / "src" / "test").rglob("*.java"))
             )
         )
-        if has_tests:
+        if has_tests and not data["graph"].get("word_report"):
             definition = {
                 "id": "source_baseline",
                 "kind": "document",
@@ -584,12 +587,16 @@ class Runner:
                 "mode": "single",
             }
             record = self.ensure_node(definition, 0)
-            self.store.patch(record["id"], {"status": "running", "started_at": now()})
+            previous = record["data"]
+            self.store.patch(record["id"], {"status": "running", "started_at": now(),
+                                            **({"attempt": previous.get("attempt", 0) + 1}
+                                               if previous.get("test_result") else {})})
             try:
                 result = await self.guarded(
                     record,
                     self.execute_frozen(
                         Path(self.data()["source_baseline_snapshot"]),
+                        include_bound_input=True,
                         mode=data["execution_mode"],
                         timeout=data["budget"]["test_timeout"],
                         on_output=lambda line: self.event(
@@ -647,11 +654,16 @@ class Runner:
         definition = record["data"]["definition"]
         project = self.project["data"]
         data = self.data()
+        standards = data["graph"].get("engineering_standards")
+        if isinstance(standards, list) and all(isinstance(item, str) for item in standards):
+            standards = "\n".join(standards)
+        elif standards is not None and not isinstance(standards, str):
+            standards = json.dumps(standards, ensure_ascii=False)
         parts = [
             overall_plan(project, data, definition, record["data"].get("round")),
             "用户需求：\n" + project["task"],
             "团队规范：\n" + project.get("standards", ""),
-            "工程约定：\n" + data["graph"].get("engineering_standards", ""),
+            "工程约定：\n" + (standards or ""),
             f"执行环境：{project['executor']}；文件根目录是当前工作区。",
         ]
         parts.append("跨轮未决项索引：\n" + json.dumps(
@@ -748,6 +760,7 @@ class Runner:
             "input_revision": data.get("input_revision", 0),
             "confirmed_decisions": data.get("confirmed_decisions", []),
             "execution_input": data.get("execution_input"),
+            "delivery_reference": data.get("delivery_reference"),
             "scope": "平台记录的运行事实，不是模型生成声明。平台调用预算与项目算法求值预算不同；平台缺环境或额度会由执行器明确返回，不需要项目节点索取供应商内部账本或管理凭据。",
         }
         resources.add(
@@ -855,6 +868,7 @@ class Runner:
             (self.store.get(i, "document") for i in data.get("document_ids", [])),
             self.store,
         )
+        delivery_references.add_to_resources(self.store, {**self.run, "data": data}, resources)
         if definition.get("fix_evidence"):
             resources.add(
                 "evidence:repair",
@@ -892,7 +906,7 @@ class Runner:
             )
         return resources
 
-    async def model(self, record, system, prompt, *, handoff_only=False):
+    async def model(self, record, system, prompt, *, handoff_only=False, opinion_only=False):
         definition = record["data"]["definition"]
         data = self.data()
         replan = (
@@ -1137,6 +1151,10 @@ class Runner:
 
         async def call(message, *, compress=False, page_batch=None):
             current = self.data()
+            notice = budget_notice
+            if (not compress and page_batch is None and current["graph"].get("coordinate_documents")
+                    and definition.get("required_historical_reads")):
+                notice += "\n" + coordination.reading_focus(self, record, definition["required_historical_reads"])
             binding, provider_id, context_tokens = model_settings(current)
             default_output = current["budget"]["output_tokens"]
             output_tokens = binding.get("output_tokens", default_output)
@@ -1144,11 +1162,11 @@ class Runner:
                 output_tokens = min(output_tokens or 8192, 8192)
             elif definition.get("fresh_rework_context"):
                 output_tokens = min(output_tokens or 32768, 32768)
-            if handoff_only:
+            if handoff_only or opinion_only:
                 output_tokens = min(output_tokens or 2048, 2048)
             output_reserve = output_tokens or default_output
             history = None
-            if not compress and page_batch is None and not handoff_only:
+            if not compress and page_batch is None and not (handoff_only or opinion_only):
                 import base64
 
                 refs = []
@@ -1182,7 +1200,7 @@ class Runner:
                     raise DomainError("上下文窗口不足以容纳单次输出预留，请调整运行模型配置", 409)
                 system_tokens = compaction.message_tokens({
                     "role": "system",
-                    "content": system + ("\n" + budget_notice if budget_notice else ""),
+                    "content": system + ("\n" + notice if notice else ""),
                 })
                 overhead = max(min(4096, window // 16), system_tokens + 256)
                 input_budget = window - reserved - overhead
@@ -1200,13 +1218,15 @@ class Runner:
                 for item in projection:
                     restored = []
                     for ref in item.pop("image_refs", []):
+                        source_ref = ref["id"].rsplit(":page:", 1)[0]
+                        source_path = resources.visual_sources.get(source_ref)
                         if ref.get("source_sha256"):
-                            source_path = resources.visual_sources.get(
-                                ref["id"].split(":page:")[0]
-                            )
+                            if not source_path:
+                                raise DomainError(
+                                    "会话图像引用未授权或资料已失效，无法沿用", 409
+                                )
                             if (
-                                not source_path
-                                or await asyncio.to_thread(
+                                await asyncio.to_thread(
                                     document_evidence.source_hash, source_path
                                 )
                                 != ref["source_sha256"]
@@ -1230,38 +1250,40 @@ class Runner:
                         ):
                             restored.append(available)
                         else:
-                            parts = ref["id"].split(":")
+                            # Restore any authorised visual source, not only doc:/reply: PDFs.
+                            # historical-output: and artifact: references are registered in
+                            # resources.visual_sources under the full ref (without :page:N).
+                            page_parts = ref["id"].rsplit(":page:", 1)
+                            page = None
                             if (
-                                len(parts) == 4
-                                and parts[0] in {"doc", "reply"}
-                                and parts[2] == "page"
+                                len(page_parts) == 2
+                                and page_parts[1].isascii()
+                                and page_parts[1].isdigit()
                             ):
-                                source = resources.visual_sources.get(
-                                    parts[0] + ":" + parts[1]
+                                page = int(page_parts[1]) or None
+                            if page is not None and source_path:
+                                blob = await asyncio.to_thread(
+                                    pdf_pages.open_page, source_path, page
                                 )
-                                if source:
-                                    blob = await asyncio.to_thread(
-                                        pdf_pages.open_page, source, int(parts[3])
+                                if digest(blob) != ref["sha256"]:
+                                    raise DomainError(
+                                        "会话原页证据已变化，无法沿用", 409
                                     )
-                                    if digest(blob) != ref["sha256"]:
-                                        raise DomainError(
-                                            "会话原页证据已变化，无法沿用", 409
-                                        )
-                                    restored.append(
-                                        {
-                                            "id": ref["id"],
-                                            "mime": ref["mime"],
-                                            "data": base64.b64encode(blob).decode(
-                                                "ascii"
-                                            ),
-                                        }
-                                    )
+                                restored.append(
+                                    {
+                                        "id": ref["id"],
+                                        "mime": ref["mime"],
+                                        "data": base64.b64encode(blob).decode("ascii"),
+                                    }
+                                )
                             elif ref["id"] in reply_files:
                                 restored.extend(
                                     attachments.images([reply_files[ref["id"]]])
                                 )
                             if len(restored) == restored_count:
-                                raise DomainError("会话图像证据已缺失，无法沿用", 409)
+                                raise DomainError(
+                                    "会话图像证据已缺失或引用未授权，无法沿用", 409
+                                )
                         if (
                             digest(base64.b64decode(restored[-1]["data"]))
                             != ref["sha256"]
@@ -1277,7 +1299,7 @@ class Runner:
             request_system = (
                 page_batch[1] if page_batch else
                 "你只负责忠实压缩历史资料，返回 JSON。" if compress else
-                system + ("\n" + budget_notice if budget_notice else "")
+                system + ("\n" + notice if notice else "")
             )
             request_output = min(1800, output_reserve) if compress else output_tokens
             request_window = context_tokens or 16000
@@ -1319,7 +1341,7 @@ class Runner:
             def record_review_format_repair():
                 self.event(
                     "output.format_repaired",
-                    "节点终态输出末尾多余的一个右花括号已移除，原始输出已保留",
+                    "节点终态输出多余的一个右花括号已移除，原始输出已保留",
                     record["id"],
                     call_id=response["call_id"],
                 )
@@ -1399,6 +1421,8 @@ class Runner:
                     "candidate_version": self.data().get("candidate_version"),
                     "sha256": info.get("sha256"),
                     "content_sha256": info.get("content_sha256"),
+                    **({"source_sha256": info["source_sha256"]} if info.get("source_sha256") else {}),
+                    **({"visual_page": info["visual_page"]} if info.get("visual_page") else {}),
                 }
                 if item not in documents:
                     self.store.patch(
@@ -1772,6 +1796,11 @@ class Runner:
                 and not any(secret and secret in text for secret in self.providers.secrets())
             )
 
+        if opinion_only:
+            value = await call(prompt)
+            if set(value) != {"summary"} or not handoff_text(value.get("summary"), 2000):
+                raise ModelOutputError("只读专家须返回单个 summary 字段，结论须有可核对依据")
+            return value
         if handoff_only:
             value = await call(prompt)
             handoff = value.get("handoff")
@@ -1810,6 +1839,7 @@ class Runner:
                 record_read,
                 self.providers.secrets(),
                 include_index=False,
+                reread_evidence=definition["kind"] == "artifact_review",
                 char_budget=budget.get("max_resource_chars", 48000),
                 rounds=max(0, step_limit - settled_steps),
                 can_recover_local=lambda: len(self.store.get(record['id'])['data'].get('tool_steps', [])) < node_steps,
@@ -2442,6 +2472,14 @@ class Runner:
                         + previous_error
                     )
                 response_attempts = 3 if kind == "implementation" else 2
+                word = self.data()["graph"].get("word_report") or {}
+                writes_word = definition.get("logical_stage_id", definition["id"]) == word.get("producer")
+                if writes_word:
+                    prompt += ("\n最终 Word 将由平台从你提交的 " + word["source"] + " 生成。"
+                               "图片单独占一行，使用 ![图题](historical-output:清单内PNG路径)，数据表使用 Markdown 表格。")
+                required_reads = definition.get("required_historical_reads", [])
+                if required_reads:
+                    prompt += "\n本节点提交前须按引用实际读取以下冻结材料。PNG 使用 view_document 查看原图：" + json.dumps(required_reads, ensure_ascii=False)
                 format_retries = 0
                 last_retry_steps = 0
                 check_failures = 0
@@ -2449,16 +2487,42 @@ class Runner:
                     "interrupted_edit_guard"
                 )
                 single_draft = kind in {"implementation", "tests"} and definition.get("mode", "single") == "single"
-                # One extra correction is only available after a durably saved edit.
-                total_attempts = response_attempts + int(kind == "implementation") + int(single_draft)
-                for response_attempt in range(total_attempts):
+                single_document = kind in {"document", "report"} and definition.get("mode", "single") == "single"
+                document_escape_retry = single_document
+                coordinate = (self.data()["graph"].get("coordinate_documents") is True
+                              and (single_document or kind == "artifact_review" and definition.get("mode", "single") == "single"))
+                handed_off = False
+                if coordinate and self.data()["graph"].get("document_experts", {}).get("ownership_dispute"):
+                    prompt += ('\n若跨角色证据冲突或无法确认负责人，读取依据后可单独提交 '
+                               '{"coordination_request":{"reason":"具体争议","refs":["已读引用"]}}。'
+                               '权限、预算及用户的业务取舍仍走待确认事项。')
+                total_attempts = (
+                    response_attempts + int(kind == "implementation") + int(single_draft)
+                    + int(document_escape_retry)
+                )
+                for response_attempt in range(total_attempts + int(coordinate)):
                     try:
                         value = (
                             await self.team(record, prompt)
                             if definition.get("mode", "single") != "single"
                             else await self.model(record, BASE, prompt)
                         )
+                        if coordinate and set(value) == {"coordination_request"}:
+                            advice = None if handed_off else coordination.dispute(self, record, value["coordination_request"])
+                            if not advice:
+                                raise NodeIncomplete("相同证据的归属争议仍未解决，已保留专家意见")
+                            prompt += "\n" + await coordination.consult(self, record, "ownership_dispute", advice)
+                            handed_off = True
+                            continue
                         if value.get("status") == "needs_input":
+                            if coordinate and not handed_off:
+                                advice = await coordination.recover_unread(
+                                    self, record, value, definition
+                                )
+                                if advice:
+                                    prompt += "\n" + advice
+                                    handed_off = True
+                                    continue
                             raise NodeDecision(
                                 value, definition["title"], self.providers.secrets()
                             )
@@ -2490,6 +2554,43 @@ class Runner:
                             definition, record["data"]["round"], value
                         )
                         self.validate_stage_files(definition, value)
+                        if required_reads:
+                            missing = coordination.missing_reads(self.store.get(record["id"])["data"], required_reads)
+                            if missing:
+                                advice = None if handed_off or not coordinate else coordination.handoff(
+                                    self, record, "unread_historical_evidence", self.data().get("delivery_reference"),
+                                    missing, "由原节点读取以下历史归档及冻结源码后重新提交。",
+                                )
+                                if not advice:
+                                    raise NodeIncomplete("尚未读取确认的历史依据：" + "、".join(missing))
+                                prompt += "\n" + advice
+                                handed_off = True
+                                continue
+                        if writes_word and not value["files"].get(word["source"], "").strip():
+                            if coordinate and not handed_off:
+                                advice = coordination.handoff(
+                                    self, record, "missing_word_source", self.data().get("input_revision", 0),
+                                    {"submitted": sorted(value["files"]), "expected": word["source"]},
+                                    "由原生产节点按确认路径提交 Word 正文。独立审阅和文件校验通过后方可归档。",
+                                )
+                                if advice:
+                                    prompt += "\n" + await coordination.consult(self, record, "missing_word_source", advice)
+                                    handed_off = True
+                                    continue
+                            raise DomainError("缺少约定的 Word 正文源：" + word["source"])
+                        if coordinate and kind == "artifact_review" and not handed_off:
+                            targets = artifact_reviews.verify_current(self, record, require_reads=False)
+                            missing = artifact_reviews.unread_targets(self.store.get(record["id"])["data"], targets)
+                            if missing:
+                                advice = coordination.handoff(
+                                    self, record, "unread_artifacts", targets["version"],
+                                    [{"ref": "artifact:" + f["path"], "sha256": f["sha256"]} for f in missing],
+                                    "由原独立审阅节点补读以下版本的正文，再提交独立判决和依据。",
+                                )
+                                if advice:
+                                    handed_off = True
+                                    prompt += "\n" + advice
+                                    continue
                         if kind == "implementation":
                             self.require_settled_tools(record)
                             validation = None
@@ -2556,6 +2657,20 @@ class Runner:
                                 continue
                         break
                     except DomainError as e:
+                        if coordinate and not handed_off and str(e).startswith("需要用户确认：必要资料尚未读取，"):
+                            state = self.store.get(record["id"])["data"]
+                            refs = state.get("required_unread", [])
+                            targets = state.get("artifact_targets", {})
+                            available = set(required_reads) | {
+                                "artifact:" + f["path"] for t in targets.get("targets", []) for f in t["files"]}
+                            if refs and set(refs) <= available:
+                                version = [targets.get("version"), self.data().get("delivery_reference")]
+                                advice = coordination.handoff(self, record, "known_unread_refs", version,
+                                                              sorted(set(refs)), "所需资料已登记，原节点按引用补读后继续。")
+                                if advice:
+                                    prompt += "\n" + advice
+                                    handed_off = True
+                                    continue
                         ambiguous = (
                             isinstance(e, (OutputLimitReached, RepeatedOutput))
                             or isinstance(e, ModelOutputError) and getattr(e, "ambiguous_tool_request", False)
@@ -2585,10 +2700,25 @@ class Runner:
                             step.get("status") == "succeeded" and "draft:edit" in step.get("effects", [])
                             for step in steps[last_retry_steps:]
                         )
-                        can_correct = format_retries == 0 or (
-                            format_retries == 1 and isinstance(e, ModelOutputError) and saved_edit
+                        document_escape = single_document and isinstance(e, InvalidJsonEscape)
+                        can_correct = document_escape_retry if document_escape else (
+                            format_retries == 0 or (
+                                format_retries == 1 and isinstance(e, ModelOutputError) and saved_edit
+                            )
                         )
                         if isinstance(e, ModelOutputError) and not can_correct:
+                            if coordinate and not handed_off:
+                                run = self.data()
+                                version = [run.get("candidate_version"), run.get("input_revision", 0),
+                                           self.store.get(record["id"])["data"].get("artifact_targets", {}).get("version")]
+                                advice = coordination.handoff(
+                                    self, record, "format_exhausted", version, {"error_type": type(e).__name__},
+                                    "由原节点按原契约重新提交单个合法 JSON。此前未解析的请求没有执行。",
+                                )
+                                if advice:
+                                    prompt += "\n" + await coordination.consult(self, record, "format_exhausted", advice)
+                                    handed_off = True
+                                    continue
                             raise ModelOutputError(
                                 "节点输出格式纠错额度已用完，原始输出和草稿已保留：" + str(e)
                             ) from e
@@ -2602,8 +2732,11 @@ class Runner:
                             or "需要用户确认" in str(e)
                         ):
                             raise
-                        format_retries += 1
-                        last_retry_steps = len(steps)
+                        if document_escape:
+                            document_escape_retry = False
+                        else:
+                            format_retries += 1
+                            last_retry_steps = len(steps)
                         reissue_tool = isinstance(e, ModelOutputError) and any(
                             marker in str(e)
                             for marker in ("JSON 后附加了额外内容", "工具调用标签")
@@ -2618,7 +2751,13 @@ class Runner:
                             if kind in {"implementation", "tests"}
                             else "请纠正输出结构并提交当前阶段需要的 files 和 summary。"
                         )
-                        if isinstance(e, IncompleteDecisionOutput):
+                        if document_escape and not ambiguous:
+                            retry_advice = (
+                                "请保留正文和摘要，重新提交一个合法 JSON 对象。"
+                                "公式优先写成普通文本；正文中的字面反斜杠须按 JSON 转义。"
+                                "不要重复读取资料或把工具请求混入交付对象。"
+                            )
+                        elif isinstance(e, IncompleteDecisionOutput):
                             retry_advice = (
                                 "上条进度摘要不会发给用户。若能继续，请完成当前步骤并正常提交；"
                                 "确实需要外部资料或业务决定时，在 decision_request.question 写明具体问题，"
@@ -2671,6 +2810,9 @@ class Runner:
                 self.require_settled_tools(record)
                 files = value["files"]
                 produced_artifacts = []
+                if writes_word:
+                    blob = word_reports.render(self, files[word["source"]])
+                    produced_artifacts.append(self.artifact(record, "outputs/" + word["filename"], blob))
                 for path, content in files.items():
                     if kind != "implementation" and path.startswith(
                         ("docs/", "assets/")
@@ -2948,6 +3090,8 @@ class Runner:
                 record["id"],
             )
         finally:
+            if self.store.get(record["id"])["data"].get("coordination_decisions"):
+                coordination.finish(self, record)
             self.stage_report(record)
 
     def stage_report(self, record):
@@ -3890,6 +4034,8 @@ class Runner:
             return False
         if not await delivery.verify(self):
             return False
+        if spec := data["graph"].get("word_report"):
+            word_reports.publish(self, spec)
         self.confirm_frozen_candidate()
         data = self.data()
         version = data["candidate_version"]
@@ -3903,6 +4049,7 @@ class Runner:
             self.event(
                 "run.delivery_completed", "补跑成果已归档到原运行", version=version
             )
+            coordination.close_stale(self)
             return True
         frozen = Path(data["candidate_snapshot"])
         snapshot_id = "run-" + self.id
@@ -3927,6 +4074,7 @@ class Runner:
                     "hash": version,
                     "delivery_snapshot_id": snapshot_id,
                     "delivery_snapshot_sha256": snapshot_hash,
+                    **({"word_output": data["delivery_check"]["outputs"][0]} if data.get("delivery_check", {}).get("review_version") else {}),
                     "path": str(dest),
                     "run_id": self.id,
                     "changes": diff_files(root / "workspace", dest),
@@ -3965,6 +4113,7 @@ class Runner:
                 )
         except (OSError, DomainError) as error:
             self.event("workspace.archive_skipped", str(error))
+        coordination.close_stale(self)
         return True
 
     def report(self):
@@ -4006,10 +4155,14 @@ class Runner:
         if evidence["review"] == "changes_requested":
             lines.append("代码评审要求修改。")
         if check := data.get("delivery_check"):
-            lines.append("## 交付入口实跑")
-            lines.append(
-                f"入口 `{check['entry']}` · {'通过' if check['passed'] else '未通过'} · 退出码 `{check.get('exit_codes', [])}`"
-            )
+            if check.get("review_version"):
+                lines.append("## 最终 Word 交付")
+                lines.append("独立审阅版本 `" + check["review_version"] + "`")
+            else:
+                lines.append("## 交付入口实跑")
+                lines.append(
+                    f"入口 `{check['entry']}` · {'通过' if check['passed'] else '未通过'} · 退出码 `{check.get('exit_codes', [])}`"
+                )
             if check.get("error"):
                 lines.append(check["error"])
             if check.get("workspace_ref"):
