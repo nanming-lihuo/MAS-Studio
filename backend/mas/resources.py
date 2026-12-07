@@ -9,8 +9,8 @@ import ast
 from contextlib import nullcontext
 from .config import DomainError
 from .providers import ModelOutputError
-from .security import redact
-from .files import file_bytes
+from .security import redact, safe_path
+from .files import file_bytes, extract_document
 from . import pdf_pages, compaction, document_evidence
 from .skills import DOCUMENT_VISUAL_SKILL
 
@@ -51,7 +51,13 @@ class Resources:
         self.items[ref] = ({"ref": ref, "name": name, **details}, read)
 
     def file(self, ref, root, relative):
+        if ref.startswith("artifact:") and relative.lower().endswith(".docx"):
+            self.visual_sources[ref] = safe_path(root, relative)
         def load():
+            if relative.lower().endswith(".docx"):
+                blob = file_bytes(root, relative, limit=10_000_000)
+                self.items[ref][0]["source_sha256"] = hashlib.sha256(blob).hexdigest()
+                return extract_document(relative, blob)
             return file_bytes(root, relative).decode("utf-8", errors="replace")
 
         self.add(ref, relative, load)
@@ -288,6 +294,7 @@ class Resources:
         can_recover_local=None,
         session=None,
         include_index=True,
+        reread_evidence=False,
     ):
         read_cache = {}
         if session:
@@ -621,6 +628,9 @@ class Resources:
                         observations.append(
                             {"pdf" if visual_tool == "view_pdf" else "document": viewed}
                         )
+                        if viewed.get("image") and viewed["ref"].startswith("historical-output:"):
+                            info = self.items[viewed["ref"]][0]
+                            on_read({**info, "visual_page": viewed["page"]}, 0, 1, False)
                     if "read_document_pages" in operations:
                         batch = result["read_document_pages"]
                         attempted_batches.add(
@@ -759,7 +769,8 @@ class Resources:
                             info["name"], hashlib.sha256(contents.encode("utf-8")).hexdigest(), offset, end,
                         ]).encode("utf-8")).hexdigest()[:32]
                         cached = read_cache.get(cache_key)
-                        if cached and not ref.startswith("read-cache:") and item.get("refresh") is not True:
+                        if (cached and not reread_evidence and not ref.startswith("read-cache:")
+                                and item.get("refresh") is not True):
                             observations.append({
                                 "ref": ref, "already_read": True, "offset": offset,
                                 "characters": len(fragment), "cached_ref": "read-cache:" + cache_key,

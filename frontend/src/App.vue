@@ -325,6 +325,9 @@ const stageRun = computed(() =>
   run.value?.nodes.filter((n) => n.data.stage_id === selected.value).at(-1),
 );
 const deliveryCheck = computed<DeliveryCheck | undefined>(() => run.value?.run.data.delivery_check);
+const finalWord = computed(() => detail.value?.versions.find(v =>
+  v.data.delivery_snapshot_id && v.data.delivery_snapshot_id === project.value?.data.current_delivery_id
+)?.data.word_output);
 const deliveryEvidenceScope = computed(() => {
   const checked = deliveryCheck.value?.code_version;
   const current = run.value?.run.data.candidate_version;
@@ -2056,6 +2059,9 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             <button v-if="evidence?.delivery_overview" class="small" @click="openFile(evidence.delivery_overview!)">
               项目交付总览
             </button>
+            <a v-if="finalWord && project" :href="'/api/projects/' + project.id + '/delivery-file?path=' + encodeURIComponent(finalWord.artifact)">
+              下载 v{{ project.data.revision_number }} 最终 Word · {{ finalWord.path }}
+            </a>
             <button
               v-if="projectActive && !active && detail?.recommended_run_id"
               class="small"
@@ -2111,7 +2117,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
               </span>
               <span v-if="deliveryCheck" class="status-chip" :class="deliveryEvidenceScope !== 'current' ? '' : deliveryCheck.passed ? 'passed' : 'tests_failed'">
-                {{ deliveryEvidenceScope === 'historical' ? '历史候选实跑记录' : deliveryEvidenceScope === 'unknown' ? '实跑记录归属未知' : deliveryCheck.passed ? '成果实跑通过' : '成果实跑未通过' }}
+                {{ deliveryCheck.review_version ? 'Word 已独立审阅并归档' : deliveryEvidenceScope === 'historical' ? '历史候选实跑记录' : deliveryEvidenceScope === 'unknown' ? '实跑记录归属未知' : deliveryCheck.passed ? '成果实跑通过' : '成果实跑未通过' }}
               </span>
               <span v-if="run.delivery?.blocked_by_repair_round" class="status-chip">
                 第 {{ run.delivery.blocked_by_repair_round }} 轮修复草稿待验收
@@ -3946,8 +3952,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
           </p>
           <p class="run-diagnostic-message">{{ run.run.data.message }}</p>
           <section v-if="deliveryCheck">
-            <h3>交付入口实跑</h3>
-            <p><code>{{ deliveryCheck.entry }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
+            <h3>{{ deliveryCheck.review_version ? '最终 Word 交付' : '交付入口实跑' }}</h3>
+            <p><code>{{ deliveryCheck.entry || deliveryCheck.review_version }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
             <p v-if="deliveryCheck.error">{{ deliveryCheck.error }}</p>
             <p v-if="(deliveryCheck.consecutive_failures ?? 0) > 1">同类失败连续出现 {{ deliveryCheck.consecutive_failures }} 次。</p>
             <dl v-if="Object.keys(deliveryCheck.path_suggestions || {}).length">

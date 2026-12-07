@@ -839,18 +839,22 @@ def write_overview(runner, data, evidence, status):
     if check := data.get("delivery_check"):
         project = runner.project["data"]
         config = config_for(project)
-        lines.append(
-            f"执行器 `{project['executor']}`，执行模式 `{data['execution_mode']}`，入口 `{check['entry']}`。"
-        )
-        lines.append("以下是确认的执行配置，参数数组按顺序传递给入口。")
-        lines.append(
-            "```json\n" + config.model_dump_json(indent=2, exclude_none=True) + "\n```"
-        )
+        if check.get("review_version"):
+            lines.append("最终 Word 已通过独立审阅，版本 `" + check["review_version"] + "`。")
+        else:
+            lines.append(
+                f"执行器 `{project['executor']}`，执行模式 `{data['execution_mode']}`，入口 `{check['entry']}`。"
+            )
+            lines.append("以下是确认的执行配置，参数数组按顺序传递给入口。")
+            lines.append(
+                "```json\n" + config.model_dump_json(indent=2, exclude_none=True) + "\n```"
+            )
         if usage := data.get("delivery_batches"):
             lines.append(
                 f"累计执行耗时 {usage['seconds']:.3f} 秒，已预留 {usage['evaluations']} 次声明求值。"
             )
-        lines.append(f"运行退出码 `{check.get('exit_codes', [])}`。")
+        if "entry" in check:
+            lines.append(f"运行退出码 `{check.get('exit_codes', [])}`。")
         if check.get("error"):
             lines.append(check["error"])
         for batch in check.get("batches", []):

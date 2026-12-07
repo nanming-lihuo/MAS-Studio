@@ -8,6 +8,7 @@ from mas import artifact_reviews, issue_ledger
 from mas.config import DomainError
 from mas.engine import Runner
 from mas.graph import validate
+from mas.resume import instruction_for_node, resume_run
 from mas.store import Store
 from test_core import build_runner
 
@@ -67,6 +68,19 @@ def test_real_retrieval_binds_read_only_verdict_to_actual_document(tmp_path, mon
     elif verdict == 'changes_requested':
         [issue] = issue_ledger.entries(store, runner.id, runner.data()['candidate_version'])
         assert issue['version_type'] == 'artifact' and issue['status'] == 'open'
+        producer = runner.latest()['draft']
+        instruction = '按引用回读原文'
+        store.finish(runner.id, runner.owner)
+        resumed = resume_run(
+            store, store.get(runner.id), {}, instruction, [],
+            retry_artifact_review=review['id'],
+        )
+        assert resumed['data']['status'] == 'queued'
+        assert store.get(producer['id']) == producer
+        pending = store.get(review['id'])
+        assert pending['data']['status'] == 'pending'
+        assert pending['data']['verdict'] == 'changes_requested'
+        assert instruction_for_node(resumed['data'], pending) == instruction
     else:
         assert 'verdict' not in review['data']
         assert not store.list('version', parent_id=runner.id)

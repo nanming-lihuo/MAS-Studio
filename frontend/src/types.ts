@@ -103,6 +103,7 @@ export interface Project {
   graph_id: string;
   status: string;
   current_version?: string;
+  current_delivery_id?: string;
   dirty?: boolean;
   parent_project_id?: string;
 }
@@ -137,7 +138,8 @@ export type ProjectDraft = Omit<Project, "root" | "status" | "graph_id"> & {
   version?: number;
 };
 export interface DeliveryCheck {
-  entry: string;
+  entry?: string;
+  review_version?: string;
   code_version?: string;
   passed: boolean;
   missing: string[];

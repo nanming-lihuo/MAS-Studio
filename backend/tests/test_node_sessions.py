@@ -31,6 +31,37 @@ def test_explanatory_text_without_object_does_not_claim_edit(text):
         json_output(text, strict_node_envelope=True)
 
 
+@pytest.mark.parametrize("fix_escape", [True, False])
+def test_document_escape_retry_after_tool_format_error(tmp_path, fix_escape):
+    class RetryRunner(FixtureRunner):
+        calls = 0
+
+        async def model(self, record, system, prompt, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ModelOutputError("节点回复包含多个工具动作")
+            if self.calls == 2 or not fix_escape:
+                return json_output(
+                    r'{"files":{"docs/report.md":"采用 \(e\) 表示误差。"},"summary":"报告"}',
+                    strict_node_envelope=True,
+                )
+            return {"files": {"docs/report.md": "采用 e 表示误差。"}, "summary": "报告"}
+
+    store = Store(tmp_path / "document-escape.sqlite3")
+    runner = build_runner(store, tmp_path, RetryRunner)
+    definition = {
+        "id": "report", "kind": "document", "mode": "single",
+        "title": "报告", "role": "写报告", "agent_id": "writer", "depends_on": [],
+    }
+    record = runner.ensure_node(definition, 1)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert runner.calls == 3
+    assert state["status"] == ("completed" if fix_escape else "failed")
+    retries = [e["data"]["message"] for e in store.events(runner.id) if e["type"] == "output.retry"]
+    assert len(retries) == 2 and "非法反斜杠转义" in retries[-1]
+
+
 @pytest.mark.parametrize('outcome', ['fixed', 'format_exhausted', 'checks_exhausted', 'provider_unknown'])
 def test_implementation_submission_and_format_retry_budgets_are_independent(tmp_path, monkeypatch, outcome):
     class RetryRunner(FixtureRunner):
@@ -585,7 +616,8 @@ def test_third_successful_compaction_renews_without_losing_the_task(tmp_path):
     assert store.get(session.id)["data"]["previous_session_id"] == old_id
 
 
-def test_read_cache_reuses_same_version_but_rereads_changed_content(tmp_path):
+@pytest.mark.parametrize("reread_evidence", [False, True])
+def test_read_cache_reuses_same_version_but_rereads_changed_content(tmp_path, reread_evidence):
     store = Store(tmp_path / "reads.sqlite3")
     run = store.create("run", {})
     node = store.create("node", {}, parent_id=run["id"])
@@ -606,14 +638,15 @@ def test_read_cache_reuses_same_version_but_rereads_changed_content(tmp_path):
             observed.extend(result)
 
         return await resources.complete(call, "task", lambda *args: None,
-                                        rounds=2, session=session, on_tool_result=capture)
+                                        rounds=2, session=session, on_tool_result=capture,
+                                        reread_evidence=reread_evidence)
 
     asyncio.run(read_once("file:service.py"))
     asyncio.run(read_once("candidate-file:service.py"))
     text[0] = "CHANGED_CONTENT"
     asyncio.run(read_once("file:service.py"))
-    assert any(item.get("already_read") for item in observed)
-    assert any(item.get("text") == "ORIGINAL_CONTENT" for item in observed)
+    assert any(item.get("already_read") for item in observed) is not reread_evidence
+    assert [item.get("text") for item in observed].count("ORIGINAL_CONTENT") == (2 if reread_evidence else 1)
     assert any(item.get("text") == "CHANGED_CONTENT" for item in observed)
 
 

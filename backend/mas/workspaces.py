@@ -47,7 +47,8 @@ def family(store, id, include_deleted=False, include_archived=False):
 
 def revision_number(store, id):
     f = family(store, id, include_deleted=True, include_archived=True)
-    return next(i + 1 for i, p in enumerate(f["revisions"]) if p["id"] == id)
+    return next(p["data"].get("replacement_number", i + 1)
+                for i, p in enumerate(f["revisions"]) if p["id"] == id)
 
 
 def grouped(store, deleted=False):

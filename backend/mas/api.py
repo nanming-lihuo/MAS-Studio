@@ -57,7 +57,7 @@ from .files import (
 )
 from .git_objects import MARKER, OBJECT_STORE, manifest
 from .executors import capabilities, preflight
-from . import database, execution_inputs
+from . import database, delivery_references, execution_inputs
 from . import workspaces
 from . import attachments, document_evidence, experiment_jobs, pdf_pages, knowledge
 from .revision_text import append_feedback
@@ -881,6 +881,19 @@ async def start_run(id: str, body: RunInput):
     if d["profile"] == "patch" and not file_entries(root / "workspace"):
         raise DomainError("小修复流程需要先导入已有源码或继承已交付版本")
     binding, run_graph = run_bindings(d, g["graph"])
+    if run_graph.get("word_report") and d.get("delivery_entry"):
+        raise DomainError("文档交付与实验执行入口不能同时启用")
+    if reference := run_graph.get("historical_delivery"):
+        if not isinstance(reference, dict) or not isinstance(reference.get("run_id"), str):
+            raise DomainError("历史交付须指定运行和冻结版本")
+        source, check, _, source_root, _ = delivery_references.earlier_delivery(
+            store, {"id": "", "project_id": id}, reference["run_id"]
+        )
+        if reference.get("candidate_version") != source["data"]["candidate_version"]:
+            raise DomainError("历史交付与已确认的冻结版本不一致", 409)
+        for item in check["outputs"]:
+            delivery_references.verified_output(source_root, source["id"], item)
+        binding["delivery_reference"] = {"run_id": source["id"], "candidate_version": source["data"]["candidate_version"]}
     if d["profile"] != "adaptive" or d.get("delivery_entry") or any(
         node["kind"] in {"implementation", "tests"} for node in run_graph["nodes"]
     ):
@@ -990,6 +1003,21 @@ async def bind_execution_input(id: str, body: ExecutionInputBinding):
     if body.confirm is not True:
         raise DomainError("请确认将已答复的 CSV 原件绑定到运行")
     return execution_inputs.bind(store, run, body.attachment_id, body.prefix, body.sha256)
+
+
+class RunDeliveryReferenceInput(BaseModel):
+    confirm: bool = Field(strict=True)
+    source_run_id: str = Field(min_length=1, max_length=64)
+    reuse_csv: bool = Field(default=False, strict=True)
+
+
+@app.post("/api/runs/{id}/delivery-reference")
+async def register_delivery_reference(id: str, body: RunDeliveryReferenceInput):
+    run = store.get(id, "run")
+    project(run["project_id"])
+    if not body.confirm:
+        raise DomainError("请确认将历史交付作为当前运行的参考")
+    return delivery_references.register(store, run, body.source_run_id, body.reuse_csv)
 
 
 @app.post("/api/runs/{id}/verify-candidate")
@@ -1305,9 +1333,15 @@ async def control(id: str, body: dict):
                             ),
                         },
                     ]
+        review_node = body.get("retry_artifact_review")
+        if review_node is not None and (
+            not isinstance(review_node, str) or not 1 <= len(review_node) <= 64
+        ):
+            raise DomainError("产物审阅节点标识无效")
         result = resume_run(
             store, run, updates, instruction, retry_steps, retry_only=retry_only,
             scope_instruction=body.get("retry_nodes_only") is True and not awaiting_input,
+            retry_artifact_review=review_node,
         )
         startup_worker()
         return result
@@ -1803,13 +1837,22 @@ async def revise(id: str, body: dict):
         )
     f = workspaces.family(store, id)
     # Repeated small changes reuse the open draft instead of creating v3/v4.
+    replacement = {}
+    if prior_id := body.get("replace_archived_revision"):
+        prior = store.get(prior_id, "project")
+        if not prior["data"].get("revision_archived") or prior["data"].get("parent_project_id") != id:
+            raise DomainError("只能接替当前父版本已归档的直接子版本", 409)
+        number = workspaces.revision_number(store, prior_id)
+        if any(workspaces.revision_number(store, r["id"]) == number for r in f["revisions"]):
+            raise DomainError("该开发编号已有活动版本", 409)
+        replacement = {"replacement_number": number, "replaces_revision": prior_id}
     drafts = [
         r
         for r in f["revisions"]
         if not r["data"].get("current_version")
         and r["data"].get("parent_project_id") == id
     ]
-    if drafts and body.get("reuse_draft", True):
+    if drafts and not replacement and body.get("reuse_draft", True):
         return await revise(drafts[-1]["id"], body)
     early_patch = body.get("patch", {})
     if not isinstance(early_patch, dict):
@@ -1855,6 +1898,7 @@ async def revise(id: str, body: dict):
             "family_id": f["id"],
             "revision_number": workspaces.revision_number(store, child["id"]),
             "revision_feedback": feedback,
+            **replacement,
             "documents_version": p["data"].get("documents_version", 0),
         },
     )
@@ -1931,6 +1975,10 @@ async def manage_development_version(id: str, body: dict):
     ):
         raise DomainError("领航仍在处理该版本，请等待完成或停止后再操作", 409)
     if action == "restore":
+        number = workspaces.revision_number(store, id)
+        if any(r["id"] != id and not r["data"].get("revision_archived")
+               and workspaces.revision_number(store, r["id"]) == number for r in f["revisions"]):
+            raise DomainError("该编号已有活动开发版本，请先归档再恢复", 409)
         store.patch(id, {"revision_archived": False})
         return {"project_id": id, "message": "开发版本已恢复"}
     visible = [r for r in f["revisions"] if not r["data"].get("revision_archived")]

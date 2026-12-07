@@ -1246,6 +1246,25 @@ def test_revision_archive_restore_and_rollback_preserve_versions(client):
     )
 
 
+def test_replace_archived_child_keeps_original_history_and_number(client):
+    parent = make_project(client)["id"]
+    module.store.patch(parent, {"current_version": "fixture", "status": "ready"})
+    old = client.post(f"/api/projects/{parent}/revise", json={"feedback": "old draft"}).json()["id"]
+    control = f"/api/projects/{old}/development-version"
+    client.post(control, json={"action": "archive", "confirm": True}).raise_for_status()
+    created = client.post(f"/api/projects/{parent}/revise", json={
+        "feedback": "replacement", "replace_archived_revision": old,
+    })
+    created.raise_for_status()
+    new = created.json()["id"]
+    history = client.get(f"/api/projects/{parent}/development-versions").json()
+    assert [(r["id"], r["number"], r["archived"]) for r in history] == [
+        (parent, 1, False), (old, 2, True), (new, 2, False)]
+    assert client.post(control, json={"action": "restore", "confirm": True}).status_code == 409
+    client.post(f"/api/projects/{new}/development-version", json={"action": "archive", "confirm": True}).raise_for_status()
+    client.post(control, json={"action": "restore", "confirm": True}).raise_for_status()
+
+
 def test_docx_upload_preserves_body_tables_and_handles_broken_metadata(client):
     import io, zipfile
     from docx import Document
@@ -1868,6 +1887,54 @@ def test_reply_attachments_resume_waiting_node(client, monkeypatch, tmp_path, nu
     assert data["status"] == "queued" and data["input_revision"] == 1
     assert data["confirmed_decisions"][0]["attachment_ids"] == ids
     assert module.store.get(node["id"])["data"]["status"] == "pending"
+
+
+def test_revision_can_register_verified_historical_outputs_source_and_csv(client, monkeypatch, tmp_path):
+    from mas.security import digest
+
+    monkeypatch.setattr(module.attachments, "DATA", tmp_path)
+    monkeypatch.setattr(module.execution_inputs, "DATA", tmp_path)
+    root = tmp_path / "parent"
+    p = module.store.create("project", {"name": "Parent", "root": str(root)})
+    child = module.store.create("project", {"name": "Child", "root": str(tmp_path / "child"),
+                                             "parent_project_id": p["id"]})
+    csv = b"date,value\r\n2020-01-01,13\r\n"
+    attachment = client.post("/api/assistant/attachments", params={"project_id": p["id"]},
+                             files={"file": ("original.csv", csv)}).raise_for_status().json()
+    binding = {"attachment_id": attachment["id"], "name": "original.csv", "sha256": digest(csv), "prefix": "STATION"}
+    source = module.store.create("run", {"status": "passed"}, project_id=p["id"])
+    frozen = root / "runs" / source["id"] / "snapshots" / "candidate"
+    frozen.mkdir(parents=True)
+    (frozen / "model.py").write_text("VALUE = 13\n")
+    artifact = f"runs/{source['id']}/artifacts/outputs/metrics.json"
+    output = root / artifact
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b'{"value":13}')
+    outputs = [{"path": "metrics.json", "artifact": artifact, "bytes": output.stat().st_size,
+                "sha256": digest(output.read_bytes())}]
+    module.store.patch(source["id"], {"candidate_snapshot": str(frozen), "candidate_version": "v1",
+                                     "execution_input": binding,
+                                     "delivery_check": {"passed": True, "code_version": "v1",
+                                                        "execution_input": binding, "outputs": outputs}})
+    r = module.store.create("run", {"status": "failed", "execution_mode": "trusted_local", "baseline_checked": True,
+                                    "document_ids": ["frozen"], "budget": {"concurrency": 1}},
+                            project_id=child["id"])
+    payload = {"confirm": True, "source_run_id": source["id"], "reuse_csv": True}
+    endpoint = f"/api/runs/{r['id']}/delivery-reference"
+    other_project = module.store.create("project", {"name": "Unrelated"})
+    other = module.store.create("run", {"status": "failed"}, project_id=other_project["id"])
+    assert client.post(f"/api/runs/{other['id']}/delivery-reference", json=payload).status_code == 403
+    data = client.post(endpoint, json=payload).raise_for_status().json()["data"]
+    assert data["document_ids"] == ["frozen"] and not data["baseline_checked"]
+    assert data["execution_input"] == binding
+    from mas.resources import Resources
+
+    resources = Resources()
+    module.delivery_references.add_to_resources(module.store, module.store.get(r["id"]), resources)
+    assert resources.items["historical-source:model.py"][1]().strip() == "VALUE = 13"
+    assert resources.items["historical-output:metrics.json"][1]() == '{"value":13}'
+    output.write_bytes(b'{"value":14}')
+    assert client.post(endpoint, json=payload).status_code == 409
 
 
 def test_confirmed_csv_can_bind_original_bytes_to_a_stopped_run(client, monkeypatch, tmp_path):

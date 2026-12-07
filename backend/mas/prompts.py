@@ -29,7 +29,14 @@ def stage_instruction(node, executor, profile):
     kind = node["kind"]
     stage = node.get("logical_stage_id") or node["id"]
     if kind == "artifact_review":
-        return "只读审阅指定上游文档产物。先读 evidence:artifact-targets，按其中路径读取每份 artifact: 正文，再结合已导入资料核对事实、引用和要求。不能执行代码或改文件。返回 verdict=pass|changes_requested、issues=[{id,severity,requirement,file,quote,verification,description}]、summary、files={}；问题须有原文证据，未知事实不得当作已核实。结论只适用于本次目标产物版本。"
+        return (
+            "只读审阅指定上游文档产物。先读 evidence:artifact-targets，按其中路径读取每份 artifact: 正文，"
+            "再结合已导入资料核对事实、引用和要求。关键证据已被压缩或只剩引用时，"
+            "自行用 read 按引用和范围回读正文，优先在同一次读取中取得需要对照的段落。"
+            "不能执行代码或改文件。返回 verdict=pass|changes_requested、"
+            "issues=[{id,severity,requirement,file,quote,verification,description}]、summary、files={}。"
+            "问题须有原文证据，未知事实不得当作已核实。结论只适用于本次目标产物版本。"
+        )
     if kind == "implementation":
         return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。先用草稿工具自检并根据日志修复，再提交检查点及 summary；平台会对实际提交的文件复核。返工时先核对失败断言与原需求是否一致，不能改变需求规定的公式或参数去迁就无依据的断言，冲突须给出原文和实测证据。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
     if kind == "review":
