@@ -137,6 +137,7 @@ python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 
 完整分类导航见 [文档索引](docs/index.md)。
 
+- [系统架构与运行原理（当前实现）](docs/system-overview.md)：说明前后端、API/Worker、SQLite/文件存储和一次任务的真实运行路径
 - [系统核心架构设计规范](docs/architecture.md)：深入拆解成果驱动模型、有界状态机与会话连续机制
 - [新旧需求统一里程碑](docs/milestone-plan.md)：当前顺序、原工作包映射、依赖与阶段退出标准
 - [平台演进路线图与实测复盘](docs/roadmap.md)：基于真实运行审计的系统性瓶颈分析与技术攻坚路线

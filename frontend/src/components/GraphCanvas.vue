@@ -15,6 +15,7 @@ import {
 } from "lucide-vue-next";
 import type { Graph, Stage, RecordData } from "../types";
 import { stageNames, statusNames, nodeRunStatus } from "../types";
+import { delegationViews } from "../delegationViews";
 const props = defineProps<{
   graph: Graph;
   runtime?: RecordData[];
@@ -44,6 +45,7 @@ const statuses = computed(() => {
     if (!r.data.member_of) result[r.data.stage_id] = r.data;
   return result;
 });
+const delegations = computed(() => delegationViews(props.runtime || []));
 function refresh() {
   const levels: Record<string, number> = {};
   const groups: Record<number, number> = {};
@@ -89,6 +91,46 @@ function refresh() {
       markerEnd: MarkerType.ArrowClosed,
     })),
   );
+  // 动态委派节点：挂在负责人下方，虚线连出，状态随运行轮询刷新。
+  delegations.value.forEach((item) => {
+    const owner = nodes.value.find((n) => n.id === item.ownerStage);
+    const stageId = item.data.stage_id;
+    const siblingIndex = delegations.value
+      .filter((candidate) => candidate.ownerStage === item.ownerStage)
+      .indexOf(item);
+    nodes.value.push({
+      id: stageId,
+      type: "stage",
+      position: owner
+        ? {
+            x: owner.position.x + (siblingIndex % 2) * 245,
+            y: owner.position.y + 150 + Math.floor(siblingIndex / 2) * 145,
+          }
+        : { x: 30 + (siblingIndex % 2) * 245, y: 90 + (props.graph.nodes.length + Math.floor(siblingIndex / 2)) * 145 },
+      data: {
+        id: stageId,
+        kind: "report",
+        title: item.data.title || "按需委派专家",
+        role: "只读核查",
+        agent_id: item.data.definition?.agent_id || "expert",
+        delegated: true,
+        status: item.status,
+        telemetry: item.data.telemetry,
+      },
+      draggable: false,
+      connectable: false,
+      selectable: true,
+    });
+    edges.value.push({
+      id: item.ownerStage + "__delegate__" + stageId,
+      source: item.ownerStage,
+      target: stageId,
+      type: "smoothstep",
+      animated: ["running", "pending"].includes(item.data.status),
+      style: { stroke: "#8a7fd4", strokeWidth: 1.4, strokeDasharray: "6 4" },
+      markerEnd: MarkerType.ArrowClosed,
+    });
+  });
 }
 watch(() => [props.graph, props.runtime, props.selected], refresh, {
   immediate: true,
@@ -119,7 +161,11 @@ function removeEdge() {
     <div class="canvas-badge">
       <span class="live-dot"></span
       >{{ caption || (readonly ? "运行拓扑" : "工作流画布")
-      }}<span class="divider">/</span>{{ graph.nodes.length }} 个阶段
+      }}<span class="divider">/</span>{{ graph.nodes.length }} 个阶段<span
+        v-if="delegations.length"
+        class="divider"
+        >/ {{ delegations.length }} 项按需委派</span
+      >
     </div>
     <VueFlow
       v-model:nodes="nodes"
@@ -142,13 +188,15 @@ function removeEdge() {
       <template #node-stage="{ data }"
         ><div
           class="stage-card"
-          :class="[data.status, { chosen: data.id === selected }]"
+          :class="[data.status, { chosen: data.id === selected, delegated: data.delegated }]"
         >
           <Handle type="target" :position="Position.Left" />
           <div class="stage-card-top">
             <span class="stage-icon" :class="data.kind"
               ><component :is="icons[data.kind] || FileText" :size="18" /></span
-            ><span class="stage-kind">{{ stageNames[data.kind] }}</span
+            ><span class="stage-kind">{{
+              data.delegated ? "按需委派 · 只读" : stageNames[data.kind]
+            }}</span
             ><span class="node-dot" :class="data.status"></span>
           </div>
           <strong>{{ data.title }}</strong>

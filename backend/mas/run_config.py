@@ -153,6 +153,10 @@ class ProjectInput(BaseModel):
     profile: str = Field(
         default="adaptive", pattern="^(adaptive|standard|light|patch|direct)$"
     )
+    orchestration: str = Field(
+        default="preplanned", pattern="^(preplanned|on_demand)$"
+    )
+    on_demand_output: Literal["document", "code"] = "document"
     delivery_mode: Literal["auto", "required", "code"] = "auto"
     auto_correct_added_tests: bool = False
     delivery_entry: str = Field(default="", max_length=500)
@@ -171,6 +175,12 @@ class ProjectInput(BaseModel):
     source_directory: str = ""
     output_directory: str = ""
     version: int | None = None
+
+    @model_validator(mode="after")
+    def validate_orchestration_profile(self):
+        if self.orchestration == "on_demand" and self.profile != "adaptive":
+            raise ValueError("主模型按需调用仅适用于按任务规划模式（adaptive）")
+        return self
 
 
 def config_identity(config):

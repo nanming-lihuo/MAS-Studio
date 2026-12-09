@@ -18,15 +18,18 @@ _lock = threading.Lock()
 def first(project_id, items):
     """Retain one sorted scan so later pages do not repeat directory walks."""
     total = len(items)
+    workspace_total = sum(item.get("path", "").startswith("workspace/") for item in items)
     if total <= PAGE_SIZE:
-        return items, total, None
+        return items, total, None, workspace_total
     token = secrets.token_urlsafe(18)
     with _lock:
         _evict_expired()
-        _snapshots[token] = (project_id, tuple(items), time.monotonic() + IDLE_SECONDS)
+        _snapshots[token] = (
+            project_id, tuple(items), workspace_total, time.monotonic() + IDLE_SECONDS
+        )
         while len(_snapshots) > MAX_SNAPSHOTS:
             _snapshots.popitem(last=False)
-    return items[:PAGE_SIZE], total, f"{token}.{PAGE_SIZE}"
+    return items[:PAGE_SIZE], total, f"{token}.{PAGE_SIZE}", workspace_total
 
 
 def next_page(project_id, cursor):
@@ -36,7 +39,9 @@ def next_page(project_id, cursor):
         if offset < PAGE_SIZE or offset >= len(items) or offset % PAGE_SIZE:
             raise DomainError('文件列表游标无效，请刷新目录', 409)
         end = min(offset + PAGE_SIZE, len(items))
-        return list(items[offset:end]), len(items), f"{token}.{end}" if end < len(items) else None
+        workspace_total = _snapshots[token][2]
+        return (list(items[offset:end]), len(items),
+                f"{token}.{end}" if end < len(items) else None, workspace_total)
 
 
 def search(project_id, cursor, query, category=""):
@@ -69,12 +74,12 @@ def _get_snapshot(project_id, token):
     if not saved or saved[0] != project_id:
         raise DomainError('文件列表快照已过期，请刷新目录', 409)
     _snapshots.move_to_end(token)
-    _snapshots[token] = (project_id, saved[1], time.monotonic() + IDLE_SECONDS)
+    _snapshots[token] = (project_id, saved[1], saved[2], time.monotonic() + IDLE_SECONDS)
     return saved[1]
 
 
 def _evict_expired():
     now = time.monotonic()
-    for token, (_, _, deadline) in list(_snapshots.items()):
+    for token, (_, _, _, deadline) in list(_snapshots.items()):
         if deadline <= now:
             _snapshots.pop(token, None)

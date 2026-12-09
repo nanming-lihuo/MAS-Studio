@@ -10,6 +10,8 @@ test("workspace counts and default scope exclude history without hiding it from 
     { path: "reports/index.md", category: "reports", name: "index.md", size: 1, editable: false },
   ];
   assert.equal(countWorkspaceFiles(files), 2);
+  assert.equal(countWorkspaceFiles(files.slice(0, 1), 1205), 1205);
+  assert.equal(countWorkspaceFiles(files, -1), 2);
   assert.deepEqual(files.filter((file) => matchesFileScope(file, "workspace")), files.slice(0, 2));
   assert.equal(files.filter((file) => matchesFileScope(file, "")).length, 4);
   assert.equal(files.filter((file) => matchesFileScope(file, "history")).length, 1);
