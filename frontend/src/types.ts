@@ -75,6 +75,8 @@ export interface Project {
   standards: string;
   executor: string;
   profile: string;
+  orchestration?: "preplanned" | "on_demand";
+  on_demand_output?: "document" | "code";
   delivery_mode?: "auto" | "required" | "code";
   auto_correct_added_tests?: boolean;
   delivery_entry?: string;

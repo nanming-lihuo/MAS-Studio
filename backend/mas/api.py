@@ -37,7 +37,7 @@ from .run_config import (
 from .store import Store, uid, now
 from .security import safe_path, digest, redact
 from .providers import Providers, public, image_context, json_output, ModelOutputError
-from .graph import template, inspect, patch_plan, signature, validate
+from .graph import template, inspect, patch_plan, signature, validate, on_demand_template, template_for
 from .prompts import BASE, PLAN
 from .files import (
     TEXT_EXTS, IMAGE_EXTS,
@@ -513,7 +513,8 @@ def create_project_record(body, *, repository=None):
     record = store.create("project", data, id=id)
     graph = store.create(
         "graph",
-        {"graph": template(body.profile), "approved": False, "signature": ""},
+        {"graph": on_demand_template(body.on_demand_output) if body.orchestration == "on_demand" else template(body.profile),
+         "approved": False, "signature": ""},
         project_id=id,
     )
     return store.patch(id, {"graph_id": graph["id"]})
@@ -632,6 +633,29 @@ async def update_project(id: str, body: ProjectInput):
         **body.model_dump(exclude={"version", "source_directory", "output_directory"}),
     }
     updated = store.update(id, data, body.version or p["version"])
+    update_output_contract = (
+        body.orchestration == "on_demand"
+        and body.on_demand_output != p["data"].get("on_demand_output", "document")
+    )
+    if (body.orchestration != p["data"].get("orchestration", "preplanned")
+            or update_output_contract):
+        graph = graph_for(p)
+        current = graph["data"]["graph"]
+        if body.orchestration == "on_demand":
+            replacement = on_demand_template(body.on_demand_output)
+            replacement.update({
+                key: copy.deepcopy(current[key])
+                for key in ("word_report", "historical_delivery", "loops")
+                if key in current
+            })
+            graph_data = replacement
+        elif body.orchestration != p["data"].get("orchestration", "preplanned"):
+            graph_data = template(body.profile)
+        else:
+            graph_data = current
+        store.update(graph["id"], {
+            "graph": graph_data, "approved": False, "signature": "",
+        }, graph["version"])
     return updated
 
 
@@ -651,6 +675,14 @@ async def save_graph(id: str, body: GraphInput):
     require_idle(id)
     p = project(id)
     old = graph_for(p)
+    # 按需调用采用平台固定拓扑：一旦切换为该架构，拓扑结构不可被用户或领航改写。
+    # 前端已隐藏编辑入口，这里在服务端兜底，防止经 graph-json/采纳建议/直接 API 绕过。
+    if p["data"].get("orchestration") == "on_demand":
+        raise DomainError(
+            "主模型按需调用使用平台固定拓扑，不可修改节点结构；"
+            "如需预编排拓扑，请在项目设置中切换回预编排架构。",
+            409,
+        )
     if p["data"].get("current_version") and signature(
         p["data"], body.graph
     ) != signature(p["data"], old["data"]["graph"]):
@@ -733,6 +765,22 @@ async def plan(id: str, body: dict):
     graph = body.get("graph") or graph_for(p)["data"]["graph"]
     action = body.get("action", "design")
     question = str(body.get("question", ""))[:4000]
+    if data.get("orchestration") == "on_demand":
+        # 按需调用拓扑由平台固定，领航不得重新设计或用户微调
+        fixed = on_demand_template(data.get("on_demand_output", "document"))
+        check = inspect(fixed, data["profile"])
+        summary = (
+            "主模型按需调用采用平台固定拓扑：一个主智能体节点全程负责，"
+            "遇到局部难点才按需委派只读专家核实；该架构无需领航重新设计节点。"
+        )
+        if action == "advise":
+            return {"assessment": summary, "issues": [], "suggested_graph": None}
+        return store.create(
+            "proposal",
+            {"action": action, "value": {"summary": summary, "graph": fixed},
+             "check": check, "source_signature": signature(data, fixed)},
+            project_id=id,
+        )
     if data["profile"] == "patch" and action == "design" and not question.strip():
         value = patch_plan(graph)
         return store.create(
@@ -751,7 +799,7 @@ async def plan(id: str, body: dict):
             "standards": data["standards"],
             "executor": data["executor"],
             "budget": data["budget"],
-            "reference": template(data["profile"]),
+            "reference": template_for(data),
             "delivery_entry": data.get("delivery_entry", ""),
             "delivery_outputs": data.get("delivery_outputs", []),
             "execution_config": data.get("execution_config"),
@@ -851,6 +899,11 @@ async def start_run(id: str, body: RunInput):
     )
     if same:
         return same
+    if p["data"].get("current_version"):
+        raise DomainError(
+            "该项目已有已交付版本，不能在冻结版本上重新运行；请先创建或切换到下一开发版本。",
+            409,
+        )
     if (
         any(
             not r["data"].get("archived_at")
@@ -2362,8 +2415,9 @@ def files(id: str, response: Response, scope: str = "all", cursor: str = ""):
     if cursor:
         if scope != 'all':
             raise DomainError('工作区列表不接受历史游标', 409)
-        page, total, next_cursor = file_pages.next_page(id, cursor)
+        page, total, next_cursor, workspace_total = file_pages.next_page(id, cursor)
         response.headers['X-MAS-Files-Total'] = str(total)
+        response.headers['X-MAS-Workspace-Total'] = str(workspace_total)
         response.headers['X-MAS-Files-Truncated'] = str(next_cursor is not None).lower()
         if next_cursor:
             response.headers['X-MAS-Files-Next'] = next_cursor
@@ -2377,6 +2431,7 @@ def files(id: str, response: Response, scope: str = "all", cursor: str = ""):
             for name, size in sorted(file_entries(workspace, include_images=True).items())
         ] if workspace.is_dir() else []
         response.headers['X-MAS-Files-Total'] = str(len(items))
+        response.headers['X-MAS-Workspace-Total'] = str(len(items))
         response.headers['X-MAS-Files-Truncated'] = 'false'
         return items
     items = []
@@ -2420,8 +2475,9 @@ def files(id: str, response: Response, scope: str = "all", cursor: str = ""):
     items.sort(key=lambda item: (not item['path'].startswith('workspace/'),
                                 item.get('report_type') != 'index',
                                 item['path'] not in delivery_paths, item['path']))
-    page, total, next_cursor = file_pages.first(id, items)
+    page, total, next_cursor, workspace_total = file_pages.first(id, items)
     response.headers['X-MAS-Files-Total'] = str(total)
+    response.headers['X-MAS-Workspace-Total'] = str(workspace_total)
     response.headers['X-MAS-Files-Truncated'] = str(next_cursor is not None).lower()
     if next_cursor:
         response.headers['X-MAS-Files-Next'] = next_cursor
@@ -3050,7 +3106,7 @@ async def assistant_action_preview(id: str):
             proposed = ProjectInput(**args).model_dump()
             proposed["provider_id"] = proposed["provider_id"] or providers.default()
             preview["delivery_gap"] = delivery_gap(proposed)
-            preview["configuration"], _ = configuration_preview(proposed, template(proposed["profile"]))
+            preview["configuration"], _ = configuration_preview(proposed, template_for(proposed))
         except ValidationError:
             preview["error"] = "请先补齐项目名称、任务和有效的项目设置"
         except DomainError as error:

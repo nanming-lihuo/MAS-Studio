@@ -1826,6 +1826,16 @@ class Runner:
                 from .clarifications import dispatch
                 return await dispatch(self, record, resources, arguments)
 
+            on_demand = (
+                (data["graph"].get("on_demand") or {}).get("enabled") is True
+                and not record["data"].get("delegated_by")
+                and not record["data"].get("member_of")
+                and definition["kind"] in {"document", "implementation"}
+            )
+
+            async def delegate_expert(arguments):
+                return await coordination.delegate_many(self, record, arguments)
+
             if definition.get('depends_on') and not replan:
                 prompt += '\n可澄清的直接上游实例（target_id 使用 source_node）：\n' + json.dumps([
                     {'stage_id': dep, 'source_node': source['id']}
@@ -1863,6 +1873,7 @@ class Runner:
                 allow_unread_repair_plan=replan,
                 on_web_search=(lookup_public if web_permission != "deny" else None),
                 on_clarify=clarify_upstream if definition.get('depends_on') and not replan else None,
+                on_delegate=delegate_expert if on_demand else None,
             )
         if "summary" not in value and isinstance(value.get("files"), dict) and handoff_text(value.get("handoff"), 2000):
             value["summary"] = value["handoff"]

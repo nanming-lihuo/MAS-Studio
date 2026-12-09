@@ -296,6 +296,12 @@ flowchart TD
 
 ![集中式规划示意图](assets/centralized-topology.svg)
 
+**可选模式：主智能体按需调用子智能体（`orchestration=on_demand`）**
+
+主智能体负责全程，并按需把局部问题交给只读子智能体；建议回到主智能体核查后再提交。该模式已实现为可选项：用户或领航可在项目设置中选择，仅用于 `adaptive`；委派须携带本节点已读证据、按指纹去重、受单节点次数上限约束，专家只读且沿用原权限、预算与独立验收门禁。运行拓扑画布会用虚线显示动态委派节点及其状态。默认项目仍为 `preplanned`，行为不变。另有异常协调在已确认拓扑中运行、由原负责人接回，两者是不同机制。能力已可用，但尚无与预编排的对照增益证据，不宣称更优；汇报表述与其它模式见[阶段汇报设计稿](mas-studio-report-outline-2026-12-08.md)。
+
+![主智能体按需调用子智能体架构图](assets/on-demand-expert-coordination.svg)
+
 **探索方案：去中心化自组织**
 
 ![去中心化自组织示意图](assets/decentralized-topology.svg)

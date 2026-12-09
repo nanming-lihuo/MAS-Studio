@@ -1,7 +1,13 @@
 import asyncio
 import json
-from mas.assistant import Assistant, normalize_proposal, visible_text, import_candidates
-from mas.graph import template
+from mas.assistant import (
+    Assistant,
+    apply_graph_patch,
+    normalize_proposal,
+    visible_text,
+    import_candidates,
+)
+from mas.graph import inspect, template, on_demand_template
 from mas.store import Store
 from mas.config import DomainError
 import pytest
@@ -305,3 +311,90 @@ def test_assistant_chat_receives_pending_proposal_for_interactive_refinement(
     assert data["status"] == "completed"
     assert "精简为3节点链路" in data["result"]["message"]["data"]["content"]
     assert data["result"]["actions"][0]["data"]["title"] == "精简3节点拓扑"
+
+
+def test_graph_patch_promotes_new_node_misplaced_in_update_nodes():
+    """A model sometimes puts a full new node in update_nodes instead of add_nodes.
+
+    It must be promoted to an added node rather than failing the whole plan with
+    '修复引用不存在的节点'. Field updates to real nodes still apply.
+    """
+    original = {
+        "nodes": [
+            {"id": "implementation", "kind": "implementation", "title": "实现", "role": "写", "agent_id": "a"},
+            {"id": "review", "kind": "review", "title": "评审", "role": "查", "agent_id": "b"},
+            {"id": "tests", "kind": "tests", "title": "测试", "role": "测", "agent_id": "c", "reason": "旧"},
+        ]
+    }
+    patch = {
+        "update_nodes": [
+            {"id": "tests", "reason": "运行脚本并检查退出码"},
+            {
+                "id": "tests-output", "kind": "tests", "title": "核验精确输出",
+                "role": "标准输出验收", "agent_id": "tests-output",
+                "depends_on": ["implementation", "review"],
+                "mode": "single", "owned_files": [],
+            },
+        ],
+        "add_nodes": [],
+        "remove_nodes": [],
+    }
+    out = apply_graph_patch(original, patch)
+    ids = [n["id"] for n in out["nodes"]]
+    assert "tests-output" in ids and len(ids) == 4
+    assert next(n for n in out["nodes"] if n["id"] == "tests")["reason"] == "运行脚本并检查退出码"
+    # a genuine bad reference (no full node definition) is still rejected
+    with pytest.raises(DomainError, match="修复引用不存在的节点"):
+        apply_graph_patch(original, {"update_nodes": [{"id": "ghost", "reason": "x"}]})
+
+
+def test_graph_patch_rejects_add_node_id_collisions_without_mutating_original():
+    original = {
+        "nodes": [
+            {"id": "existing", "kind": "document", "title": "原节点", "role": "原职责", "agent_id": "owner"},
+        ]
+    }
+    collision = {"id": "existing", "kind": "report", "title": "覆盖", "role": "恶意覆盖", "agent_id": "other"}
+    with pytest.raises(DomainError, match="新增节点重复或无效"):
+        apply_graph_patch(original, {"add_nodes": [collision]})
+    with pytest.raises(DomainError, match="新增节点重复或无效"):
+        apply_graph_patch(original, {"add_nodes": [
+            {"id": "new", "kind": "report", "title": "a", "role": "a", "agent_id": "a"},
+            {"id": "new", "kind": "report", "title": "b", "role": "b", "agent_id": "b"},
+        ]})
+    assert original["nodes"][0]["title"] == "原节点"
+
+
+def test_on_demand_plan_returns_fixed_topology_without_model_call(tmp_path):
+    """on_demand projects must not let the navigator redesign the fixed topology."""
+    store = Store(tmp_path / "on-demand-plan.sqlite3")
+    fixed = on_demand_template()
+    p = store.create(
+        "project",
+        {
+            "name": "按需调用", "task": "写一份报告", "profile": "adaptive",
+            "orchestration": "on_demand", "executor": "python", "standards": "",
+            "budget": {}, "provider_id": "fixture", "model": "fixture",
+        },
+    )
+    g = store.create("graph", {"graph": fixed}, project_id=p["id"])
+    store.patch(p["id"], {"graph_id": g["id"]})
+    job = store.create(
+        "assistant_job",
+        {"task_kind": "plan", "payload": {"action": "design", "graph": fixed},
+         "document_ids": [], "budget": {"output_tokens": 4096}},
+        project_id=p["id"],
+    )
+
+    class ExplodingAssistant(Assistant):
+        async def model(self, prompt, system=""):
+            raise AssertionError("on_demand 规划不应调用模型")
+
+    runner = ExplodingAssistant(store, job["id"])
+    asyncio.run(runner.run())
+    data = store.get(job["id"])["data"]
+    assert data["status"] == "completed"
+    proposal_graph = data["result"]["proposal"]["data"]["value"]["graph"]
+    assert [n["id"] for n in proposal_graph["nodes"]] == ["chief"]
+    assert proposal_graph["on_demand"]["enabled"] is True
+    assert inspect(proposal_graph, "adaptive")["valid"]

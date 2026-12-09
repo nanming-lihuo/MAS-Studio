@@ -1190,6 +1190,15 @@ summary {
   border-color: #8d9bf3;
   box-shadow: 0 3px 20px #6b7be51a;
 }
+/* 按需调用的只读委派节点：紫色虚线边框，与普通确认拓扑区分 */
+.stage-card.delegated {
+  border: 1px dashed #8a7fd4;
+  background: #faf9ff;
+  box-shadow: 0 3px 14px #6b5fc518;
+}
+.stage-card.delegated.chosen {
+  box-shadow: 0 0 0 3px #8a7fd42e;
+}
 .stage-card-top {
   display: flex;
   align-items: center;
@@ -1224,6 +1233,12 @@ summary {
 .stage-kind {
   font-size: 10px;
   color: #9aa6ba;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stage-card.delegated .stage-kind {
+  color: #6f63b5;
 }
 .node-dot {
   width: 5px;
@@ -3267,6 +3282,20 @@ summary {
   color: #566582;
   font-size: 12px;
 }
+.run-output-list {
+  display: flex;
+  flex: 1 1 100%;
+  flex-direction: column;
+  gap: 5px;
+  border-top: 1px solid #e5eaf2;
+  padding-top: 8px;
+}
+.run-output-list > strong { color: #33415d; }
+.run-output-item { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.run-output-item .small { min-height: 26px; }
+.run-output-name { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; }
+.run-output-type { color: #8290a6; font-size: 11px; }
+.run-output-list .field-hint { margin: 0; }
 .run-outcome-heading {
   display: flex;
   align-items: center;

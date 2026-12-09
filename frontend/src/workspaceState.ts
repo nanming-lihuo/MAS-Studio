@@ -20,6 +20,8 @@ export function projectDraft(providerId = ""): ProjectDraft {
     standards: "按已确认的要求交付成果，保留可核对的来源和验收证据。敏感配置从环境读取。",
     executor: "python",
     profile: "adaptive",
+    orchestration: "preplanned",
+    on_demand_output: "document",
     delivery_mode: "auto",
     auto_correct_added_tests: false,
     delivery_entry: "",

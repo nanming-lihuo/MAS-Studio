@@ -146,6 +146,49 @@ def template(profile="standard"):
     }
 
 
+ON_DEMAND_EXPERTS = {
+    "format_expert": {
+        "agent_id": "format_consultant",
+        "role": "只读核查格式约束、失败记录与提交协议，给出一项可检验建议。",
+    },
+    "evidence_expert": {
+        "agent_id": "evidence_consultant",
+        "role": "只读核查指定证据是否支持当前结论，指出缺口与出处。",
+    },
+}
+
+
+def template_for(settings):
+    """Pick the confirmed graph template for a settings dict (profile + orchestration)."""
+    if settings.get("orchestration") == "on_demand":
+        return on_demand_template(settings.get("on_demand_output", "document"))
+    return template(settings.get("profile", "standard"))
+
+
+def on_demand_template(output="document"):
+    """Main agent owns the task; its output contract is selected explicitly."""
+    if output not in {"document", "code"}:
+        raise DomainError("按需调用产物类型只支持 document 或 code")
+    graph = template("adaptive")
+    graph["rationale"] = "主智能体按任务全程规划、执行与提交；遇到局部难点按需委派只读专家，核实建议后继续。"
+    graph["nodes"][0].update({
+        "id": "chief", "title": "主智能体", "agent_id": "chief",
+        "kind": "implementation" if output == "code" else "document",
+        "role": (
+            "按确认需求实现并提交产品代码与可执行成果，读取证据并按需委派只读专家核实；不得省略指定的源代码文件。"
+            if output == "code" else
+            "按确认需求提交可核查的文档或资料成果，读取证据并按需委派只读专家核实。"
+        ),
+    })
+    graph["on_demand"] = {
+        "enabled": True,
+        "output": output,
+        "experts": copy.deepcopy(ON_DEMAND_EXPERTS),
+        "max_delegates": 6,
+    }
+    return graph
+
+
 def patch_plan(current):
     graph = template("patch")
     current = current if isinstance(current, dict) else {}
@@ -330,6 +373,9 @@ def validate(graph, profile="standard"):
     if "document_experts" in graph:
         from .coordination import validate_pool
         validate_pool(graph)
+    if "on_demand" in graph:
+        from .coordination import validate_on_demand
+        validate_on_demand(graph, profile)
     if graph.get("word_report") is not None:
         from .word_reports import validate as validate_word_report
         validate_word_report(graph, profile)
@@ -396,6 +442,7 @@ def signature(project, graph):
             "task",
             "standards",
             "profile",
+            "orchestration",
             "executor",
             "provider_id",
             "model",
@@ -407,6 +454,8 @@ def signature(project, graph):
         )
     }
     fields["graph"] = semantic(graph)
+    if project.get("orchestration") == "on_demand":
+        fields["on_demand_output"] = project.get("on_demand_output", "document")
     if project.get("context_input_tokens") is not None:
         fields["context_input_tokens"] = project["context_input_tokens"]
     if project.get("delivery_mode") in {"required", "code"}:

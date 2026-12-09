@@ -455,6 +455,20 @@ def test_model_effort_inheritance_is_frozen_for_run_and_changes_invalidate_confi
     assert "max" in [x["value"] for x in config["options"]]
 
 
+def test_delivered_project_cannot_start_another_run(client):
+    project = make_project(client, "Frozen delivered project")
+    module.store.patch(project["id"], {"current_version": "delivered-version"})
+
+    response = client.post(
+        f"/api/projects/{project['id']}/runs",
+        json={"request_id": "must-not-rerun-delivered"},
+    )
+
+    assert response.status_code == 409
+    assert "已交付版本" in response.json()["detail"]
+    assert not list(module.store.iter_all("run", project_id=project["id"]))
+
+
 def make_project(client, name="Control fixture"):
     response = client.post(
         "/api/projects",

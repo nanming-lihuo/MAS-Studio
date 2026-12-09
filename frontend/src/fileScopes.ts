@@ -1,6 +1,8 @@
 import type { FileEntry } from "./types";
 
-export function countWorkspaceFiles(files: FileEntry[]): number {
+export function countWorkspaceFiles(files: FileEntry[], authoritativeTotal?: number): number {
+  if (Number.isSafeInteger(authoritativeTotal) && (authoritativeTotal as number) >= 0)
+    return authoritativeTotal as number;
   return files.filter((file) => file.path.startsWith("workspace/")).length;
 }
 

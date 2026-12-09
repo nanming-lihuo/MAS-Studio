@@ -50,12 +50,14 @@ def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
     quick = client.get(f'/api/projects/{project["id"]}/files?scope=workspace').raise_for_status()
     assert [item['path'] for item in quick.json()] == ['workspace/main.py']
     assert quick.headers['X-MAS-Files-Truncated'] == 'false'
+    assert quick.headers['X-MAS-Workspace-Total'] == '1'
     response = client.get(f'/api/projects/{project["id"]}/files').raise_for_status()
     rows = response.json()
     assert len(rows) == 1000
     assert rows[0]['path'] == 'workspace/main.py' and rows[0]['editable']
     assert any(row['path'] == deliverable.relative_to(root).as_posix() for row in rows[:5])
     total = int(response.headers['X-MAS-Files-Total'])
+    assert int(response.headers['X-MAS-Workspace-Total']) == 1
     assert total >= 3002
     assert response.headers['X-MAS-Files-Truncated'] == 'true'
     cursor = response.headers['X-MAS-Files-Next']
@@ -72,6 +74,7 @@ def test_file_listing_keeps_workspace_first_and_reports_truncation(client):
     while cursor:
         page = client.get(f'/api/projects/{project["id"]}/files', params={'cursor': cursor}).raise_for_status()
         assert int(page.headers['X-MAS-Files-Total']) == total
+        assert int(page.headers['X-MAS-Workspace-Total']) == 1
         rows.extend(page.json())
         cursor = page.headers.get('X-MAS-Files-Next', '')
     assert len(rows) == total == len({item['path'] for item in rows})

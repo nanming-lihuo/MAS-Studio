@@ -1,14 +1,279 @@
 """Bounded handoffs to document workflow owners within a confirmed run."""
 
+import asyncio
 import json
 
 from .config import DomainError
-from .security import digest
+from .security import digest, redact
 from .node_session import NodeSession
 from .store import now
 
 
 UNREAD_PROJECT_EVIDENCE = "unread_project_evidence"
+ON_DEMAND_DELEGATE = "on_demand_delegate"
+
+
+def validate_on_demand(graph, profile="adaptive"):
+    """Validate the optional main-agent delegation pool in a confirmed graph."""
+    config = graph.get("on_demand")
+    if config is None:
+        return
+    if profile != "adaptive" or not isinstance(config, dict) or set(config) - {
+        "enabled", "experts", "max_delegates", "output"
+    }:
+        raise DomainError("按需调用编排仅用于按任务规划模式，且只含已知字段")
+    if config.get("output", "document") not in {"document", "code"}:
+        raise DomainError("按需调用产物类型只支持 document 或 code")
+    expected_kind = "implementation" if config.get("output") == "code" else "document"
+    if len(graph.get("nodes", [])) != 1 or graph["nodes"][0].get("kind") != expected_kind:
+        raise DomainError("按需调用主节点类型须与已确认的产物类型一致")
+    experts = config.get("experts")
+    if not isinstance(experts, dict) or not 1 <= len(experts) <= 8:
+        raise DomainError("按需调用需要 1–8 个已声明的只读专家")
+    members = {n["agent_id"] for n in graph["nodes"]}
+    for role, expert in experts.items():
+        if (
+            not isinstance(role, str) or not 1 <= len(role.strip()) <= 60
+            or not isinstance(expert, dict) or set(expert) != {"agent_id", "role"}
+            or any(not isinstance(v, str) or not v.strip() or len(v) > 300
+                   for v in expert.values())
+            or expert["agent_id"] in members
+        ):
+            raise DomainError("按需调用专家须有独立角色标识和已确认的职责")
+    maximum = config.get("max_delegates", 6)
+    if not isinstance(maximum, int) or not 1 <= maximum <= 12:
+        raise DomainError("单个节点的按需委派次数须在 1–12 之间")
+
+
+async def delegate(runner, owner, request):
+    """Run one bounded read-only consultation requested by the main agent.
+
+    The main agent stays the owner: it reads evidence, decides what to delegate,
+    and must verify the returned advice before submitting. The expert node is
+    created inside the run for auditability but cannot write files or relax gates.
+    """
+    if not isinstance(request, dict) or set(request) != {"role", "question", "refs"}:
+        return {"error": "委派请求须包含 role、question 和 refs"}
+    role, question, refs = request["role"], request["question"], request["refs"]
+    if not isinstance(role, str) or not role.strip():
+        return {"error": "委派须指定已声明的专家角色"}
+    if not isinstance(question, str) or not 1 <= len(question.strip()) <= 1200:
+        return {"error": "委派问题须在 1–1200 字之间"}
+    if (not isinstance(refs, list) or not 1 <= len(refs) <= 8
+            or any(not isinstance(ref, str) or not ref.strip() for ref in refs)):
+        return {"error": "委派须附带 1–8 项本节点已读取的证据引用"}
+    run = runner.data()
+    config = run["graph"].get("on_demand") or {}
+    if not config.get("enabled") or not isinstance(config.get("experts"), dict):
+        return {"error": "本运行未启用按需调用编排"}
+    expert = config["experts"].get(role)
+    if not isinstance(expert, dict):
+        return {"error": "该专家角色未在确认拓扑中声明：" + role[:60]}
+    state = runner.store.get(owner["id"])["data"]
+    observed = {item.get("ref") for item in state.get("context_documents", [])
+                if item.get("characters")}
+    missing = sorted(set(refs) - observed)
+    if missing:
+        return {"error": "只能委派本节点已读取的证据，未读引用：" + "、".join(missing[:4])}
+    resources = runner.resources(owner, run)
+    resource_refs = list(dict.fromkeys(refs))
+    if any(ref not in resources.items for ref in resource_refs):
+        return {"error": "委派引用不在本运行的授权资料范围内"}
+    read_receipts = {}
+    for item in state.get("context_documents", []):
+        if item.get("ref") in resource_refs and item.get("characters"):
+            read_receipts[item["ref"]] = item
+    if any(ref not in read_receipts for ref in resource_refs):
+        return {"error": "委派证据缺少本节点的有效读取记录，请先重新读取"}
+    version = [run.get("candidate_version"), run.get("input_revision", 0),
+               state.get("attempt", 1)]
+    fingerprint = digest(json.dumps(
+        [runner.id, owner["id"], version, ON_DEMAND_DELEGATE, role, question, refs],
+        ensure_ascii=False, sort_keys=True,
+    ))
+    decisions = state.get("coordination_decisions", {})
+    if fingerprint in decisions:
+        previous = decisions[fingerprint]
+        previous_status = previous.get("result", "pending")
+        expert_node = next((node for node in runner.records()
+                            if node["data"].get("delegation_fingerprint") == fingerprint), None)
+        common = {
+            "duplicate": True,
+            "status": previous_status,
+            "fingerprint": fingerprint,
+            "expert_id": expert_node["id"] if expert_node else None,
+        }
+        if previous_status == "completed":
+            return {**common, "summary": "相同证据与问题的委派已完成；请沿用现有建议核实后继续。"}
+        if previous_status == "pending":
+            return {**common, "error": "相同指纹的委派仍在处理中，未重复发起。"}
+        return {
+            **common,
+            "error": f"相同指纹的委派已以 {previous_status} 结束；平台未自动重放。请核对已有节点状态后再决定是否提交新的问题。",
+        }
+    max_delegates = config.get("max_delegates", 6)
+    used = sum(1 for d in decisions.values()
+               if d.get("trigger") == ON_DEMAND_DELEGATE and d.get("owner") == owner["id"])
+    if used >= max_delegates:
+        return {"error": f"已达到本节点按需委派上限 {max_delegates} 次；请据已有建议完成本阶段"}
+
+    # Experts receive only text the owner actually read, never the broader resource set.
+    # Keep the prompt bounded and the durable audit ledger metadata-only.
+    per_ref_limit, total_limit = 2000, 8000
+    remaining = total_limit
+    audit_evidence, prompt_evidence = [], []
+    secrets = runner.providers.secrets()
+    for ref in resource_refs:
+        receipt = read_receipts[ref]
+        offset, characters = receipt.get("offset", 0), receipt.get("characters")
+        if (not isinstance(offset, int) or offset < 0
+                or not isinstance(characters, int) or characters <= 0):
+            return {"error": "委派证据的读取范围无效，请重新读取后再委派"}
+        try:
+            loaded = resources.items[ref][1]()
+            if not isinstance(loaded, str):
+                raise TypeError("evidence resource is not text")
+            content = redact(loaded, secrets)
+        except Exception:
+            return {"error": "委派证据当前不可读取，请重新读取后再委派"}
+        content_hash = digest(content)
+        expected_hash = receipt.get("content_sha256")
+        if expected_hash:
+            valid_read = content_hash == expected_hash
+        else:
+            # Older receipts may only carry the hash of the exact fragment read.
+            fragment = content[offset:offset + characters]
+            valid_read = bool(receipt.get("sha256")) and digest(fragment) == receipt["sha256"]
+        if not valid_read:
+            return {"error": "委派证据版本已变化或读取记录无法核验，请重新读取后再委派"}
+        excerpt_length = min(characters, per_ref_limit, remaining)
+        excerpt = content[offset:offset + excerpt_length]
+        if not excerpt:
+            return {"error": "委派证据读取范围为空，请重新读取后再委派"}
+        item = {"ref": ref, "sha256": content_hash}
+        audit_evidence.append(item)
+        prompt_evidence.append({**item, "excerpt": excerpt})
+        remaining -= len(excerpt)
+    advice = handoff(
+        runner, owner, ON_DEMAND_DELEGATE, version,
+        {"question": question, "evidence": audit_evidence, "role": role},
+        "主智能体按需委派只读专家核查限定问题；建议由主智能体核实后继续。",
+        during_tool=True, fingerprint=fingerprint,
+    )
+    if not advice:
+        return {"error": "相同证据的委派正在进行或已完成，未重复发起"}
+    definition = {
+        **expert, "id": "delegate_" + fingerprint[:24], "kind": "report",
+        "title": "按需委派 · " + expert["role"], "mode": "single", "depends_on": [],
+    }
+    created = runner.new_node(definition, state.get("round", 1))
+    decision = runner.store.get(owner["id"])["data"]["coordination_decisions"][fingerprint]
+    runner.store.patch(created["id"], {
+        "status": "running", "attempt": 1, "started_at": now(),
+        "delegated_by": owner["id"], "delegation_fingerprint": fingerprint,
+        "coordination_source": decision,
+    })
+    record = runner.store.get(created["id"])
+    system = "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
+    prompt = (
+        "依据以下已授权证据回答限定问题，保留原权限、预算和验收契约。"
+        '只返回 {"summary":"建议和依据"}。\n'
+        + json.dumps({"question": question, "evidence": prompt_evidence}, ensure_ascii=False)
+    )
+    try:
+        value = await runner.model(record, system, prompt, opinion_only=True)
+        summary = value.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise DomainError("只读专家缺少结论")
+    except asyncio.CancelledError:
+        runner.store.patch(record["id"], {
+            "status": "interrupted", "error": "主节点或运行取消了该委派", "ended_at": now(),
+        })
+        _record_delegate_outcome(runner, owner["id"], fingerprint, "interrupted")
+        runner.event("orchestration.delegate_cancelled", "只读专家调用被取消", owner["id"],
+                     expert_id=record["id"], fingerprint=fingerprint)
+        raise
+    except Exception as error:
+        unknown = getattr(error, "category", None) == "provider_outcome_unknown"
+        message = redact(str(error), runner.providers.secrets())[:800]
+        node_status = "interrupted" if unknown else "failed"
+        outcome_status = "unknown" if unknown else "failed"
+        runner.store.patch(record["id"], {
+            "status": node_status,
+            "error": "专家调用结果未知，未自动重放" if unknown else message,
+            "ended_at": now(),
+        })
+        _record_delegate_outcome(runner, owner["id"], fingerprint, outcome_status)
+        runner.event(
+            "orchestration.delegate_failed",
+            "只读专家结果未知" if unknown else "只读专家调用失败",
+            owner["id"], expert_id=record["id"], fingerprint=fingerprint,
+            status="unknown" if unknown else "failed",
+        )
+        return {
+            "status": "unknown" if unknown else "failed",
+            "error": "只读专家调用结果未知；未自动重放。请核对本节点建议并自行决定如何继续。"
+                    if unknown else message or "只读专家调用失败",
+            "expert": role, "expert_id": record["id"], "fingerprint": fingerprint,
+        }
+    runner.store.patch(record["id"], {
+        "status": "completed", "summary": summary, "ended_at": now(),
+    })
+    _record_delegate_outcome(runner, owner["id"], fingerprint, "completed")
+    feedback = "按需委派只读专家建议（须由主智能体核实）：" + summary
+    if state.get("session_id"):
+        NodeSession(runner.store, owner, runner.providers.secrets()).append(
+            "user", feedback, key="delegate:" + fingerprint, kind="validation_error",
+        )
+    runner.event("orchestration.delegated", feedback, owner["id"],
+                 expert_id=record["id"], fingerprint=fingerprint, version=version)
+    return {"summary": summary, "expert": role, "expert_id": record["id"],
+            "fingerprint": fingerprint, "note": "只读建议，须由你核实后再按原契约提交"}
+
+
+async def delegate_many(runner, owner, request):
+    """Run a requested batch concurrently and join before returning to the owner.
+
+    A single request keeps the legacy result shape. A batch is explicit, bounded,
+    and ordered in its returned results. Cancelling the owner cancels all experts;
+    ordinary/unknown expert failures are returned as statuses and are never replayed.
+    """
+    if isinstance(request, dict) and set(request) == {"requests"}:
+        requests = request["requests"]
+        if not isinstance(requests, list) or not 1 <= len(requests) <= 6:
+            return {"error": "并行委派批次须包含 1–6 个独立请求"}
+        encoded = [json.dumps(item, ensure_ascii=False, sort_keys=True) for item in requests]
+        if len(encoded) != len(set(encoded)):
+            return {"error": "并行委派批次中不能重复提交相同请求"}
+    else:
+        requests = [request]
+    tasks = [asyncio.create_task(delegate(runner, owner, item)) for item in requests]
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    normalized = []
+    for result in results:
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, BaseException):
+            message = redact(str(result), runner.providers.secrets())[:800]
+            normalized.append({"status": "failed", "error": message or "只读专家调用失败"})
+        else:
+            normalized.append(result)
+    if len(requests) == 1 and not (isinstance(request, dict) and set(request) == {"requests"}):
+        return normalized[0]
+    return {
+        "status": "joined",
+        "results": normalized,
+        "completed": sum(1 for result in normalized if result.get("summary")),
+        "failed": sum(1 for result in normalized if result.get("status") in {"failed", "unknown"} or result.get("error")),
+        "note": "本批委派已全部返回；请结合各项 status 与建议继续。本批失败/未知调用未自动重放。",
+    }
 
 
 def validate_pool(graph):
@@ -60,15 +325,19 @@ async def consult(runner, owner, trigger, instruction):
     return instruction + "\n" + feedback
 
 
-def handoff(runner, record, trigger, version, evidence, condition):
+def handoff(runner, record, trigger, version, evidence, condition, *, during_tool=False,
+            fingerprint=None):
     owner = runner.store.get(record["id"])
     state = owner["data"]
-    if state.get("pending_tool_step") or state.get("interrupted_tool_step"):
+    if not during_tool and (
+        state.get("pending_tool_step") or state.get("interrupted_tool_step")
+    ):
         return None
     run = runner.data()
-    fingerprint = digest(json.dumps(
-        [runner.id, owner["id"], version, trigger, evidence], ensure_ascii=False, sort_keys=True
-    ))
+    if fingerprint is None:
+        fingerprint = digest(json.dumps(
+            [runner.id, owner["id"], version, trigger, evidence], ensure_ascii=False, sort_keys=True
+        ))
     decisions = state.get("coordination_decisions", {})
     if fingerprint in decisions:
         return None
@@ -255,7 +524,8 @@ def close_stale(runner):
     closed = []
     for record in runner.records():
         state = record["data"]
-        if not str(state.get("stage_id", "")).startswith("consult_"):
+        stage = str(state.get("stage_id", ""))
+        if not (stage.startswith("consult_") or stage.startswith("delegate_")):
             continue
         if state.get("status") not in {"pending", "running"}:
             continue
@@ -271,6 +541,17 @@ def close_stale(runner):
             "交付后关闭未启动的只读专家节点：" + "、".join(closed),
         )
     return closed
+
+
+def _record_delegate_outcome(runner, owner_id, fingerprint, result):
+    """Persist terminal delegate state so repeated fingerprints stay truthful."""
+    owner = runner.store.get(owner_id)
+    decisions = dict(owner["data"].get("coordination_decisions", {}))
+    decision = decisions.get(fingerprint)
+    if decision is None:
+        return
+    decisions[fingerprint] = {**decision, "result": result}
+    runner.store.patch(owner_id, {"coordination_decisions": decisions})
 
 
 def finish(runner, record):

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { runOutputs as collectRunOutputs } from "./runOutputs";
 import { countWorkspaceFiles } from "./fileScopes";
 import {
   ref,
@@ -96,6 +97,7 @@ import { api, post, put, setCsrf } from "./api";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
 import { executionRoundByNode, latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
+import { selectedRuntimeNode } from "./delegationViews";
 import type {
   ReplyAttachment,
   DeliveryCheck,
@@ -132,6 +134,7 @@ const graph = ref<Graph>(),
   run = ref<RunDetail>(),
   files = ref<FileEntry[]>([]),
   fileTotal = ref(0),
+  workspaceFileTotal = ref(0),
   fileListTruncated = ref(false),
   filesNextCursor = ref(""),
   filesMoreLoading = ref(false),
@@ -236,6 +239,7 @@ const canvasGraph = computed(() => {
   const stages = run.value.nodes.filter(
     (r) =>
       !r.data.member_of &&
+      !r.data.delegated_by &&
       visibleStageRound(r) === visibleRunRound.value,
   );
   if (visibleRunRound.value > 1) {
@@ -263,8 +267,13 @@ const canvasGraph = computed(() => {
 });
 const published = computed(() => Boolean(project.value?.data.current_version));
 const editLocked = computed(() => projectActive.value || published.value);
+// 按需调用架构的拓扑由平台固定，领航无需设计、用户无需改节点；
+// 但仍保留「确认拓扑」入口，因为 start_run 需要 approved 签名。
+const isOnDemand = computed(
+  () => project.value?.data.orchestration === "on_demand",
+);
 const graphReadonly = computed(() =>
-  Boolean(projectActive.value || runtimeMode.value || published.value),
+  Boolean(projectActive.value || runtimeMode.value || published.value || isOnDemand.value),
 );
 let events: EventSource | undefined,
   poll: any,
@@ -272,7 +281,7 @@ let events: EventSource | undefined,
   toastTimer: any;
 const project = computed(() => detail.value?.project),
   node = computed(() =>
-    canvasGraph.value?.nodes.find((n) => n.id === selected.value),
+    selectedRuntimeNode(canvasGraph.value?.nodes ?? [], run.value?.nodes ?? [], selected.value),
   );
 const active = computed(() =>
   ["queued", "running", "paused"].includes(run.value?.run.data.status),
@@ -381,6 +390,16 @@ function providerName(id: string) {
   return boot.value?.providers?.find((item: RecordData) => item.id === id)?.data.name || id;
 }
 const evidence = computed(() => run.value?.evidence);
+const runOutputs = computed(() => {
+  const selected = run.value;
+  if (!selected) return [];
+  return collectRunOutputs(
+    selected.nodes ?? [],
+    selected.artifacts ?? [],
+    selected.run.data.delivery_check?.outputs ?? [],
+    currentStatus.value,
+  );
+});
 const pendingDecisions = computed(() =>
   (run.value?.nodes ?? [])
     .filter((node) => node.data.status === "needs_input" && !node.data.member_of && node.data.decision_request)
@@ -523,6 +542,7 @@ async function choose(id: string) {
   filesFullFor.value = "";
   filesGeneration++;
   fileTotal.value = 0;
+  workspaceFileTotal.value = 0;
   fileListTruncated.value = false;
   filesNextCursor.value = "";
   filesMoreLoading.value = false;
@@ -588,10 +608,15 @@ async function loadWorkspaceFiles() {
   if (workspaceRequestId === id && workspaceRequest) return workspaceRequest;
   const generation = filesGeneration;
   const request = (async () => {
-    const updated = await api<FileEntry[]>("/projects/" + id + "/files?scope=workspace");
+    let workspaceTotal: number | undefined;
+    const updated = await api<FileEntry[]>("/projects/" + id + "/files?scope=workspace", {}, (headers) => {
+      const value = headers.get("X-MAS-Workspace-Total") || headers.get("X-MAS-Files-Total");
+      if (value !== null && Number.isSafeInteger(Number(value))) workspaceTotal = Number(value);
+    });
     if (filesGeneration === generation && project.value?.id === id && filesFullFor.value !== id) {
       files.value = updated;
       fileTotal.value = updated.length;
+      workspaceFileTotal.value = workspaceTotal ?? updated.length;
       fileListTruncated.value = false;
       filesLoadedFor.value = id;
     }
@@ -614,15 +639,18 @@ async function refreshFiles(force = true) {
   }
   const generation = filesGeneration;
   const request = (async () => {
-    let total: number | undefined, nextCursor = "";
+    let total: number | undefined, workspaceTotal: number | undefined, nextCursor = "";
     const updated = await api<FileEntry[]>("/projects/" + id + "/files", {}, (headers) => {
       const value = headers.get("X-MAS-Files-Total");
       if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
+      const workspaceValue = headers.get("X-MAS-Workspace-Total");
+      if (workspaceValue !== null && Number.isSafeInteger(Number(workspaceValue))) workspaceTotal = Number(workspaceValue);
       nextCursor = headers.get("X-MAS-Files-Next") || "";
     });
     if (filesGeneration === generation && project.value?.id === id) {
       files.value = updated;
       fileTotal.value = total ?? updated.length;
+      workspaceFileTotal.value = workspaceTotal ?? updated.filter((entry) => entry.path.startsWith("workspace/")).length;
       filesNextCursor.value = nextCursor;
       fileListTruncated.value = Boolean(nextCursor);
       filesLoadedFor.value = id;
@@ -645,12 +673,14 @@ async function loadMoreFiles() {
   filesMoreLoading.value = true;
   try {
     let nextCursor = "";
-    let total: number | undefined;
+    let total: number | undefined, workspaceTotal: number | undefined;
     const page = await api<FileEntry[]>(
       "/projects/" + id + "/files?cursor=" + encodeURIComponent(cursor), {}, (headers) => {
         nextCursor = headers.get("X-MAS-Files-Next") || "";
         const value = headers.get("X-MAS-Files-Total");
         if (value !== null && Number.isSafeInteger(Number(value))) total = Number(value);
+        const workspaceValue = headers.get("X-MAS-Workspace-Total");
+        if (workspaceValue !== null && Number.isSafeInteger(Number(workspaceValue))) workspaceTotal = Number(workspaceValue);
       },
     );
     if (filesGeneration !== generation || project.value?.id !== id || filesNextCursor.value !== cursor) return;
@@ -659,6 +689,7 @@ async function loadMoreFiles() {
     filesNextCursor.value = nextCursor;
     fileListTruncated.value = Boolean(nextCursor);
     fileTotal.value = total ?? files.value.length;
+    if (workspaceTotal !== undefined) workspaceFileTotal.value = workspaceTotal;
   } catch (e: any) {
     if (filesGeneration !== generation || project.value?.id !== id) return;
     if (String(e.message).includes("游标") || String(e.message).includes("快照已过期")) {
@@ -1149,6 +1180,7 @@ const proposalBlockReason = computed(() => {
     );
   if (active.value) return "当前正在运行，请结束运行后修改拓扑";
   if (published.value) return "当前交付版本已冻结，请在修改草稿中重新规划";
+  if (isOnDemand.value) return "主模型按需调用使用平台固定拓扑，不可应用改写";
   return "";
 });
 async function start(developmentOnly = false) {
@@ -1534,6 +1566,16 @@ async function readExperimentLog(id: string) {
     if (run.value?.run.id === runId) experimentLog.value = { runId, id, text: ((same ? previous.text : "") + result.text).slice(-24000), offset: result.next_offset, status: result.job.status };
   });
 }
+async function openRunOutput(output: { path: string }) {
+  if (output.path.startsWith("workspace/") && project.value) {
+    const id = project.value.id;
+    const workspace = await api<FileEntry[]>(`/projects/${id}/files?scope=workspace`);
+    files.value = [...workspace, ...files.value.filter((file) => !file.path.startsWith("workspace/"))];
+    workspaceFileTotal.value = workspace.length;
+    filesLoadedFor.value = id;
+  }
+  await openFile(output.path);
+}
 async function openFile(path: string) {
   openPath.value = "";
   view.value = "files";
@@ -1670,6 +1712,13 @@ watch(
   { deep: true, flush: "sync" },
 );
 watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, flush: "sync" });
+// 按需调用仅在按任务规划模式下有效，选择时自动切回 adaptive。
+watch(() => draft.value.orchestration, (value) => {
+  if (value === "on_demand") draft.value.profile = "adaptive";
+});
+watch(() => creationDraft.value.orchestration, (value) => {
+  if (value === "on_demand") creationDraft.value.profile = "adaptive";
+});
 </script>
 
 <template>
@@ -1957,8 +2006,8 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               ><button
                 v-if="!projectActive && !awaitingInput && !deliveryWaiting"
                 :class="run && currentStatus !== 'passed' ? 'quiet' : 'primary'"
-                :disabled="!!busy || !detail?.graph.data.approved || graphDirty || !!detail?.delivery_gap"
-                :title="detail?.delivery_gap || ''"
+                :disabled="published || !!busy || !detail?.graph.data.approved || graphDirty || !!detail?.delivery_gap"
+                :title="published ? '此项目版本已交付并冻结，请创建或切换到下一开发版本后运行' : detail?.delivery_gap || ''"
                 @click="start()"
               >
                 <Play :size="15" />{{
@@ -2123,6 +2172,17 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 第 {{ run.delivery.blocked_by_repair_round }} 轮修复草稿待验收
               </span>
             </div>
+            <div v-if="runOutputs.length" class="run-output-list">
+              <strong>本次运行产物 <span>（{{ runOutputs.length }}）</span></strong>
+              <div v-for="output in runOutputs" :key="output.path" class="run-output-item">
+                <button v-if="output.available" class="quiet small" @click="openRunOutput(output)">
+                  <FileText :size="14" />{{ output.title }}
+                </button>
+                <span v-else class="run-output-name"><FileText :size="14" />{{ output.title }}</span>
+                <span class="run-output-type">{{ output.type }}</span>
+              </div>
+              <p class="field-hint">这里只列出本次运行实际记录的文件；候选代码未通过交付前不可作为当前项目文件打开。</p>
+            </div>
             <div class="button-row">
               <button v-if="canRunDelivery && run.delivery?.required" class="primary small" :disabled="!!busy" @click="openDeliveryRun">补跑交付成果</button>
               <button
@@ -2165,7 +2225,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
             @click="tab.id === 'brief' ? editBrief() : (view = tab.id)"
           >
             {{ tab.label
-            }}<span v-if="tab.id === 'files'" title="当前工作区文件数；运行记录在文件页单独查看">{{ filesLoadedFor === project?.id ? countWorkspaceFiles(files) : '…' }}</span></button
+            }}<span v-if="tab.id === 'files'" title="当前项目工作区中的文件总数（不含运行归档产物）">{{ filesLoadedFor === project?.id ? countWorkspaceFiles(files, workspaceFileTotal) : '…' }}</span></button
           ><a
             :href="'/api/projects/' + project.id + '/export'"
             class="export-link"
@@ -2329,7 +2389,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                       project.data.profile === "standard"
                         ? "完整工程文档"
                         : project.data.profile === "direct" ? "直达实跑" : project.data.profile === "patch" ? "小修复" : project.data.profile === "adaptive" ? "按任务规划" : "轻量文档"
-                    }}</span><span>{{
+                    }}</span><span v-if="project.data.orchestration === 'on_demand'">主模型按需调用</span><span>{{
                       project.data.execution_mode === "trusted_local"
                         ? "可信本地执行"
                         : "隔离执行"
@@ -2479,6 +2539,16 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     </select></label
                   >
                 </div>
+                <label>协作架构<select v-model="draft.orchestration" :disabled="editLocked">
+                  <option value="preplanned">预编排 · 领航规划、用户确认后按依赖调度</option>
+                  <option value="on_demand">主模型按需调用 · 主智能体全程，遇到难点委派只读专家（仅按任务规划）</option>
+                </select></label>
+                <p class="field-hint">切换协作架构会重建拓扑并需重新确认；不改变权限、预算与独立验收门禁。按需调用目前没有与预编排的对照数据，不宣称更优。</p>
+                <label v-if="draft.orchestration === 'on_demand'">按需调用主节点的产物类型<select v-model="draft.on_demand_output" :disabled="editLocked">
+                  <option value="document">文档/报告 · 可写 docs 与 assets 产物</option>
+                  <option value="code">代码/程序 · 可写并提交 Python 等源文件</option>
+                </select></label>
+                <p v-if="draft.orchestration === 'on_demand'" class="field-hint">此项决定主节点的写入能力；不会根据 Python 执行器默认值自动猜测。切换后拓扑会重建并需重新确认。</p>
                 <label>交付验收方式<select v-model="draft.delivery_mode" :disabled="editLocked">
                   <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
                 </select></label>
@@ -2698,7 +2768,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     最近规划 / 进度
                   </button>
                   <button
-                    v-if="run"
+                    v-if="run && (!isOnDemand || !runtimeMode)"
                     :class="{ primary: runtimeMode }"
                     :disabled="active && runtimeMode"
                     @click="
@@ -2712,33 +2782,36 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                           ? "执行记录"
                           : "切换到设计拓扑"
                         : "查看执行记录"
-                    }}</button><button
-                    :disabled="!!busy || graphReadonly"
-                    @click="plan('design')"
+                    }}</button
+                  ><template v-if="!isOnDemand"
+                    ><button
+                      :disabled="!!busy || graphReadonly"
+                      @click="plan('design')"
+                    >
+                      <Sparkles :size="15" />领航设计拓扑</button
+                    ><button
+                      :disabled="!!busy || graphReadonly"
+                      @click="plan('advise')"
+                    >
+                      请领航提建议</button
+                    ><button :disabled="graphReadonly" @click="addNode">
+                      <Plus :size="15" />节点</button
+                    ><button
+                      :disabled="graphReadonly"
+                      @click="
+                        graphJson = JSON.stringify(graph, null, 2);
+                        modal = 'graph-json';
+                      "
+                    >
+                      图设置</button
+                    ><button
+                      class="quiet"
+                      :disabled="graphReadonly"
+                      @click="autoLayout"
+                    >
+                      自动布局
+                    </button></template
                   >
-                    <Sparkles :size="15" />领航设计拓扑</button
-                  ><button
-                    :disabled="!!busy || graphReadonly"
-                    @click="plan('advise')"
-                  >
-                    请领航提建议</button
-                  ><button :disabled="graphReadonly" @click="addNode">
-                    <Plus :size="15" />节点</button
-                  ><button
-                    :disabled="graphReadonly"
-                    @click="
-                      graphJson = JSON.stringify(graph, null, 2);
-                      modal = 'graph-json';
-                    "
-                  >
-                    图设置</button
-                  ><button
-                    class="quiet"
-                    :disabled="graphReadonly"
-                    @click="autoLayout"
-                  >
-                    自动布局
-                  </button>
                   <label
                     v-if="runtimeMode && runRounds.length > 1"
                     class="graph-round-picker"
@@ -2798,7 +2871,7 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                     丢弃草稿</button
                   ><button
                     class="primary"
-                    :disabled="graphReadonly || !!busy"
+                    :disabled="projectActive || runtimeMode || published || !!busy"
                     @click="approve"
                   >
                     <Check :size="15" />确认拓扑
@@ -2841,7 +2914,10 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
                 @edge="addEdge"
               />
               <div class="graph-bottom">
-                <span v-if="runtimeMode && visibleRunRound > 1">
+                <span v-if="isOnDemand && !runtimeMode">
+                  <Sparkles :size="14" />主模型按需调用：拓扑由平台固定，主智能体运行时按需委派只读专家，无需设计或手动改节点
+                </span>
+                <span v-else-if="runtimeMode && visibleRunRound > 1">
                   <GitBranch :size="14" />本轮节点按实际执行顺序排列
                 </span>
                 <template v-else>
@@ -3612,6 +3688,16 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
               </select></label
             >
           </div>
+          <label>协作架构<select v-model="creationDraft.orchestration">
+            <option value="preplanned">预编排 · 领航规划后按依赖调度</option>
+            <option value="on_demand">主模型按需调用 · 主智能体全程，按需委派只读专家（仅按任务规划）</option>
+          </select></label>
+          <p class="field-hint">按需调用目前无与预编排的对照数据，不宣称更优；权限、预算和独立验收门禁不变。</p>
+          <label v-if="creationDraft.orchestration === 'on_demand'">按需调用主节点的产物类型<select v-model="creationDraft.on_demand_output">
+            <option value="document">文档/报告 · 可写 docs 与 assets 产物</option>
+            <option value="code">代码/程序 · 可写并提交 Python 等源文件</option>
+          </select></label>
+          <p v-if="creationDraft.orchestration === 'on_demand'" class="field-hint">此项决定主节点的写入能力；不会根据 Python 执行器默认值自动猜测。切换后拓扑会重建并需重新确认。</p>
           <label>交付验收方式<select v-model="creationDraft.delivery_mode">
             <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
           </select></label>
@@ -4234,9 +4320,11 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
         ><button
           v-if="modal === 'graph-json'"
           class="primary"
+          :disabled="isOnDemand"
           @click="
             () => {
               try {
+                if (isOnDemand) throw Error('主模型按需调用使用平台固定拓扑，不可改写');
                 const g = JSON.parse(graphJson);
                 if (!Array.isArray(g.nodes)) throw Error('需要 nodes 数组');
                 changeGraph(g);
