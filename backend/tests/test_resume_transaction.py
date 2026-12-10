@@ -21,6 +21,23 @@ def stopped(store):
     return run, node
 
 
+def test_resume_keeps_failed_expert_nodes_terminal(tmp_path):
+    store = Store(tmp_path / 'experts.sqlite3')
+    run = store.create('run', {'status': 'failed'}, project_id='p')
+    owner = store.create('node', {'status': 'failed', 'stage_id': 'chief'}, parent_id=run['id'])
+    expert = store.create('node', {
+        'status': 'failed', 'stage_id': 'delegate_abc',
+        'delegated_by': owner['id'],
+        'coordination_source': {'trigger': 'on_demand_delegate'},
+    }, parent_id=run['id'])
+    resumed = resume_run(store, run, {}, '', [])
+    assert resumed['data']['status'] == 'queued'
+    assert store.get(owner['id'])['data']['status'] == 'pending'
+    # Expert nodes run inside a delegate call, not in the stage schedule.
+    # Re-pending them would leave them "waiting" on the canvas forever.
+    assert store.get(expert['id'])['data']['status'] == 'failed'
+
+
 def test_queue_failure_rolls_back_nodes_authorization_run_and_events(tmp_path):
     store = Store(tmp_path / 'rollback.sqlite3', pool_size=2)
     try:

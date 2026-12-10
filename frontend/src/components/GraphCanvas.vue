@@ -19,6 +19,7 @@ import { delegationViews } from "../delegationViews";
 const props = defineProps<{
   graph: Graph;
   runtime?: RecordData[];
+  activity?: Record<string, { type: string; at: string; data: any }>;
   readonly?: boolean;
   selected?: string;
   caption?: string;
@@ -45,7 +46,45 @@ const statuses = computed(() => {
     if (!r.data.member_of) result[r.data.stage_id] = r.data;
   return result;
 });
+// Activity events are keyed by node record id; the canvas uses stage ids.
+const activities = computed(() => {
+  const result: any = {};
+  for (const r of props.runtime || []) {
+    if (r.data.member_of) continue;
+    const item = props.activity?.[r.id];
+    if (item) result[r.data.stage_id] = item;
+  }
+  return result;
+});
 const delegations = computed(() => delegationViews(props.runtime || []));
+function activityLabel(activity?: { type: string; data: any }): string {
+  if (!activity) return "";
+  const d = activity.data || {};
+  const operations = Array.isArray(d.operations) ? d.operations.join("、") : "";
+  let text = "";
+  switch (activity.type) {
+    case "call.started": text = "模型调用中…"; break;
+    case "call.completed": text = "模型已返回"; break;
+    case "call.failed": text = "模型调用失败：" + (d.error || ""); break;
+    case "node.started": text = "开始执行"; break;
+    case "node.tool_started": text = "执行：" + (operations || d.message || ""); break;
+    case "node.tool_result": text = "工具完成：" + (operations || ""); break;
+    case "node.resource_read": text = "读取：" + (d.message || ""); break;
+    case "test.command_started":
+    case "test.submission_command_started": {
+      const command = Array.isArray(d.command) ? d.command.join(" ") : "";
+      text = "执行命令：" + (command || d.message || "");
+      break;
+    }
+    case "orchestration.delegate_started": text = "委派专家：" + (d.expert_role || ""); break;
+    case "orchestration.delegated": text = "专家已返回建议"; break;
+    case "orchestration.delegate_failed": text = "专家调用失败"; break;
+    case "orchestration.delegate_cancelled": text = "专家调用已取消"; break;
+    case "output.retry": text = "纠正输出格式"; break;
+    default: text = d.message || activity.type;
+  }
+  return text.length > 64 ? text.slice(0, 64) + "…" : text;
+}
 function refresh() {
   const levels: Record<string, number> = {};
   const groups: Record<number, number> = {};
@@ -74,6 +113,7 @@ function refresh() {
         ...n,
         status: nodeRunStatus(statuses.value[n.id]),
         telemetry: statuses.value[n.id]?.telemetry,
+        activity: activities.value[n.id],
       },
       draggable: !props.readonly,
       connectable: !props.readonly,
@@ -116,6 +156,7 @@ function refresh() {
         delegated: true,
         status: item.status,
         telemetry: item.data.telemetry,
+        activity: activities.value[stageId],
       },
       draggable: false,
       connectable: false,
@@ -126,7 +167,7 @@ function refresh() {
       source: item.ownerStage,
       target: stageId,
       type: "smoothstep",
-      animated: ["running", "pending"].includes(item.data.status),
+      animated: item.data.status === "running",
       style: { stroke: "#8a7fd4", strokeWidth: 1.4, strokeDasharray: "6 4" },
       markerEnd: MarkerType.ArrowClosed,
     });
@@ -200,6 +241,11 @@ function removeEdge() {
             ><span class="node-dot" :class="data.status"></span>
           </div>
           <strong>{{ data.title }}</strong>
+          <small
+            v-if="data.activity && ['running', 'needs_input', 'waiting_provider'].includes(data.status)"
+            class="stage-activity"
+            >{{ activityLabel(data.activity) }}</small
+          >
           <small v-if="data.telemetry" class="stage-usage"
             >{{
               !data.telemetry.calls

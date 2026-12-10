@@ -62,7 +62,9 @@ def test_explicit_rejection_releases_reservation(tmp_path, status):
             assert call["status"] == "failed"
             assert call["error"] == f"模型服务 HTTP {status}"
             assert call["output"] == ""
-            assert call["usage_known"] is False
+            # A rejection processed nothing: zero usage is known, not unknown.
+            assert call["usage_known"] is True
+            assert call["usage"] == {}
             assert call["reservation_released"] == call["reservation_tokens"] > 0
             usage = store.get(run["id"])["data"]
             assert usage["calls_reserved"] >= 1

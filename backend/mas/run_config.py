@@ -156,7 +156,6 @@ class ProjectInput(BaseModel):
     orchestration: str = Field(
         default="preplanned", pattern="^(preplanned|on_demand)$"
     )
-    on_demand_output: Literal["document", "code"] = "document"
     delivery_mode: Literal["auto", "required", "code"] = "auto"
     auto_correct_added_tests: bool = False
     delivery_entry: str = Field(default="", max_length=500)

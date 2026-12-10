@@ -880,6 +880,36 @@ summary {
   grid-template-columns: 1.35fr 1fr;
   gap: 18px;
 }
+.delegation-timeline ol {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  border-left: 2px solid #e5e8f5;
+}
+.delegation-timeline li {
+  position: relative;
+  display: grid;
+  gap: 5px;
+  padding: 0 0 16px 15px;
+  font-size: 12px;
+}
+.delegation-timeline li::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 4px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #8b77d8;
+}
+.delegation-timeline .delegate-event-completed::before { background: #49a57b; }
+.delegation-timeline .delegate-event-failed::before,
+.delegation-timeline .delegate-event-cancelled::before { background: #d36b72; }
+.delegation-timeline li strong { color: #44516b; font-size: 12px; }
+.delegation-timeline li span { color: #586782; }
+.delegation-timeline li small { color: #8995a9; font-size: 10px; }
+.delegation-timeline code { color: #8070bf; }
 .content-card {
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -1272,6 +1302,28 @@ summary {
   font-weight: 550;
   margin-bottom: 14px;
 }
+/* 节点实时活动：平台实际执行的模型调用、工具或测试命令，不是模型计划 */
+.stage-activity {
+  display: block;
+  margin: -8px 0 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #f2f4fd;
+  color: #5f6f9e;
+  font-size: 10px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stage-card.running .stage-activity {
+  background: #eef1ff;
+  color: #5566b8;
+}
+.stage-card.delegated.running .stage-activity {
+  background: #f1eefe;
+  color: #6f63b5;
+}
 .stage-card-bottom {
   display: flex;
   justify-content: space-between;
@@ -1418,6 +1470,114 @@ summary {
 .node-runtime h4 {
   margin-bottom: 10px;
   color: #65758f;
+}
+.node-activity {
+  margin-bottom: 16px;
+}
+.node-activity h4 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.activity-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #e9f8f0;
+  color: #2f9e6e;
+  font-size: 10px;
+  font-weight: 600;
+}
+.activity-live::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2f9e6e;
+  animation: activity-pulse 1.4s ease-in-out infinite;
+}
+.activity-count {
+  margin-left: auto;
+  color: #9aa7bd;
+  font-size: 10px;
+  font-weight: 500;
+}
+.node-activity-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0;
+  max-height: 280px;
+  overflow-y: auto;
+  background: #111726;
+  border-radius: 8px;
+  font-size: 11px;
+  scrollbar-width: thin;
+}
+.activity-entry {
+  display: flex;
+  gap: 8px;
+  padding: 4px 12px;
+  align-items: flex-start;
+  color: #c6d0e2;
+}
+.activity-entry time {
+  flex: 0 0 56px;
+  padding-top: 1px;
+  color: #63708a;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.activity-marker {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: #5b6b8c;
+}
+.activity-text {
+  min-width: 0;
+}
+.activity-text strong {
+  display: block;
+  color: #e6ecf7;
+  font-weight: 550;
+}
+.activity-text p {
+  margin: 1px 0 0;
+  color: #8f9cb3;
+  word-break: break-word;
+}
+.activity-entry.running .activity-marker {
+  background: #6f8cff;
+  box-shadow: 0 0 0 3px rgba(111, 140, 255, 0.18);
+  animation: activity-pulse 1.4s ease-in-out infinite;
+}
+.activity-entry.success .activity-marker {
+  background: #35b97f;
+}
+.activity-entry.failed .activity-marker {
+  background: #e35d6a;
+}
+.activity-entry.warn .activity-marker {
+  background: #e0a13b;
+}
+.activity-entry.delegation .activity-marker {
+  background: #8a7fd4;
+}
+.activity-entry.delegation .activity-text strong {
+  color: #c9c0ff;
+}
+@keyframes activity-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 .call-item {
   border: 1px solid var(--line);

@@ -2,6 +2,7 @@
 import { ref, onMounted } from "vue";
 import { api, post } from "../api";
 import { stageNames } from "../types";
+import { Trash2 } from "lucide-vue-next";
 const rolesByName: Record<string, string> = { ...stageNames, plan: "拓扑规划" };
 const emit = defineEmits<{ (e: "changed"): void }>();
 const items = ref<any[]>([]),
@@ -9,11 +10,33 @@ const items = ref<any[]>([]),
   content = ref(""),
   roles = ref<string[]>(["implementation"]),
   error = ref(""),
-  busy = ref(false);
+  busy = ref(false),
+  deleting = ref("");
 async function load() {
   items.value = await api("/skills");
 }
 onMounted(() => load().catch((e) => (error.value = e.message)));
+async function remove(s: any) {
+  if (s.builtin || deleting.value) return;
+  const accepted = window.confirm(
+    `删除自定义 Skill「${s.name}」？它将不再用于新运行；已存在运行的 Skill 快照会保留。`,
+  );
+  if (!accepted) return;
+  deleting.value = s.id;
+  error.value = "";
+  try {
+    await api(`/skills/${encodeURIComponent(s.id)}`, {
+      method: "DELETE",
+      body: JSON.stringify({ confirm: true, version: s.record_version }),
+    });
+    await load();
+    emit("changed");
+  } catch (e: any) {
+    error.value = e.message;
+  } finally {
+    deleting.value = "";
+  }
+}
 async function save() {
   busy.value = true;
   error.value = "";
@@ -50,6 +73,14 @@ async function save() {
         {{ s.roles.map((r: string) => r === "*" ? "所有节点" : rolesByName[r] || r).join("、") }}</small
       >
       <pre>{{ s.content }}</pre>
+      <button
+        v-if="!s.builtin"
+        class="danger-button"
+        :disabled="!!deleting"
+        @click="remove(s)"
+      >
+        <Trash2 :size="15" />{{ deleting === s.id ? "删除中…" : "删除 Skill" }}
+      </button>
     </details>
     <h3>新增自定义 Skill</h3>
     <label>名称<input v-model="name" /></label

@@ -21,7 +21,6 @@ export function projectDraft(providerId = ""): ProjectDraft {
     executor: "python",
     profile: "adaptive",
     orchestration: "preplanned",
-    on_demand_output: "document",
     delivery_mode: "auto",
     auto_correct_added_tests: false,
     delivery_entry: "",

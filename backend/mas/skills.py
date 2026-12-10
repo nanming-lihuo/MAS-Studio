@@ -1,7 +1,9 @@
 """Small, role-specific guidance. Immutable snapshots are attached to new runs."""
 
 import hashlib
+import json
 from .config import DomainError
+from .store import now
 
 DOCUMENT_VISUAL_SKILL = "builtin-document-visuals"
 
@@ -87,8 +89,9 @@ def catalog(store):
         for id, name, roles, content in BUILTINS
     ]
     items += [
-        {**r["data"], "id": r["id"], "builtin": False}
+        {**r["data"], "id": r["id"], "builtin": False, "record_version": r["version"]}
         for r in store.list("skill", limit=100)
+        if not r["data"].get("deleted")
     ]
     for item in items:
         item["version"] = hashlib.sha256(item["content"].encode()).hexdigest()[:12]
@@ -98,6 +101,60 @@ def catalog(store):
             )
             item["on_demand"] = True
     return items
+
+
+def delete_custom(store, id, version):
+    """Retire a custom skill without changing historical run snapshots."""
+    with store.connect(transaction=True) as db:
+        row = db.execute(
+            "SELECT * FROM objects WHERE id=? AND kind='skill'", (id,)
+        ).fetchone()
+        if not row:
+            raise DomainError("自定义 Skill 不存在", 404)
+        skill = store.decode(row)
+        if skill["data"].get("deleted"):
+            raise DomainError("自定义 Skill 已删除", 404)
+        if version != skill["version"]:
+            raise DomainError("Skill 已变化，请刷新后再删除", 409)
+        stamp = now()
+        data = {
+            "name": skill["data"].get("name", id),
+            "roles": skill["data"].get("roles", []),
+            "content": "",
+            "deleted": True,
+            "deleted_at": stamp,
+        }
+        db.execute(
+            "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
+            (json.dumps(data, ensure_ascii=False), stamp, id),
+        )
+        projects = db.execute(
+            "SELECT id,data FROM objects WHERE kind='project'"
+        ).fetchall()
+        for project in projects:
+            project_data = json.loads(project["data"])
+            selected = project_data.get("skill_ids", [])
+            if id not in selected:
+                continue
+            project_data["skill_ids"] = [skill_id for skill_id in selected if skill_id != id]
+            db.execute(
+                "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
+                (json.dumps(project_data, ensure_ascii=False), stamp, project["id"]),
+            )
+            graph_id = project_data.get("graph_id")
+            if graph_id:
+                graph_row = db.execute(
+                    "SELECT data FROM objects WHERE id=? AND kind='graph'", (graph_id,)
+                ).fetchone()
+                if graph_row:
+                    graph_data = json.loads(graph_row["data"])
+                    graph_data["approved"] = False
+                    graph_data["signature"] = ""
+                    db.execute(
+                        "UPDATE objects SET data=?,version=version+1,updated_at=? WHERE id=?",
+                        (json.dumps(graph_data, ensure_ascii=False), stamp, graph_id),
+                    )
+    return {"deleted": id}
 
 
 def snapshot(store, project):

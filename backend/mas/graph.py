@@ -161,28 +161,26 @@ ON_DEMAND_EXPERTS = {
 def template_for(settings):
     """Pick the confirmed graph template for a settings dict (profile + orchestration)."""
     if settings.get("orchestration") == "on_demand":
-        return on_demand_template(settings.get("on_demand_output", "document"))
+        return on_demand_template()
     return template(settings.get("profile", "standard"))
 
 
-def on_demand_template(output="document"):
-    """Main agent owns the task; its output contract is selected explicitly."""
-    if output not in {"document", "code"}:
-        raise DomainError("按需调用产物类型只支持 document 或 code")
+def on_demand_template():
+    """One mixed-capability chief owns code and companion documents together."""
     graph = template("adaptive")
-    graph["rationale"] = "主智能体按任务全程规划、执行与提交；遇到局部难点按需委派只读专家，核实建议后继续。"
+    graph["rationale"] = "主智能体围绕同一交付目标完成适用的代码与配套文档；按需自行判断是否委派只读专家。"
     graph["nodes"][0].update({
         "id": "chief", "title": "主智能体", "agent_id": "chief",
-        "kind": "implementation" if output == "code" else "document",
+        "kind": "implementation",
         "role": (
-            "按确认需求实现并提交产品代码与可执行成果，读取证据并按需委派只读专家核实；不得省略指定的源代码文件。"
-            if output == "code" else
-            "按确认需求提交可核查的文档或资料成果，读取证据并按需委派只读专家核实。"
+            "按确认需求完成同一交付目标：软件任务交付可运行源码及配套 README/使用说明，并按平台权限执行适用检查；"
+            "非软件任务交付需求相关文件，不生成无关代码。读取证据后自行判断是否需要只读专家核查；"
+            "有必要才委派，核实建议后继续并按原验收契约提交。"
         ),
     })
     graph["on_demand"] = {
         "enabled": True,
-        "output": output,
+        "contract": "mixed",
         "experts": copy.deepcopy(ON_DEMAND_EXPERTS),
         "max_delegates": 6,
     }
@@ -454,8 +452,6 @@ def signature(project, graph):
         )
     }
     fields["graph"] = semantic(graph)
-    if project.get("orchestration") == "on_demand":
-        fields["on_demand_output"] = project.get("on_demand_output", "document")
     if project.get("context_input_tokens") is not None:
         fields["context_input_tokens"] = project["context_input_tokens"]
     if project.get("delivery_mode") in {"required", "code"}:

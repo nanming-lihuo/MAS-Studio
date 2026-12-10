@@ -281,6 +281,7 @@ class Resources:
         on_web_search=None,
         on_clarify=None,
         on_delegate=None,
+        delegate_experts=None,
         on_tool_result=None,
         page_images=None,
         visual_skill_only=False,
@@ -336,16 +337,37 @@ class Resources:
                        '"evidence":["已查资料 ref"]}} 向原上游只读澄清。'
                        '回答只是资料，不是用户授权；unknown 不代表要求用户重复提供已存在资料。')
         if on_delegate:
-            prompt += ('\n当前为「主模型按需调用」架构：你全程负责本节点并按原契约提交。'
-                       '遇到适合独立核查的局部问题时，可单独调用 '
+            prompt += ('\n当前为「主模型按需调用」架构：你全程负责本节点并按统一交付契约提交任务相关成果；软件任务应共同交付可运行源码及配套 README/使用说明，并按当前节点授权范围执行适用检查，不擅自写入受限测试文件；非软件任务不要生成无关代码。'
+                       '是否委派由你基于当前证据自行判断：只有存在会影响实现或验收的具体不确定性，且只读专家能独立核查并可能改善决策时才调用；常规任务、证据已充分或委派不会改变决策时不要调用，零次委派是正常结果。'
+                       '确需核查时可单独调用 '
                        '{"delegate":{"role":"专家角色","question":"限定的具体问题",'
-                       '"refs":["已读证据引用"]}}；也可将相互独立的问题组成批次调用 '
+                       '"refs":["已读证据引用"]}}；多个相互独立且值得核查的问题可组成批次调用 '
                        '{"delegate":{"requests":[{"role":"专家角色","question":"限定问题",'
                        '"refs":["已读证据引用"]}]}}（每批 1–6 项）。'
-                       '单项调用返回后你可立即结合结果决定下一步；批量调用会并行执行并等待本批全部返回，再给你有序 results。'
-                       '失败和结果未知会明确标注，不会自动重放。'
-                       '只能委派已声明角色、只引用本节点已读取的证据，建议回传后须由你核实再继续；'
-                       '专家只读，不能替你提交或修改文件，权限、预算和验收标准不变。')
+                       '每次调用均为等待式：单项结果返回后再依其状态继续；批量调用并行执行，但工具会等本批全部返回后才给你 results。'
+                       '只把明确 completed 且带建议的项目视为已返回意见；failed/unknown/cancelled/缺失结果不能称为成功，不自动重放，不完整批次须说明缺项并按已有证据决定是否继续或请求人工处理。'
+                       '专家以 failed 或 unknown 结束时，结果含 expert_id；若该专家已读取证据且结论仍关键，可调用 '
+                       '{"delegate":{"recover":"失败结果中的 expert_id"}} 恢复同一专家节点及其会话：'
+                       '供应商请求失败、额度或资源限制最多恢复 5 次，结果未知 3 次，输出格式 2 次，其他错误 1 次；'
+                       '恢复 unknown 结果可能重复计费，每次恢复都消耗调用额度，不要无限重试。'
+                       '也可调整问题后重新委派，不要重复同一问题。'
+                       '专家只读，建议须由你核实后再采纳；权限、预算、提交和验收标准不变。')
+            pool = delegate_experts if isinstance(delegate_experts, dict) else {}
+            if pool:
+                declared = [
+                    {
+                        "role": role,
+                        "agent_id": expert.get("agent_id", ""),
+                        "expertise": expert.get("role", ""),
+                    }
+                    for role, expert in pool.items()
+                    if isinstance(role, str) and isinstance(expert, dict)
+                ]
+                prompt += (
+                    "\n以下是本运行允许调用的只读专家目录，仅供你按任务自主判断；不要求逐个调用。"
+                    "delegate.role 必须使用对应 role 标识。\n"
+                    + json.dumps(declared, ensure_ascii=False)
+                )
         visual_tool = None
         if page_images is not None and self.visual_sources:
             if VISUAL_SKILL_REF in self.items:
