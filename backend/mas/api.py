@@ -466,6 +466,13 @@ async def save_skill(body: dict):
     return store.create("skill", {"name": name, "content": content, "roles": roles})
 
 
+@app.delete("/api/skills/{id}")
+async def delete_skill(id: str, body: dict):
+    if body.get("confirm") is not True:
+        raise DomainError("请确认删除自定义 Skill")
+    return skills.delete_custom(store, id, body.get("version"))
+
+
 @app.post("/api/projects")
 async def create_project(body: ProjectInput):
     return create_project_record(body)
@@ -513,7 +520,7 @@ def create_project_record(body, *, repository=None):
     record = store.create("project", data, id=id)
     graph = store.create(
         "graph",
-        {"graph": on_demand_template(body.on_demand_output) if body.orchestration == "on_demand" else template(body.profile),
+        {"graph": on_demand_template() if body.orchestration == "on_demand" else template(body.profile),
          "approved": False, "signature": ""},
         project_id=id,
     )
@@ -524,9 +531,19 @@ def create_project_record(body, *, repository=None):
 async def project_detail(id: str):
     p = project(id)
     graph = graph_for(p)
-    graph["data"]["approved"] = graph["data"].get("approved", False) and graph[
-        "data"
-    ].get("signature") == signature(p["data"], graph["data"]["graph"])
+    legacy_on_demand = p["data"].get("orchestration") == "on_demand" and (
+        p["data"].get("on_demand_output") in {"code", "document"}
+        or graph["data"]["graph"].get("on_demand", {}).get("contract") != "mixed"
+        or len(graph["data"]["graph"].get("nodes", [])) != 1
+        or graph["data"]["graph"].get("nodes", [{}])[0].get("kind") != "implementation"
+    )
+    stored_approved = graph["data"].get("approved", False)
+    stored_signature = graph["data"].get("signature", "")
+    graph["data"]["approved"] = (
+        not legacy_on_demand
+        and stored_approved
+        and stored_signature == signature(p["data"], graph["data"]["graph"])
+    )
     f = workspaces.family(store, id)
     p["data"].update(
         status=telemetry.project_status(store, p),
@@ -535,6 +552,13 @@ async def project_detail(id: str):
     )
     run_page = store.page("run", project_id=id, limit=1000)
     runs = run_page["items"]
+    # 交付会更新工作区哈希，使确认签名与“当前工作区”不再相等；但该版本确实按已确认的执行版本跑过。
+    graph["data"]["executed"] = bool(
+        not legacy_on_demand
+        and stored_approved
+        and stored_signature
+        and any(r["data"].get("graph_signature") == stored_signature for r in runs)
+    )
     return {
         "project": p,
         "delivery_gap": delivery_gap(p["data"]),
@@ -632,22 +656,32 @@ async def update_project(id: str, body: ProjectInput):
         **p["data"],
         **body.model_dump(exclude={"version", "source_directory", "output_directory"}),
     }
+    legacy_output_contract = False
+    if body.orchestration == "on_demand":
+        current_graph = graph_for(p)["data"]["graph"]
+        legacy_output_contract = (
+            p["data"].get("on_demand_output") in {"code", "document"}
+            or current_graph.get("on_demand", {}).get("contract") != "mixed"
+            or len(current_graph.get("nodes", [])) != 1
+            or current_graph.get("nodes", [{}])[0].get("kind") != "implementation"
+        )
+    data.pop("on_demand_output", None)
     updated = store.update(id, data, body.version or p["version"])
-    update_output_contract = (
-        body.orchestration == "on_demand"
-        and body.on_demand_output != p["data"].get("on_demand_output", "document")
-    )
     if (body.orchestration != p["data"].get("orchestration", "preplanned")
-            or update_output_contract):
+            or legacy_output_contract):
         graph = graph_for(p)
         current = graph["data"]["graph"]
         if body.orchestration == "on_demand":
-            replacement = on_demand_template(body.on_demand_output)
+            replacement = on_demand_template()
             replacement.update({
                 key: copy.deepcopy(current[key])
                 for key in ("word_report", "historical_delivery", "loops")
                 if key in current
             })
+            old_node = current.get("nodes", [{}])[0]
+            for key in ("provider_id", "model", "reasoning_effort"):
+                if old_node.get(key):
+                    replacement["nodes"][0][key] = old_node[key]
             graph_data = replacement
         elif body.orchestration != p["data"].get("orchestration", "preplanned"):
             graph_data = template(body.profile)
@@ -742,6 +776,13 @@ async def validate_graph(id: str, body: dict):
 async def approve_graph(id: str, body: dict):
     require_idle(id)
     p = project(id)
+    if p["data"].get("orchestration") == "on_demand":
+        current = graph_for(p)["data"]["graph"]
+        if (p["data"].get("on_demand_output") in {"code", "document"}
+                or current.get("on_demand", {}).get("contract") != "mixed"
+                or len(current.get("nodes", [])) != 1
+                or current.get("nodes", [{}])[0].get("kind") != "implementation"):
+            raise DomainError("此项目仍使用旧的代码/文档单选契约；请保存项目设置迁移到统一混合交付后再确认拓扑", 409)
     old = graph_for(p)
     check = inspect(old["data"]["graph"], p["data"]["profile"])
     if not check["valid"]:
@@ -767,7 +808,7 @@ async def plan(id: str, body: dict):
     question = str(body.get("question", ""))[:4000]
     if data.get("orchestration") == "on_demand":
         # 按需调用拓扑由平台固定，领航不得重新设计或用户微调
-        fixed = on_demand_template(data.get("on_demand_output", "document"))
+        fixed = on_demand_template()
         check = inspect(fixed, data["profile"])
         summary = (
             "主模型按需调用采用平台固定拓扑：一个主智能体节点全程负责，"
@@ -918,6 +959,13 @@ async def start_run(id: str, body: RunInput):
         )
     d = p["data"]
     g = graph_for(p)["data"]
+    if d.get("orchestration") == "on_demand" and (
+        d.get("on_demand_output") in {"code", "document"}
+        or g["graph"].get("on_demand", {}).get("contract") != "mixed"
+        or len(g["graph"].get("nodes", [])) != 1
+        or g["graph"].get("nodes", [{}])[0].get("kind") != "implementation"
+    ):
+        raise DomainError("此项目仍使用旧的代码/文档单选契约；请保存项目设置迁移到统一混合交付并重新确认", 409)
     d = {**d, "workspace_hash": workspace_hash(root_for(p) / "workspace")}
     if not g.get("approved") or g.get("signature") != signature(d, g["graph"]):
         raise DomainError("需求、资料、预算或拓扑已变化，请重新确认执行版本", 409)
@@ -1019,6 +1067,8 @@ async def run_detail(id: str):
         "evidence": evidence,
         "delivery": delivery_state(p, run, evidence) if p else None,
         "timeline": store.recent_visible_events(id),
+        "node_activity": store.latest_node_activity(id),
+        "activity_feed": store.node_activity_feed(id),
         "calls": [run_call_summary(c) for c in store.list("call", parent_id=id, limit=300)],
         "artifacts": store.list("artifact", parent_id=id, limit=1000),
     }

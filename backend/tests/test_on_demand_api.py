@@ -12,11 +12,11 @@ def _graph_of(pid):
     return module.graph_for(p)["data"]["graph"]
 
 
-def test_create_project_on_demand_builds_main_agent_graph(client, monkeypatch):
+def test_create_project_on_demand_uses_unified_mixed_chief(client, monkeypatch):
     monkeypatch.setattr(module, "startup_worker", lambda: None)
     response = client.post("/api/projects", json={
-        "name": "按需调用项目",
-        "task": "按需求写一份带证据的报告",
+        "name": "按需混合交付项目",
+        "task": "创建代码与配套说明",
         "profile": "adaptive",
         "orchestration": "on_demand",
         "provider_id": "fixture",
@@ -24,68 +24,61 @@ def test_create_project_on_demand_builds_main_agent_graph(client, monkeypatch):
     })
     response.raise_for_status()
     pid = response.json()["id"]
-    assert module.store.get(pid)["data"]["orchestration"] == "on_demand"
+    project = module.store.get(pid)
     graph = _graph_of(pid)
-    assert graph["on_demand"]["enabled"] is True
-    assert [n["id"] for n in graph["nodes"]] == ["chief"]
-    assert graph["nodes"][0]["kind"] == "document"
-    assert validate(graph, "adaptive")
-
-
-def test_on_demand_code_contract_uses_implementation_node(client, monkeypatch):
-    monkeypatch.setattr(module, "startup_worker", lambda: None)
-    response = client.post("/api/projects", json={
-        "name": "按需代码产物",
-        "task": "创建一个 Python Hello World 程序",
-        "profile": "adaptive",
-        "orchestration": "on_demand",
-        "on_demand_output": "code",
-        "provider_id": "fixture",
-        "execution_mode": "trusted_local",
-    })
-    response.raise_for_status()
-    project = module.store.get(response.json()["id"])
-    graph = _graph_of(project["id"])
-
-    assert project["data"]["on_demand_output"] == "code"
-    assert graph["on_demand"]["output"] == "code"
+    assert "on_demand_output" not in project["data"]
+    assert graph["on_demand"]["contract"] == "mixed"
     assert graph["nodes"][0]["kind"] == "implementation"
+    assert "配套 README" in graph["nodes"][0]["role"]
     assert validate(graph, "adaptive")
 
 
-def test_changing_on_demand_output_rebuilds_graph_and_invalidates_approval(client, monkeypatch):
+def test_legacy_output_values_cannot_select_different_contract(client, monkeypatch):
     monkeypatch.setattr(module, "startup_worker", lambda: None)
-    response = client.post("/api/projects", json={
-        "name": "按需模式切换产物",
-        "task": "创建一份交付文档",
-        "profile": "adaptive",
-        "orchestration": "on_demand",
-        "on_demand_output": "document",
-        "provider_id": "fixture",
-        "execution_mode": "trusted_local",
-    }).raise_for_status().json()
-    pid = response["id"]
-    graph = module.graph_for(module.store.get(pid))
-    client.post(f"/api/projects/{pid}/graph/approve", json={"version": graph["version"]}).raise_for_status()
+    for legacy in ("code", "document"):
+        response = client.post("/api/projects", json={
+            "name": "兼容旧客户端 " + legacy,
+            "task": "创建代码和说明",
+            "profile": "adaptive",
+            "orchestration": "on_demand",
+            "on_demand_output": legacy,
+            "provider_id": "fixture",
+            "execution_mode": "trusted_local",
+        })
+        response.raise_for_status()
+        project = module.store.get(response.json()["id"])
+        assert "on_demand_output" not in project["data"]
+        assert _graph_of(project["id"])["nodes"][0]["kind"] == "implementation"
 
-    updated = client.put(f"/api/projects/{pid}", json={
-        "version": module.store.get(pid)["version"],
-        "name": "按需模式切换产物",
-        "task": "创建一份交付文档",
-        "standards": "",
-        "executor": "python",
-        "profile": "adaptive",
-        "orchestration": "on_demand",
-        "on_demand_output": "code",
-        "provider_id": "fixture",
-        "execution_mode": "trusted_local",
-        "budget": module.store.get(pid)["data"]["budget"],
+
+def test_legacy_on_demand_project_requires_save_and_reapproval(client, monkeypatch):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    pid = make_project(client)["id"]
+    current = module.store.get(pid)
+    graph_record = module.graph_for(current)
+    from mas.graph import on_demand_template
+    legacy_graph = on_demand_template()
+    legacy_graph["nodes"][0]["kind"] = "document"
+    legacy_graph["on_demand"].pop("contract", None)
+    legacy_graph["on_demand"]["output"] = "document"
+    module.store.patch(pid, {"orchestration": "on_demand", "on_demand_output": "document", "profile": "adaptive"})
+    module.store.patch(graph_record["id"], {
+        "graph": legacy_graph, "approved": True, "signature": "legacy-signature",
     })
-    updated.raise_for_status()
-    new_graph = module.graph_for(module.store.get(pid))
-    assert new_graph["data"]["graph"]["nodes"][0]["kind"] == "implementation"
-    assert new_graph["data"]["approved"] is False
-    assert new_graph["data"]["signature"] == ""
+    assert module.graph_for(module.store.get(pid))["data"]["approved"] is True
+    detail = client.get(f"/api/projects/{pid}").raise_for_status().json()
+    assert detail["graph"]["data"]["approved"] is False
+    blocked = client.post(f"/api/projects/{pid}/graph/approve", json={})
+    assert blocked.status_code == 409
+
+    updated = module.store.get(pid)
+    payload = {**updated["data"], "version": updated["version"]}
+    migration = client.put(f"/api/projects/{pid}", json=payload)
+    assert migration.status_code == 200, migration.json()
+    migrated = module.graph_for(module.store.get(pid))["data"]
+    assert migrated["graph"]["nodes"][0]["kind"] == "implementation"
+    assert migrated["graph"]["on_demand"]["contract"] == "mixed"
+    assert migrated["approved"] is False and migrated["signature"] == ""
 
 
 def test_on_demand_rejects_non_adaptive_project_profile(client):

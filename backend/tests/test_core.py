@@ -383,11 +383,15 @@ def test_repetitive_generation_gets_one_bounded_correction(store, tmp_path, repe
     runner = build_runner(store, tmp_path, RepetitionRunner)
     asyncio.run(runner.run_job())
     assert runner.attempts == 2
-    assert runner.data()['status'] == ('waiting_provider' if repeats_twice else 'failed')
+    assert runner.data()['status'] == ('waiting_provider' if repeats_twice else 'passed')
     implementation = runner.latest()['implementation']['data']
     if not repeats_twice:
-        assert '上次无效的工具请求未执行' in implementation['error']
-        assert not (runner.work / 'service.py').exists()
+        # The corrected attempt carried the files itself, so the persisted
+        # guard is satisfied by that self-contained re-issue.
+        assert implementation['status'] == 'completed'
+        assert '上次无效的工具请求未执行' not in (implementation.get('error') or '')
+        delivered = Path(runner.project['data']['root']) / 'workspace' / 'service.py'
+        assert delivered.read_text(encoding='utf-8') == 'def add(a,b): return a+b\n'
     # test_repeated_output_can_continue_after_valid_local_edits exercises the
     # successful correction with real draft.edit tool steps and a checked commit.
 

@@ -7,7 +7,7 @@ import pytest
 from mas.config import CallTokenBudgetExceeded, DomainError
 from mas import compaction
 from mas.decisions import answer
-from mas.engine import Runner, _parse_error_may_contain_edit
+from mas.engine import Runner, _legacy_guard_has_only_readonly_parse_failures, _parse_error_may_contain_edit
 from mas.node_session import NodeSession
 from mas.node_draft import NodeDraft
 from mas.providers import ModelOutputError, OutputLimitReached, ProviderFailure, Providers, RepeatedOutput, json_output
@@ -29,6 +29,146 @@ def test_explanatory_text_without_object_does_not_claim_edit(text):
     assert not _parse_error_may_contain_edit(text)
     with pytest.raises(ModelOutputError):
         json_output(text, strict_node_envelope=True)
+
+
+@pytest.mark.parametrize('suffix', [' trailing explanation', ' prin'])
+def test_readonly_json_with_plain_trailing_text_is_not_edit_ambiguous(suffix):
+    text = '{"search":{"query":"check"}}' + suffix
+    assert not _parse_error_may_contain_edit(text)
+    with pytest.raises(ModelOutputError):
+        json_output(text, strict_node_envelope=True)
+
+
+@pytest.mark.parametrize('suffix', [
+    ' {"draft":{"action":"edit"}}',
+    ' example {"draft":{"action":"edit"}}',
+    ' <tool_call>{"draft":{}}</tool_call>',
+])
+def test_readonly_json_with_trailing_tool_syntax_remains_ambiguous(suffix):
+    assert _parse_error_may_contain_edit('{"search":{"query":"check"}}' + suffix)
+
+
+def test_legacy_guard_recovery_requires_only_verified_readonly_parse_failures(tmp_path):
+    store = Store(tmp_path / "legacy-guard-recovery.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    session = NodeSession(store, record, runner.providers.secrets())
+    safe = store.create("call", {"output": '{"search":{"query":"helper"}} print',
+                                 "status": "completed", "node_id": record["id"]},
+                        project_id=runner.project["id"], parent_id=runner.id, id="call-safe")
+    session.append("assistant", "该响应无法解析", kind="invalid_response", call_id=safe["id"])
+    guard = {"revision": 1, "tool_steps": 0}
+    assert _legacy_guard_has_only_readonly_parse_failures(store, store.get(record["id"]), guard)
+
+    unsafe = store.create("call", {"output": '{"draft":{"action":"edit"}} trailing',
+                                   "status": "completed", "node_id": record["id"]},
+                          project_id=runner.project["id"], parent_id=runner.id, id="call-unsafe")
+    session.append("assistant", "另一个响应无法解析", kind="invalid_response", call_id=unsafe["id"])
+    assert not _legacy_guard_has_only_readonly_parse_failures(store, store.get(record["id"]), guard)
+
+
+def test_stage_clears_legacy_false_positive_guard_and_accepts_saved_checkpoint(tmp_path, monkeypatch):
+    store = Store(tmp_path / "stage-legacy-guard.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    session = NodeSession(store, store.get(record["id"]))
+    session.start("implementation test")
+    call = store.create(
+        "call", {"output": '{"search":{"query":"helper"}} print',
+                 "status": "completed", "node_id": record["id"]},
+        project_id=runner.project["id"], parent_id=runner.id, id="legacy-invalid-read",
+    )
+    session.append("assistant", "Invalid response retained", kind="invalid_response", call_id=call["id"])
+    store.patch(record["id"], {"interrupted_edit_guard": {"revision": 1, "tool_steps": 0}})
+
+    async def model(*args, **kwargs):
+        return {"files": {"service.py": "VALUE = 1\n"}, "summary": "saved draft"}
+
+    monkeypatch.setattr(runner, "model", model)
+    asyncio.run(runner.stage(store.get(record["id"])))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert state.get("interrupted_edit_guard") is None
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert any(event["type"] == "output.recovery_guard_cleared" for event in store.events(runner.id))
+
+
+def test_stage_preserves_legacy_guard_for_ambiguous_edit_response(tmp_path, monkeypatch):
+    store = Store(tmp_path / "stage-legacy-ambiguous-guard.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    NodeDraft(runner, record, Resources()).edit({"files": {"service.py": "VALUE = 1\n"}})
+    session = NodeSession(store, store.get(record["id"]))
+    session.start("implementation test")
+    call = store.create(
+        "call", {"output": '{"draft":{"action":"edit"}} trailing',
+                 "status": "completed", "node_id": record["id"]},
+        project_id=runner.project["id"], parent_id=runner.id, id="legacy-invalid-edit",
+    )
+    session.append("assistant", "Invalid response retained", kind="invalid_response", call_id=call["id"])
+    guard = {"revision": 1, "tool_steps": 0}
+    store.patch(record["id"], {"interrupted_edit_guard": guard})
+
+    async def model(*args, **kwargs):
+        return {"use_checkpoint": True, "files": {}, "summary": "saved draft"}
+
+    monkeypatch.setattr(runner, "model", model)
+    asyncio.run(runner.stage(store.get(record["id"])))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "failed"
+    assert state["interrupted_edit_guard"] == guard
+    assert "草稿未产生新修改" in state["error"]
+
+
+def test_empty_draft_ambiguity_does_not_block_direct_file_submission(tmp_path, monkeypatch):
+    store = Store(tmp_path / "empty-draft-ambiguity.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    replies = iter([
+        '{"draft":{"action":"edit","files":',
+        json.dumps({"files": {"service.py": "VALUE = 1\n"}, "summary": "complete"}),
+    ])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(replies), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(store.get(record["id"])))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert state.get("interrupted_edit_guard") is None
+    # Without saved work there is no guard; the direct submission is the
+    # re-issued request and passes the ordinary stage validation.
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_empty_draft_guard_blocks_checkpoint_without_new_files(tmp_path, monkeypatch):
+    store = Store(tmp_path / "empty-draft-guard.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    replies = iter([
+        '{"draft":{"action":"edit","files":',
+        json.dumps({"use_checkpoint": True, "files": {}, "summary": "done"}),
+    ])
+
+    async def generate(*args, **kwargs):
+        return {"text": next(replies), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(store.get(record["id"])))
+    state = store.get(record["id"])["data"]
+    # An ambiguous request may still hide an intended edit even when nothing
+    # is saved yet, so an empty checkpoint cannot claim completion.
+    assert state["status"] == "failed"
+    assert "没有已保存的草稿" in state["error"]
+    assert state["interrupted_edit_guard"] is not None
+    assert not (runner.work / "service.py").exists()
 
 
 @pytest.mark.parametrize("fix_escape", [True, False])

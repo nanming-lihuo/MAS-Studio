@@ -350,6 +350,45 @@ def test_document_revision_invalidates_confirmation_and_old_version_is_retained(
     )
 
 
+def test_delivered_workspace_keeps_confirmed_execution_visible(client, tmp_path):
+    p = client.post(
+        "/api/projects",
+        json={
+            "name": "Delivered confirmation",
+            "task": "Deliver a module",
+            "profile": "light",
+            "provider_id": "fixture",
+            "execution_mode": "trusted_local",
+            "output_directory": str(tmp_path / "delivered"),
+        },
+    ).raise_for_status().json()
+    detail = client.get(f"/api/projects/{p['id']}").raise_for_status().json()
+    g = detail["graph"]
+    client.post(
+        f"/api/projects/{p['id']}/graph/approve", json={"version": g["version"]}
+    ).raise_for_status()
+    confirmed = module.store.get(g["id"])
+    assert confirmed["data"]["approved"] and confirmed["data"]["signature"]
+    used_signature = confirmed["data"]["signature"]
+    module.store.create(
+        "run",
+        {"status": "passed", "graph_signature": used_signature},
+        project_id=p["id"],
+    )
+    before = module.store.get(p["id"])
+    delivered_hash = "d" * 64
+    module.store.patch(
+        p["id"], {"workspace_hash": delivered_hash, "current_version": delivered_hash}
+    )
+    after = module.store.get(p["id"])
+    assert module.signature(before["data"], g["data"]["graph"]) != module.signature(
+        after["data"], g["data"]["graph"]
+    )
+    detail = client.get(f"/api/projects/{p['id']}").raise_for_status().json()
+    assert detail["graph"]["data"]["approved"] is False
+    assert detail["graph"]["data"]["executed"] is True
+
+
 def test_provider_public_data_has_no_key(client):
     result = client.get("/api/providers").json()
     assert "fixture-key" not in str(result) and "dpapi:" not in str(result)
@@ -2113,6 +2152,48 @@ def test_model_presentation_and_node_accounting_distinguish_usage(client):
         shown["summary"] == "Ready"
         and shown["files"][0]["content"] == "# Requirements\n\nKeep this."
     )
+
+
+def test_custom_skill_can_be_deleted_without_changing_existing_snapshots(client):
+    project = make_project(client)
+    pid = project["id"]
+    skill = client.post(
+        "/api/skills",
+        json={"name": "Temporary review", "roles": ["review"], "content": "Check evidence."},
+    ).raise_for_status().json()
+    module.store.patch(pid, {"skill_ids": [skill["id"]]})
+    project = module.store.get(pid)
+    graph = module.store.get(project["data"]["graph_id"])
+    module.store.patch(graph["id"], {"approved": True, "signature": "old-signature"})
+    snapshot = [{"id": skill["id"], **skill["data"]}]
+    old_run = module.store.create("run", {"skill_snapshot": snapshot}, project_id=pid)
+
+    deleted = client.request(
+        "DELETE",
+        f"/api/skills/{skill['id']}",
+        json={"confirm": True, "version": skill["version"]},
+    )
+    assert deleted.status_code == 200
+    assert skill["id"] not in {item["id"] for item in client.get("/api/skills").json()}
+    assert module.store.get(pid)["data"]["skill_ids"] == []
+    updated_graph = module.store.get(graph["id"])["data"]
+    assert updated_graph["approved"] is False and updated_graph["signature"] == ""
+    assert module.store.get(old_run["id"])["data"]["skill_snapshot"] == snapshot
+
+
+def test_custom_skill_delete_requires_confirmation_and_current_version(client):
+    skill = client.post(
+        "/api/skills",
+        json={"name": "Temporary review", "roles": ["review"], "content": "Check evidence."},
+    ).raise_for_status().json()
+    missing_confirmation = client.request(
+        "DELETE", f"/api/skills/{skill['id']}", json={"version": skill["version"]}
+    )
+    stale_version = client.request(
+        "DELETE", f"/api/skills/{skill['id']}", json={"confirm": True, "version": -1}
+    )
+    assert missing_confirmation.status_code == 422
+    assert stale_version.status_code == 409
 
 
 def test_planning_repair_uses_project_history_and_only_applies_graph_patch(

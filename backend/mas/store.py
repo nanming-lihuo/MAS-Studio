@@ -24,6 +24,22 @@ def uid():
     return uuid.uuid4().hex[:16]
 
 
+# Events that describe actually executed work, not model plans or raw stream
+# deltas. Shared by the node-card latest marker and the live activity feed.
+ACTIVITY_EVENT_TYPES = (
+    "call.started", "call.completed", "call.failed",
+    "node.started", "node.completed", "node.failed", "node.interrupted",
+    "node.error", "node.tool_started", "node.tool_result", "node.resource_read",
+    "test.command_started", "test.submission_command_started",
+    "test.development_check", "test.submission_check",
+    "test.paired_retest_passed", "files.written",
+    "output.retry", "output.recovery_guard_cleared",
+    "orchestration.delegate_started", "orchestration.delegated",
+    "orchestration.delegate_failed", "orchestration.delegate_cancelled",
+    "orchestration.delegate_retry",
+)
+
+
 def budget_loop(db, run, run_id, node_id):
     seen = set()
     while node_id and node_id not in seen and len(seen) < 32:
@@ -274,14 +290,69 @@ class Store:
             ).fetchall()
         return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
 
+    def latest_node_activity(self, run_id, limit=600):
+        """Latest visible activity event per node, for live node cards.
+
+        Only platform-executed or explicit lifecycle events qualify; model
+        plans, raw deltas and test output never count as executed activity.
+        """
+        types = ACTIVITY_EVENT_TYPES
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM events WHERE run_id=? AND node_id IS NOT NULL "
+                "AND type IN (" + ",".join("?" for _ in types) + ") "
+                "ORDER BY seq DESC LIMIT ?",
+                (run_id, *types, limit),
+            ).fetchall()
+        latest = {}
+        for row in rows:
+            if row["node_id"] in latest:
+                continue
+            latest[row["node_id"]] = {
+                "type": row["type"], "at": row["at"],
+                "data": json.loads(row["data"]),
+            }
+        return latest
+
+    def node_activity_feed(self, run_id, limit=400):
+        """Recent executed-activity events (newest first) for the live log."""
+        types = ACTIVITY_EVENT_TYPES
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT seq,node_id,type,at,data FROM events WHERE run_id=? "
+                "AND node_id IS NOT NULL AND type IN ("
+                + ",".join("?" for _ in types) + ") "
+                "ORDER BY seq DESC LIMIT ?",
+                (run_id, *types, limit),
+            ).fetchall()
+        return [
+            {
+                "seq": row["seq"], "node_id": row["node_id"],
+                "type": row["type"], "at": row["at"],
+                "data": json.loads(row["data"]),
+            }
+            for row in rows
+        ]
+
     def recent_visible_events(self, run_id, limit=24):
-        """Fetch the visible timeline from the tail without decoding historic tool output."""
+        """Fetch the visible tail plus every compact delegation lifecycle event."""
         with self.connect() as db:
             rows = db.execute(
                 "SELECT * FROM events WHERE run_id=? AND type NOT IN ('test.output','call.delta') "
                 "ORDER BY seq DESC LIMIT ?", (run_id, limit),
             ).fetchall()
-        return [{**dict(r), "data": json.loads(r["data"])} for r in reversed(rows)]
+            delegation_rows = db.execute(
+                "SELECT * FROM events WHERE run_id=? AND type IN "
+                "('orchestration.delegate_started','orchestration.delegated',"
+                "'orchestration.delegate_failed','orchestration.delegate_cancelled') "
+                "ORDER BY seq", (run_id,),
+            ).fetchall()
+        by_seq = {row["seq"]: row for row in rows}
+        by_seq.update({row["seq"]: row for row in delegation_rows})
+        return [
+            {**dict(row), "data": json.loads(row["data"])}
+            for row in sorted(by_seq.values(), key=lambda item: item["seq"])
+        ]
 
     def enqueue(self, run_id):
         with self.connect() as db:

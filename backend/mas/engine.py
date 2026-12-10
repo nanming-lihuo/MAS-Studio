@@ -91,14 +91,67 @@ def _parse_error_may_contain_edit(text):
         value, end = json.JSONDecoder(object_pairs_hook=unique_object).raw_decode(clean)
     except (ValueError, RecursionError):
         return True
-    if not isinstance(value, dict) or not re.fullmatch(r"[\s}\]]+", clean[end:]):
+    if not isinstance(value, dict):
         return True
+    suffix = clean[end:]
     readonly = {"read", "search", "find", "view_pdf", "web_search"}
+    if not re.fullmatch(r"[\s}\]]+", suffix):
+        # The strict node parser still rejects the whole response, so none of
+        # this request is executed. But a complete, read-only JSON envelope
+        # followed only by plain prose cannot conceal an unexecuted edit tool;
+        # don't require an unrelated draft mutation when the model recovers.
+        if (set(value) & readonly and set(value) <= readonly | {"index_offset"}
+                and not re.search(r'[{}\[\]<>`]', suffix)):
+            return False
+        return True
     terminal = {"status", "summary", "files", "use_checkpoint", "handoff",
                 "required_unread", "decision_request", "questions"}
     keys = set(value)
     return not (bool(keys & readonly) and keys <= readonly | {"index_offset"}
                 or bool(keys & terminal) and keys <= terminal)
+
+
+def _legacy_guard_has_only_readonly_parse_failures(store, record, guard):
+    """Prove a legacy interruption guard came only from rejected read-only output."""
+    session_id = record["data"].get("session_id")
+    if not session_id:
+        return False
+    with store.connect() as db:
+        rows = db.execute(
+            "SELECT data FROM events WHERE run_id=? AND type='node.session_message' "
+            "AND json_extract(data,'$.session_id')=? ORDER BY seq",
+            (record["parent_id"], session_id),
+        ).fetchall()
+    messages = [json.loads(row["data"]) for row in rows]
+    invalid = [message for message in messages
+               if message.get("kind") == "invalid_response"]
+    # New guards name their cause and must never be migrated by this legacy
+    # repair (especially output-limit/repetition guards). Missing provenance
+    # or any failed supplier call also leaves the safety guard intact.
+    if "trigger_call_id" in guard:
+        return False
+    calls = store.list("call", parent_id=record["parent_id"], limit=10000)
+    owned_calls = {call["id"]: call for call in calls
+                   if call["data"].get("node_id") == record["id"]}
+    if not owned_calls or any(call["data"].get("status") != "completed"
+                              for call in owned_calls.values()):
+        return False
+    if not invalid or any(message.get("call_id") not in owned_calls for message in invalid):
+        return False
+    for message in invalid:
+        output = owned_calls[message["call_id"]]["data"].get("output", "")
+        # Require precisely the false-positive shape: an isolated read-only
+        # envelope plus plain trailing text, not merely a non-edit response.
+        try:
+            value, end = json.JSONDecoder().raw_decode(output.strip())
+        except (ValueError, RecursionError, AttributeError):
+            return False
+        if (not isinstance(value, dict) or not set(value)
+                or not set(value) <= {"read", "search", "find", "view_pdf", "web_search", "index_offset"}
+                or not output.strip()[end:].strip()
+                or _parse_error_may_contain_edit(output)):
+            return False
+    return True
 
 
 TERMINAL = {
@@ -494,6 +547,9 @@ class Runner:
                     task.cancel()
             if self.running:
                 await asyncio.gather(*self.running.values(), return_exceptions=True)
+            coordination.close_stale(
+                self, "运行已结束，未启动的只读专家节点不再执行"
+            )
             self.update(ended_at=now())
             self.report()
 
@@ -1162,7 +1218,12 @@ class Runner:
                 output_tokens = min(output_tokens or 8192, 8192)
             elif definition.get("fresh_rework_context"):
                 output_tokens = min(output_tokens or 32768, 32768)
-            if handoff_only or opinion_only:
+            if opinion_only:
+                # Reasoning models spend part of the output budget on hidden
+                # reasoning; a 2048 cap made experts fail while producing a
+                # valid summary. The summary itself is bounded at 2000 chars.
+                output_tokens = min(output_tokens or 4096, 8192)
+            if handoff_only:
                 output_tokens = min(output_tokens or 2048, 2048)
             output_reserve = output_tokens or default_output
             history = None
@@ -1874,6 +1935,10 @@ class Runner:
                 on_web_search=(lookup_public if web_permission != "deny" else None),
                 on_clarify=clarify_upstream if definition.get('depends_on') and not replan else None,
                 on_delegate=delegate_expert if on_demand else None,
+                delegate_experts=(
+                    (data["graph"].get("on_demand") or {}).get("experts", {})
+                    if on_demand else None
+                ),
             )
         if "summary" not in value and isinstance(value.get("files"), dict) and handoff_text(value.get("handoff"), 2000):
             value["summary"] = value["handoff"]
@@ -2427,6 +2492,18 @@ class Runner:
     async def stage(self, record, retest=False):
         definition = record["data"]["definition"]
         kind = definition["kind"]
+        saved = self.store.get(record["id"])
+        guard = saved["data"].get("interrupted_edit_guard")
+        if guard and _legacy_guard_has_only_readonly_parse_failures(self.store, saved, guard):
+            # Old guards verified to come only from rejected read-only output
+            # are false positives and would otherwise block a valid resume.
+            self.store.patch(record["id"], {"interrupted_edit_guard": None})
+            self.event(
+                "output.recovery_guard_cleared",
+                "已核实恢复保护未保护任何已保存草稿，清除误设的草稿变更保护",
+                record["id"],
+            )
+            record = self.store.get(record["id"])
         resolved = []
         if self.data().get("graph", {}).get("loops"):
             index = DependencyIndex(self.records(), self.data()["graph"])
@@ -2543,24 +2620,51 @@ class Runner:
                                 + redact(str(value.get("summary", "")), self.providers.secrets())[:1200]
                             )
                         if interrupted_edit_guard is not None:
+                            # A guard protects saved draft state from a checkpoint
+                            # that might omit an unexecuted edit. The model can
+                            # re-issue it either with a later successful draft
+                            # edit or with a self-contained submission carrying
+                            # new files; both then pass normal stage validation.
                             steps = self.store.get(record["id"])["data"].get("tool_steps", [])
                             later_steps = steps[interrupted_edit_guard["tool_steps"]:]
                             saved_draft = NodeDraft(self, record, Resources())
                             saved_revision = saved_draft.status()["revision"]
                             baseline_hash = interrupted_edit_guard.get("files_hash")
                             saved_hash = digest(json.dumps(saved_draft.files, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-                            if saved_revision <= interrupted_edit_guard["revision"] or not any(
-                                step.get("status") == "succeeded"
-                                and "draft:edit" in step.get("effects", [])
-                                for step in later_steps
-                            ) or not isinstance(baseline_hash, str) or saved_hash == baseline_hash or (
-                                not isinstance(value.get("files"), dict)
-                                or any(value["files"].get(path) != content for path, content in saved_draft.files.items())
-                            ):
+                            submitted_files = value.get("files")
+                            submitted_hash = (
+                                digest(json.dumps(submitted_files, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+                                if isinstance(submitted_files, dict) else None
+                            )
+                            preserves_draft = (
+                                isinstance(submitted_files, dict)
+                                and all(submitted_files.get(path) == content
+                                        for path, content in saved_draft.files.items())
+                            )
+                            draft_edited = (
+                                saved_revision > interrupted_edit_guard["revision"]
+                                and any(
+                                    step.get("status") == "succeeded"
+                                    and "draft:edit" in step.get("effects", [])
+                                    for step in later_steps
+                                )
+                                and isinstance(baseline_hash, str)
+                                and saved_hash != baseline_hash
+                                and preserves_draft
+                            )
+                            resubmitted = (
+                                isinstance(baseline_hash, str)
+                                and preserves_draft
+                                and submitted_hash is not None
+                                and submitted_hash != baseline_hash
+                            )
+                            if not (draft_edited or resubmitted):
                                 raise NodeIncomplete(
                                     "上次无效的工具请求未执行，草稿未产生新修改。"
                                     "请检查原调用和草稿，再恢复同一节点。"
                                 )
+                            self.store.patch(record["id"], {"interrupted_edit_guard": None})
+                            interrupted_edit_guard = None
                         deletions = self.stage_deletions(
                             definition, record["data"]["round"], value
                         )
@@ -2688,10 +2792,18 @@ class Runner:
                         )
                         if ambiguous and kind == "implementation" and definition.get("mode", "single") == "single":
                             baseline_draft = NodeDraft(self, record, Resources())
+                            # Even an empty baseline may hide an intended edit,
+                            # so the guard is always recorded. A later re-issue
+                            # must then carry new files or a real draft edit.
                             interrupted_edit_guard = {
                                 "revision": baseline_draft.status()["revision"],
                                 "files_hash": digest(json.dumps(baseline_draft.files, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
                                 "tool_steps": len(self.store.get(record["id"])["data"].get("tool_steps", [])),
+                                "trigger_call_id": (
+                                    self.store.get(record["id"])["data"].get("calls", [])[-1]
+                                    if self.store.get(record["id"])["data"].get("calls")
+                                    else None
+                                ),
                             }
                             self.store.patch(record["id"], {
                                 "interrupted_edit_guard": interrupted_edit_guard,

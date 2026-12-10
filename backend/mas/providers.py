@@ -1,6 +1,7 @@
 """Server-side provider registry and protocol-correct visible streaming adapters."""
 
 import asyncio
+import html
 import json
 import math
 import re
@@ -861,6 +862,11 @@ class Providers:
             }
             if unbilled:
                 patch["reservation_released"] = reservation
+                # A supplier 4xx rejection processed no output and reported no
+                # usage: the zero usage is known, not unknown. Telemetry must
+                # not label such calls "用量未确认".
+                patch["usage_known"] = True
+                patch["usage"] = {}
             self.store.patch(call_id, patch)
             if unbilled:
                 self.store.settle_tokens(run_id, reservation, 0, node_id=node_id)
@@ -921,6 +927,84 @@ def recover_chat_answer(text, start):
         return None
 
 
+_XML_TOOL_CALL = re.compile(
+    r"<\s*tool_call\s*>(.*?)<\s*/\s*tool_call\s*>", re.IGNORECASE | re.DOTALL
+)
+_XML_PARAM = re.compile(
+    r"<\s*param_key\s*>(.*?)<\s*/\s*param_key\s*>\s*"
+    r"<\s*param_value\s*>(.*?)<\s*/\s*param_value\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_XML_READONLY = {"read", "find", "search", "view_pdf", "web_search", "job_log"}
+
+
+def _xml_value(raw):
+    text = html.unescape(raw.strip())
+    if text in {"true", "false"}:
+        return text == "true"
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    if text.startswith(("{", "[")):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    return text
+
+
+def xml_tool_request(text):
+    """Translate a pure XML tool-call dialect into the platform's JSON request.
+
+    Some gateways print ``<tool_call>read<param_key>ref</param_key>
+    <param_value>…</param_value></tool_call>`` instead of JSON. Only read-only
+    tools are converted, only when the whole response is such blocks; prose,
+    write tools or malformed blocks stay untouched so strict parsing still
+    fails closed. The untouched gateway output remains in the call record.
+    """
+    if not isinstance(text, str) or not re.match(
+        r"\s*<\s*tool_call\b", text, re.IGNORECASE
+    ):
+        return None
+    blocks = _XML_TOOL_CALL.findall(text)
+    if not blocks or _XML_TOOL_CALL.sub("", text).strip():
+        return None
+    grouped = {}
+    for block in blocks:
+        block = block.strip()
+        name = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", block)
+        if not name:
+            return None
+        operation = name.group(1).lower()
+        if operation not in _XML_READONLY:
+            return None
+        rest = block[name.end():]
+        remaining = rest
+        params = {}
+        for match in _XML_PARAM.finditer(rest):
+            key = match.group(1).strip()
+            if not key or key in params:
+                return None
+            params[key] = _xml_value(match.group(2))
+            remaining = remaining.replace(match.group(0), "", 1)
+        if not params or remaining.strip():
+            return None
+        grouped.setdefault(operation, []).append(params)
+    result = {}
+    for operation, items in grouped.items():
+        if operation == "read":
+            if not all(
+                isinstance(item.get("ref"), str) and item["ref"].strip()
+                for item in items
+            ):
+                return None
+            result["read"] = items
+        else:
+            if len(items) != 1:
+                return None
+            result[operation] = items[0]
+    return json.dumps(result, ensure_ascii=False)
+
+
 def normalize_model_envelope(text):
     """Drop provider reasoning wrappers that the platform never executes.
 
@@ -930,10 +1014,16 @@ def normalize_model_envelope(text):
     standalone JSON object is normalised; prose-wrapped, truncated or multiple
     payloads keep the original text so strict parsing still rejects them. The
     raw output remains in the call record for audit.
+
+    A pure read-only XML tool-call dialect is translated to the equivalent
+    JSON request before parsing; write operations are never translated.
     """
     if not isinstance(text, str):
         return text
     source = text.strip()
+    translated = xml_tool_request(source)
+    if translated is not None:
+        return translated
     candidates = []
     if "</think>" in source:
         candidates.append(source.rsplit("</think>", 1)[1].strip())
@@ -941,6 +1031,9 @@ def normalize_model_envelope(text):
     if opener:
         candidates.append(source[opener.end():].strip())
     for candidate in candidates:
+        translated = xml_tool_request(candidate)
+        if translated is not None:
+            return translated
         try:
             value, end = json.JSONDecoder().raw_decode(candidate)
         except (ValueError, RecursionError):

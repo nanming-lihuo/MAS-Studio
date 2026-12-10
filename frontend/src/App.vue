@@ -98,6 +98,8 @@ import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
 import { executionRoundByNode, latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import { selectedRuntimeNode } from "./delegationViews";
+import { delegationTimeline as buildDelegationTimeline } from "./delegationTimeline";
+import { describeActivity } from "./activity";
 import type {
   ReplyAttachment,
   DeliveryCheck,
@@ -108,6 +110,7 @@ import type {
   Graph,
   Stage,
   RunDetail,
+  ActivityEvent,
   FileEntry,
 } from "./types";
 import { marked } from "marked";
@@ -159,6 +162,13 @@ function duration(value: any) {
 }
 function timeLabel(value: any) {
   return value ? new Date(value).toLocaleString() : "尚无记录";
+}
+function clockLabel(value: any) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? ""
+    : date.toLocaleTimeString("zh-CN", { hour12: false });
 }
 function tokenLabel(metrics: any) {
   if (!metrics.calls) return "尚无模型调用";
@@ -360,6 +370,30 @@ const nodeCalls = computed(() => {
   ]);
   return run.value?.calls.filter((c) => ids.has(c.data.node_id)) || [];
 });
+const nodeActivity = computed(() => {
+  const ids = new Set(
+    [stageRun.value?.id, ...nodeMembers.value.map((n) => n.id)].filter(Boolean),
+  );
+  const feed: ActivityEvent[] = run.value?.activity_feed || [];
+  return feed
+    .filter((item) => ids.has(item.node_id))
+    .slice(0, 40)
+    .reverse()
+    .map((item) => ({ ...item, ...describeActivity(item) }));
+});
+const activityList = ref<HTMLElement | null>(null);
+watch(
+  () => nodeActivity.value.at(-1)?.seq,
+  async () => {
+    await nextTick();
+    const element = activityList.value;
+    if (
+      element &&
+      element.scrollHeight - element.scrollTop - element.clientHeight < 80
+    )
+      element.scrollTop = element.scrollHeight;
+  },
+);
 const completed = computed(
   () =>
     run.value?.nodes.filter(
@@ -808,6 +842,7 @@ function newProject() {
   modal.value = "project";
   const cached = readDraft("new-project");
   creationDraft.value = cached || projectDraft(boot.value.default_provider);
+  delete (creationDraft.value as any).on_demand_output;
 }
 async function create() {
   await task("创建项目", async () => {
@@ -830,6 +865,7 @@ function loadBrief(target: ProjectDetail["project"], restore = true) {
   const matching = scoped ?? legacy;
   draft.value = matching?.version === target.version
     ? matching : { ...clone(target.data), version: target.version };
+  delete (draft.value as any).on_demand_output;
   draft.value.delivery_mode ??= "auto";
   draft.value.auto_correct_added_tests ??= false;
 }
@@ -2307,12 +2343,41 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 </article>
               </div>
               <div class="overview-columns">
+                <section
+                  class="content-card delegation-timeline"
+                  v-if="buildDelegationTimeline(run?.timeline || [], run?.nodes || []).length"
+                >
+                  <h3>动态智能体调用时间线</h3>
+                  <p class="field-hint">
+                    显示每次只读专家调用的开始与终态时间；相同批次标记可识别并行调用。时间按本机时区显示。
+                  </p>
+                  <ol>
+                    <li
+                      v-for="event in buildDelegationTimeline(run?.timeline || [], run?.nodes || [])"
+                      :key="event.seq"
+                      :class="'delegate-event-' + event.action"
+                    >
+                      <strong>{{ timeLabel(event.at) }} · {{ event.label }}</strong>
+                      <span>{{ event.role }} <code>({{ event.agentId }})</code></span>
+                      <small>专家节点 {{ event.expertId }} · 主节点
+                        {{ (run?.nodes || []).find((n) => n.id === event.ownerId)?.data.definition?.title || event.ownerId }}
+                      </small>
+                      <small v-if="event.batchSize && event.batchSize > 1">
+                        并行批次 {{ event.batchId?.slice(0, 6) }} · {{ event.batchIndex }}/{{ event.batchSize }}
+                      </small>
+                    </li>
+                  </ol>
+                </section>
                 <section class="content-card" v-if="run?.timeline?.length">
                   <h3>执行时间线</h3>
                   <details
                     v-for="e in run.timeline
                       .filter(
-                        (e) => !['test.output', 'call.delta'].includes(e.type),
+                        (e) => ![
+                          'test.output', 'call.delta',
+                          'orchestration.delegate_started', 'orchestration.delegated',
+                          'orchestration.delegate_failed', 'orchestration.delegate_cancelled',
+                        ].includes(e.type),
                       )
                       .slice(-24)
                       .reverse()"
@@ -2543,12 +2608,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   <option value="preplanned">预编排 · 领航规划、用户确认后按依赖调度</option>
                   <option value="on_demand">主模型按需调用 · 主智能体全程，遇到难点委派只读专家（仅按任务规划）</option>
                 </select></label>
-                <p class="field-hint">切换协作架构会重建拓扑并需重新确认；不改变权限、预算与独立验收门禁。按需调用目前没有与预编排的对照数据，不宣称更优。</p>
-                <label v-if="draft.orchestration === 'on_demand'">按需调用主节点的产物类型<select v-model="draft.on_demand_output" :disabled="editLocked">
-                  <option value="document">文档/报告 · 可写 docs 与 assets 产物</option>
-                  <option value="code">代码/程序 · 可写并提交 Python 等源文件</option>
-                </select></label>
-                <p v-if="draft.orchestration === 'on_demand'" class="field-hint">此项决定主节点的写入能力；不会根据 Python 执行器默认值自动猜测。切换后拓扑会重建并需重新确认。</p>
+                <p class="field-hint">代码与配套文档按任务作为同一交付目标，不是互斥模式。预编排由确认拓扑分工；按需由主节点统一负责并自行决定是否需要只读专家。切换架构会重建拓扑并需重新确认；权限、预算与适用的独立验收门禁不变。</p>
                 <label>交付验收方式<select v-model="draft.delivery_mode" :disabled="editLocked">
                   <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
                 </select></label>
@@ -2844,12 +2904,16 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   <span
                     class="approval-state"
                     :class="{
-                      approved: detail?.graph.data.approved && !graphDirty,
+                      approved:
+                        (detail?.graph.data.approved ||
+                          detail?.graph.data.executed) &&
+                        !graphDirty,
                     }"
                     >{{
                       graphDirty
                         ? "有未保存修改"
-                        : detail?.graph.data.approved
+                        : detail?.graph.data.approved ||
+                            detail?.graph.data.executed
                           ? "执行版本已确认"
                           : "待确认"
                     }}</span><button
@@ -2902,6 +2966,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 "
                 :graph="canvasGraph"
                 :runtime="runtimeMode ? run?.nodes : undefined"
+                :activity="runtimeMode ? run?.node_activity : undefined"
                 :caption="
                   runtimeMode && visibleRunRound > 1
                     ? '第 ' + visibleRunRound + ' 轮修复流程'
@@ -3158,6 +3223,34 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   </p></template
                 >
                 <div v-if="stageRun" class="node-runtime">
+                  <section v-if="nodeActivity.length" class="node-activity">
+                    <h4>
+                      实时活动
+                      <span
+                        v-if="stageStatus === 'running'"
+                        class="activity-live"
+                        >实时</span
+                      >
+                      <span class="activity-count"
+                        >{{ nodeActivity.length }} 条</span
+                      >
+                    </h4>
+                    <ol ref="activityList" class="node-activity-list">
+                      <li
+                        v-for="item in nodeActivity"
+                        :key="item.seq"
+                        class="activity-entry"
+                        :class="item.tone"
+                      >
+                        <time>{{ clockLabel(item.at) }}</time>
+                        <span class="activity-marker"></span>
+                        <div class="activity-text">
+                          <strong>{{ item.title }}</strong>
+                          <p v-if="item.detail">{{ item.detail }}</p>
+                        </div>
+                      </li>
+                    </ol>
+                  </section>
                   <section
                     v-if="stageRun.data.telemetry"
                     class="node-telemetry"
@@ -3692,12 +3785,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
             <option value="preplanned">预编排 · 领航规划后按依赖调度</option>
             <option value="on_demand">主模型按需调用 · 主智能体全程，按需委派只读专家（仅按任务规划）</option>
           </select></label>
-          <p class="field-hint">按需调用目前无与预编排的对照数据，不宣称更优；权限、预算和独立验收门禁不变。</p>
-          <label v-if="creationDraft.orchestration === 'on_demand'">按需调用主节点的产物类型<select v-model="creationDraft.on_demand_output">
-            <option value="document">文档/报告 · 可写 docs 与 assets 产物</option>
-            <option value="code">代码/程序 · 可写并提交 Python 等源文件</option>
-          </select></label>
-          <p v-if="creationDraft.orchestration === 'on_demand'" class="field-hint">此项决定主节点的写入能力；不会根据 Python 执行器默认值自动猜测。切换后拓扑会重建并需重新确认。</p>
+          <p class="field-hint">代码与配套文档按任务作为一个交付目标，不再选择互斥的产物模式。预编排按已确认的节点依赖组织责任；按需主节点统一负责并自行判断是否需要只读专家。两种架构都保留权限、预算和适用的独立验收门禁。</p>
           <label>交付验收方式<select v-model="creationDraft.delivery_mode">
             <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
           </select></label>

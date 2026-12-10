@@ -33,6 +33,15 @@ def instruction_for_node(data, record):
     return instruction
 
 
+def _expert_node(state):
+    """Read-only expert nodes are run inside a delegate call, not scheduled."""
+    return bool(
+        state.get("delegated_by")
+        or state.get("coordination_source")
+        or str(state.get("stage_id", "")).startswith(("delegate_", "consult_"))
+    )
+
+
 def resume_run(store, original, updates, instruction, retry_steps, *, retry_only=False,
                scope_instruction=False, retry_artifact_review=None):
     run_id = original['id']
@@ -97,6 +106,7 @@ def resume_run(store, original, updates, instruction, retry_steps, *, retry_only
                 node['id'] for node in nodes
                 if requeue and (node is review or node['data'].get('status') in RETRYABLE)
                 and not node['data'].get('member_of')
+                and not _expert_node(node['data'])
             ]
             if not recipients:
                 raise DomainError('没有可接收追加指令的中断节点', 409)
@@ -115,7 +125,7 @@ def resume_run(store, original, updates, instruction, retry_steps, *, retry_only
                 db.execute('INSERT INTO events(run_id,node_id,type,at,data) VALUES(?,?,?,?,?)',
                            (run_id, node['id'], 'node.tool_retry_authorized', at,
                             json.dumps({'message': '用户核查后允许重试工具', 'id': step['id']}, ensure_ascii=False)))
-            if requeue and (node is review or state.get('status') in RETRYABLE):
+            if requeue and (node is review or state.get('status') in RETRYABLE) and not _expert_node(state):
                 state.update(status='pending', interrupt_requested=False, error='')
                 changed = True
             if changed:

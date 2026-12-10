@@ -76,7 +76,6 @@ export interface Project {
   executor: string;
   profile: string;
   orchestration?: "preplanned" | "on_demand";
-  on_demand_output?: "document" | "code";
   delivery_mode?: "auto" | "required" | "code";
   auto_correct_added_tests?: boolean;
   delivery_entry?: string;
@@ -174,13 +173,26 @@ export interface ProjectDetail {
     }[];
   };
   project: RecordData<Project>;
-  graph: RecordData<{ graph: Graph; approved: boolean; signature: string }>;
+  graph: RecordData<{
+    graph: Graph;
+    approved: boolean;
+    executed?: boolean;
+    signature: string;
+  }>;
   documents: RecordData[];
   runs: RecordData[];
   runs_page?: { has_more: boolean; next_cursor: string | null; limit: number };
   archived_runs?: Pick<RecordData, "id" | "created_at" | "data">[];
   versions: RecordData[];
 }
+export interface ActivityEvent {
+  seq: number;
+  node_id: string;
+  type: string;
+  at: string;
+  data: any;
+}
+
 export interface RunDetail {
   delivery?: {
     required: boolean;
@@ -202,6 +214,9 @@ export interface RunDetail {
   has_acceptance_entry?: boolean;
   telemetry?: any;
   timeline?: any[];
+  node_activity?: Record<string, { type: string; at: string; data: any }>;
+  activity_feed?: ActivityEvent[];
+
   run: RecordData;
   nodes: RecordData[];
   calls: RecordData[];

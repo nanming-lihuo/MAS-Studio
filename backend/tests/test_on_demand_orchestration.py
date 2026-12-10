@@ -70,6 +70,15 @@ def test_delegate_creates_readonly_expert_and_returns_advice(tmp_path, monkeypat
     decisions = runner.store.get(chief["id"])["data"]["coordination_decisions"]
     assert result["fingerprint"] in decisions
     assert decisions[result["fingerprint"]]["trigger"] == coordination.ON_DEMAND_DELEGATE
+    _assert_event(runner, "orchestration.delegate_started")
+    started, finished = [
+        event for event in runner.store.events(runner.id)
+        if event["type"] in {"orchestration.delegate_started", "orchestration.delegated"}
+    ]
+    assert started["data"]["expert_id"] == finished["data"]["expert_id"] == result["expert_id"]
+    assert started["data"]["expert_role"] == finished["data"]["expert_role"] == "evidence_expert"
+    assert started["data"]["expert_agent_id"] == "evidence_consultant"
+    assert started["seq"] < finished["seq"] and started["at"] <= finished["at"]
     _assert_event(runner, "orchestration.delegated")
 
 
@@ -157,6 +166,12 @@ def test_parallel_delegates_run_concurrently_and_join_all_results(tmp_path, monk
                     if node["data"].get("delegated_by") == chief["id"]]
     assert len(expert_nodes) == 3
     assert all(node["data"]["status"] == "completed" for node in expert_nodes)
+    starts = [event for event in runner.store.events(runner.id)
+              if event["type"] == "orchestration.delegate_started"]
+    assert len(starts) == 3
+    assert len({event["data"]["batch_id"] for event in starts}) == 1
+    assert sorted(event["data"]["batch_index"] for event in starts) == [1, 2, 3]
+    assert all(event["data"]["batch_size"] == 3 for event in starts)
 
 
 def test_parallel_delegate_unknown_failure_is_returned_not_replayed(tmp_path, monkeypatch):
@@ -327,6 +342,29 @@ def test_main_tool_loop_joins_real_delegate_results_before_next_model_step(
         assert "建议来自" in requests[1]
 
 
+def test_main_agent_can_finish_without_delegating_and_prompt_defines_mixed_contract(tmp_path):
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    resources = runner.resources(chief, runner.data())
+    prompts = []
+
+    async def model_call(prompt):
+        prompts.append(prompt)
+        return {"summary": "现有证据足够，无需委派；完成代码与配套说明。"}
+
+    result = asyncio.run(resources.complete(
+        model_call, "main agent", lambda *_: None,
+        on_delegate=lambda _: pytest.fail("不应自动触发委派"),
+        delegate_experts=runner.data()["graph"]["on_demand"]["experts"],
+        rounds=2, read_rounds=2, include_index=False,
+    ))
+
+    assert '{"delegate":' in prompts[0]
+    assert '{"requests":[' in prompts[0] or '{"requests": [' in prompts[0]
+    assert "evidence_expert" in prompts[0] and "format_expert" in prompts[0]
+    assert result["summary"].startswith("现有证据足够")
+    assert not [node for node in runner.records() if node["data"].get("delegated_by")]
+
+
 def test_delegate_dedups_same_evidence_and_question(tmp_path, monkeypatch):
     runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
     calls = []
@@ -341,6 +379,162 @@ def test_delegate_dedups_same_evidence_and_question(tmp_path, monkeypatch):
     assert len(calls) == 1
     experts = [n for n in runner.records() if str(n["data"].get("stage_id", "")).startswith("delegate_")]
     assert len(experts) == 1
+
+
+def test_delegate_repairs_format_error_inside_same_expert_node(tmp_path, monkeypatch):
+    from mas.providers import ModelOutputError
+
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    calls = []
+
+    async def model(record, system, prompt, **kwargs):
+        calls.append(record["id"])
+        if len(calls) == 1:
+            raise ModelOutputError("模型输出不是单个 JSON 对象")
+        assert "上次输出未能通过平台解析" in prompt
+        return {"summary": "修正后的结论"}
+
+    monkeypatch.setattr(runner, "model", model)
+    result = asyncio.run(coordination.delegate(runner, chief, _request()))
+
+    assert result["summary"] == "修正后的结论"
+    # The corrective request reuses the same expert node (and its session),
+    # so the expert keeps the context it already built.
+    assert len(calls) == 2 and len(set(calls)) == 1
+    experts = [n for n in runner.records() if str(n["data"].get("stage_id", "")).startswith("delegate_")]
+    assert len(experts) == 1
+    assert experts[0]["data"]["status"] == "completed"
+    retries = [e for e in runner.store.events(runner.id)
+               if e["type"] == "orchestration.delegate_retry"]
+    assert len(retries) == 1
+    assert retries[0]["data"]["status"] == "retrying"
+    assert retries[0]["data"]["expert_id"] == experts[0]["id"]
+
+
+def test_delegate_passes_prior_conclusion_of_same_expert_as_context(tmp_path, monkeypatch):
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    prompts = []
+
+    async def model(record, system, prompt, **kwargs):
+        prompts.append(prompt)
+        return {"summary": "首轮结论：证据充分" if len(prompts) == 1 else "第二轮结论"}
+
+    monkeypatch.setattr(runner, "model", model)
+    asyncio.run(coordination.delegate(runner, chief, _request(question="第一问？")))
+    asyncio.run(coordination.delegate(runner, chief, _request(question="第二问？")))
+
+    assert len(prompts) == 2
+    assert "第二问？" in prompts[1]
+    # Earlier conclusions of the same expert travel as re-verifiable context.
+    assert "首轮结论：证据充分" in prompts[1]
+    assert "第一问？" not in prompts[1]
+
+
+def test_delegate_recovers_same_failed_expert_node_and_session(tmp_path, monkeypatch):
+    from mas.providers import ProviderFailure
+
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    seen = []
+
+    async def model(record, system, prompt, **kwargs):
+        seen.append((record["id"], prompt))
+        if len(seen) == 1:
+            raise ProviderFailure("模型服务 HTTP 400", 400)
+        return {"summary": "恢复后的结论"}
+
+    monkeypatch.setattr(runner, "model", model)
+    failed = asyncio.run(coordination.delegate(runner, chief, _request()))
+    assert failed["status"] == "failed"
+    assert failed["recoverable"] is True
+    assert failed["recovery"]["failure_class"] == "provider"
+    assert failed["recovery"]["limit"] == 5
+    expert_id = failed["expert_id"]
+    assert runner.store.get(expert_id)["data"]["status"] == "failed"
+
+    recovered = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+    assert recovered["summary"] == "恢复后的结论"
+    assert recovered["recovered"] is True
+    assert recovered["expert_id"] == expert_id
+    # The retry re-enters the same expert node, so its session context is kept.
+    assert len(seen) == 2 and seen[0][0] == seen[1][0] == expert_id
+    assert "恢复上一次未完成的调用" in seen[1][1]
+    node = runner.store.get(expert_id)["data"]
+    assert node["status"] == "completed" and node["attempt"] == 2
+    assert node["delegation_recoveries"] == 1
+    delegates = [n for n in runner.records()
+                 if str(n["data"].get("stage_id", "")).startswith("delegate_")]
+    assert len(delegates) == 1
+    retries = [e for e in runner.store.events(runner.id)
+               if e["type"] == "orchestration.delegate_retry"]
+    assert retries and retries[-1]["data"]["status"] == "recovering"
+    completed = [e for e in runner.store.events(runner.id)
+                 if e["type"] == "orchestration.delegated"]
+    assert completed[-1]["data"]["recovered"] is True
+
+    again = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+    assert "只有失败或中断" in again["error"]
+
+
+def test_provider_failures_allow_bounded_repeated_recovery(tmp_path, monkeypatch):
+    from mas.providers import ProviderFailure
+
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+
+    async def model(record, system, prompt, **kwargs):
+        raise ProviderFailure("模型服务 HTTP 429", 429)
+
+    monkeypatch.setattr(runner, "model", model)
+    failed = asyncio.run(coordination.delegate(runner, chief, _request()))
+    assert failed["recovery"]["failure_class"] == "provider"
+    assert failed["recovery"]["limit"] == 5
+    expert_id = failed["expert_id"]
+
+    for _ in range(5):
+        result = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+        assert result["status"] == "failed" and result["recovered"] is True
+    node = runner.store.get(expert_id)["data"]
+    assert node["attempt"] == 6 and node["delegation_recoveries"] == 5
+    assert node["status"] == "failed"
+
+    blocked = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+    assert "已用完" in blocked["error"]
+
+
+def test_format_failures_allow_two_recoveries(tmp_path, monkeypatch):
+    from mas.providers import ModelOutputError
+
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+
+    async def model(record, system, prompt, **kwargs):
+        raise ModelOutputError("JSON 格式错误", 502)
+
+    monkeypatch.setattr(runner, "model", model)
+    failed = asyncio.run(coordination.delegate(runner, chief, _request()))
+    assert failed["recovery"]["failure_class"] == "format"
+    assert failed["recovery"]["limit"] == 2
+    expert_id = failed["expert_id"]
+
+    for _ in range(2):
+        recovered = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+        assert recovered["status"] == "failed" and recovered["recovered"] is True
+    blocked = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+    assert "已用完" in blocked["error"]
+
+
+def test_delegate_rejects_recovery_of_another_owners_expert(tmp_path, monkeypatch):
+    from mas.providers import ProviderFailure
+
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    other = runner.new_node({"id": "other", "kind": "implementation", "title": "其他",
+                             "role": "其他负责人", "agent_id": "other", "depends_on": []})
+
+    async def model(record, system, prompt, **kwargs):
+        raise ProviderFailure("模型服务 HTTP 400", 400)
+
+    monkeypatch.setattr(runner, "model", model)
+    failed = asyncio.run(coordination.delegate(runner, chief, _request()))
+    denied = asyncio.run(coordination.delegate(runner, other, {"recover": failed["expert_id"]}))
+    assert "只能恢复本节点发起" in denied["error"]
 
 
 def test_delegate_rejects_undeclared_role_unread_refs_and_bad_shape(tmp_path, monkeypatch):
@@ -423,6 +617,7 @@ def test_default_preplanned_mode_has_no_delegate_tool(tmp_path, monkeypatch):
 
     async def capture_complete(*args, **kwargs):
         seen["on_delegate"] = kwargs.get("on_delegate")
+        seen["delegate_experts"] = kwargs.get("delegate_experts")
         return {"files": {}, "summary": "done"}
 
     from mas import resources as resources_module
@@ -430,6 +625,7 @@ def test_default_preplanned_mode_has_no_delegate_tool(tmp_path, monkeypatch):
     node = runner.new_node(document_graph()["nodes"][0])
     asyncio.run(runner.model(node, "sys", "prompt"))
     assert seen["on_delegate"] is None
+    assert seen["delegate_experts"] is None
 
 
 def test_on_demand_main_node_wires_delegate_callback(tmp_path, monkeypatch):
@@ -441,6 +637,7 @@ def test_on_demand_main_node_wires_delegate_callback(tmp_path, monkeypatch):
 
     async def capture_complete(*args, **kwargs):
         seen["on_delegate"] = kwargs.get("on_delegate")
+        seen["delegate_experts"] = kwargs.get("delegate_experts")
         return {"files": {}, "summary": "done"}
 
     from mas import resources as resources_module
@@ -448,6 +645,7 @@ def test_on_demand_main_node_wires_delegate_callback(tmp_path, monkeypatch):
     asyncio.run(runner.model(chief, "sys", "prompt"))
 
     assert callable(seen["on_delegate"]), "on_demand 主节点应接入委派回调"
+    assert set(seen["delegate_experts"]) == {"format_expert", "evidence_expert"}
 
 
 def test_close_stale_also_closes_delegate_nodes(tmp_path):

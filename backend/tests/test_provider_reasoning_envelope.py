@@ -53,6 +53,38 @@ def test_strict_parser_still_rejects_raw_ambiguous_output(raw):
         json_output(raw, strict_node_envelope=True, allow_extra_data=True)
 
 
+def test_readonly_xml_tool_dialect_becomes_json_request():
+    read = ("<tool_call>read<param_key>ref</param_key>"
+            "<param_value>evidence:requirements</param_value></tool_call>")
+    raw = read + read.replace("requirements", "runtime")
+    translated = normalize_model_envelope(raw)
+    assert json_output(translated, strict_node_envelope=True) == {
+        "read": [
+            {"ref": "evidence:requirements"},
+            {"ref": "evidence:runtime"},
+        ]
+    }
+    with_think = "<think>先核对证据</think>" + raw
+    assert json_output(normalize_model_envelope(with_think), strict_node_envelope=True) == {
+        "read": [
+            {"ref": "evidence:requirements"},
+            {"ref": "evidence:runtime"},
+        ]
+    }
+
+
+@pytest.mark.parametrize("raw", [
+    "<tool_call>draft<param_key>action</param_key><param_value>edit</param_value></tool_call>",
+    "先读取 " + "<tool_call>read<param_key>ref</param_key><param_value>evidence:x</param_value></tool_call>",
+    "<tool_call>read<param_key>ref</param_key></tool_call>",
+    "<tool_call id=\"x\">read<param_key>ref</param_key><param_value>evidence:x</param_value></tool_call>",
+])
+def test_write_prose_or_malformed_xml_dialect_is_left_alone(raw):
+    assert normalize_model_envelope(raw) == raw
+    with pytest.raises(DomainError):
+        json_output(raw, strict_node_envelope=True, allow_extra_data=True)
+
+
 def _serve(tmp_path, payload):
     async def scenario():
         received = []
