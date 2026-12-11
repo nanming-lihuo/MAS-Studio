@@ -3419,9 +3419,17 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   <details v-if="stageRun.data.development_checks?.length" open>
                     <summary>实现草稿自检</summary>
                     <div v-for="(check, index) in stageRun.data.development_checks" :key="index">
-                      <p>{{ check.action === 'syntax' ? '语法检查' : '回归试跑' }} · {{ check.passed ? '通过' : check.infrastructure_failure ? '未能执行（环境）' : '未通过' }}</p>
+                      <p>{{ ({ syntax: '语法检查', regression: '回归试跑', short: '短测' } as any)[check.action] || check.action }} · {{ check.passed ? '通过' : check.infrastructure_failure ? '未能执行（环境）' : '未通过' }}</p>
                       <p v-if="check.error">{{ check.error }}</p>
                       <button v-if="check.log" class="small" @click="openFile(check.log)">查看自检日志</button>
+                    </div>
+                  </details>
+                  <details v-if="stageRun.data.submission_checks?.length">
+                    <summary>提交前检查</summary>
+                    <div v-for="(check, index) in stageRun.data.submission_checks" :key="index">
+                      <p>{{ ({ syntax: '语法检查', regression: '回归试跑', short: '短测' } as any)[check.action] || check.action }} · {{ check.passed ? '通过' : check.infrastructure_failure ? '未能执行（环境）' : '未通过' }}</p>
+                      <p v-if="check.error">{{ check.error }}</p>
+                      <button v-if="check.log" class="small" @click="openFile(check.log)">查看检查日志</button>
                     </div>
                   </details>
                   <details v-if="stageRun.data.draft_checkpoint">

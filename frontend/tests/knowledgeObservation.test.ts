@@ -27,6 +27,12 @@ test('historical snapshot warns without changing old text or inferring from curr
   assert.equal(historicalResultNotice({ ...node, test_result: null }), null);
 });
 
+test('environment-blocked test results are named, not called failures', () => {
+  const blocked = { ...node, test_result: { passed: false, code_version: 'v1', infrastructure_failure: true } };
+  assert.match(observationEvidenceText(blocked), /测试结果：未能执行（环境）；代码版本：v1/);
+  assert.match(observationEvidenceText({ kind: 'run', run_id: 'run', delivery_check: { passed: false, code_version: 'v2', infrastructure_failure: true } }), /交付检查：未通过/);
+});
+
 test('no evidence and delivery checks do not invent a test result attempt', () => {
   const absent = { ...node, test_result: null, test_result_attempt: 1 };
   assert.match(observationEvidenceText(absent), /暂无可用/);

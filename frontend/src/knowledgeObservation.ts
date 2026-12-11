@@ -1,4 +1,8 @@
-type Evidence = { passed: boolean; code_version?: string | null };
+type Evidence = {
+  passed: boolean;
+  code_version?: string | null;
+  infrastructure_failure?: boolean;
+};
 type Observation = {
   kind: string;
   node_id?: string | null;
@@ -20,7 +24,12 @@ export function observationEvidenceText(item: Observation): string {
   if (!evidence) return '证据：暂无可用的测试结果或交付检查。';
   const label = item.kind === 'node' ? '测试结果' : '交付检查';
   const attempt = item.kind === 'node' ? `；结果尝试：${resultAttempt(item)}` : '';
-  return `${label}：${evidence.passed ? '通过' : '未通过'}；代码版本：${evidence.code_version || '不可用'}${attempt}`;
+  const verdict = evidence.passed
+    ? '通过'
+    : item.kind === 'node' && evidence.infrastructure_failure
+      ? '未能执行（环境）'
+      : '未通过';
+  return `${label}：${verdict}；代码版本：${evidence.code_version || '不可用'}${attempt}`;
 }
 
 export function historicalResultNotice(source: Observation): string | null {
