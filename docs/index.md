@@ -13,6 +13,7 @@
 | 协作与审阅能力 | [文档产物审阅](artifact-review.md) · [下游向上游澄清](upstream-clarification.md) · [测试冲突处理](test-conflict-routing.md) · [结构化输出复核](structured-output-review.md) · [角色知识与技能](role-knowledge.md) |
 | 按需委派 | [交接记录、恢复预算与实时活动区](handoff-2026-12-09-on-demand-orchestration.md) |
 | 维护与排障 | [恢复事务](runtime-recovery-notes.md) · [存储升级](storage-upgrades.md) · [文件保留](file-retention.md) · [前端加载性能](frontend-performance.md) · [节点能力审计](task-capability-audit.md) |
+| 演示与验收 | [验收演示手册（2026-12-15）](demo-runbook-2026-12-15.md) |
 | 真实证据 | [最优化案例](optimization-case-study.md) · [全新任务验收](fresh-task-acceptance.md) · [首版验收记录（历史）](acceptance.md) · [Token 用量核查](iteration-cost-audit.md) |
 | 可靠性边界 | [可靠性与验收边界](reliability-status.md) |
 

@@ -3061,3 +3061,39 @@ def test_syntax_check_falls_back_to_in_process_parse_when_the_process_cannot_sta
         assert "draft.py:1" in broken["error"]
 
     asyncio.run(run())
+
+
+def test_on_demand_chief_may_add_tests_but_not_overwrite(store, tmp_path):
+    """owns_tests grants new-file test authoring, not baseline edits."""
+    runner = build_runner(store, tmp_path)
+    definition = next(
+        n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+    )
+    definition = {**definition, "owns_tests": True}
+    runner.new_node(definition)
+
+    async def exercise():
+        runner.validate_implementation_files(
+            definition, {"tests/test_stats.py": "value = 1\n"}
+        )
+        (runner.work / "tests").mkdir(exist_ok=True)
+        (runner.work / "tests" / "test_stats.py").write_text("value = 1\n", encoding="utf-8")
+        with pytest.raises(DomainError) as raised:
+            runner.validate_implementation_files(
+                definition, {"tests/test_stats.py": "value = 2\n"}
+            )
+        assert "不得覆盖既有测试" in str(raised.value)
+        plain = {**definition}
+        plain.pop("owns_tests")
+        with pytest.raises(DomainError) as raised:
+            runner.validate_implementation_files(
+                plain, {"tests/test_stats.py": "value = 1\n"}
+            )
+        assert "实现者不得修改测试" in str(raised.value)
+        with pytest.raises(DomainError) as raised:
+            runner.validate_implementation_files(
+                definition, {"docs/plan.md": "text\n"}
+            )
+        assert "不得修改测试或阶段文档" in str(raised.value)
+
+    asyncio.run(exercise())
