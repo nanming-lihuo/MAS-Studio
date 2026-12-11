@@ -701,15 +701,15 @@ class Runner:
                 self.artifact(
                     record, "logs/baseline-execution.txt", result["log"].encode("utf-8")
                 )
+                # One tagged result feeds every surface: an environment-blocked
+                # baseline must not reach later agents as an ordinary failure,
+                # or they "repair" a regression that was never executed.
+                tagged = tagged_test_result(result)
                 report = self.artifact(
                     record,
                     "docs/baseline.md",
                     "# 既有版本基线验证\n\n```json\n"
-                    + json.dumps(
-                        {k: v for k, v in result.items() if k != "log"},
-                        ensure_ascii=False,
-                        indent=2,
-                    )
+                    + json.dumps(tagged, ensure_ascii=False, indent=2)
                     + "\n```\n\n源快照：`"
                     + self.data()["source_baseline_hash"]
                     + "`\n",
@@ -718,15 +718,19 @@ class Runner:
                     record["id"],
                     {
                         "status": "completed",
-                        "summary": f"原有回归实际执行 {result['total']} 条，通过：{result['passed']}",
-                        "test_result": tagged_test_result(result),
+                        "summary": (
+                            "基线回归未能执行（进程异常结束且无输出，原有测试未被评估）"
+                            if tagged.get("infrastructure_failure")
+                            else f"原有回归实际执行 {result['total']} 条，通过：{result['passed']}"
+                        ),
+                        "test_result": tagged,
                         # Baseline execution does not start a stage attempt.
                         "test_result_attempt": None,
                         "ended_at": now(),
                     },
                 )
                 self.update(
-                    baseline_validation={k: v for k, v in result.items() if k != "log"},
+                    baseline_validation=tagged,
                     baseline_report=report,
                 )
                 self.stage_report(record)
