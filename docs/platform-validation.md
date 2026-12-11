@@ -104,9 +104,9 @@ flowchart TD
 改造前（2026-11-30）`pytest --collect-only -q` 为 237 项。基础改造后曾完成 243 项全量回归；之后新增的基线纠正、回放度量和原始证据目录检查另行验证。历史数量不代表当前收集结果，测试数量与当前验证口径以命令输出和[当前状态](current-status.md)为准。
 
 ```powershell
-python -m pip install -r backend/requirements-dev.txt
-python scripts/replay_metrics.py
-python scripts/replay_metrics.py --database data/studio.sqlite3 --run <运行ID>
+& 'E:/pipInstallingCollection/conda-env-environment/ml_learning/python.exe' -m pip install -r backend/requirements-dev.txt
+& 'E:/pipInstallingCollection/conda-env-environment/ml_learning/python.exe' scripts/replay_metrics.py
+& 'E:/pipInstallingCollection/conda-env-environment/ml_learning/python.exe' scripts/replay_metrics.py --database data/studio.sqlite3 --run <运行ID>
 ```
 
 固定回放不调用外部模型，Token 是本地估算；`stats` 可以重复比较，`wall_seconds` 是实际执行耗时，会自然波动。保存运行统计复用 `telemetry.usage`；重复位置事件不等于重复内容，旧事件缺少内容哈希时不推断其完全相同。
