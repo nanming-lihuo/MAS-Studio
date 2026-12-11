@@ -20,6 +20,16 @@ def test_run_detail_keeps_recent_visible_events_and_compact_call_metadata(client
     module.store.event(run['id'], 'node.tool_started', {
         'message': 'read', 'operations': ['read'],
     }, 'node-2')
+    module.store.event(run['id'], 'node.tool_prepared', {
+        'message': '工具参数已记录', 'id': 'step-large', 'operations': ['read'],
+        'parameters': '{"read":[{"ref":"' + 'q' * 5000 + '"}]}',
+    }, 'node-3')
+    module.store.event(run['id'], 'node.tool_result', {
+        'message': '工具已结算', 'id': 'step-large', 'operations': ['read'],
+        'status': 'succeeded', 'started_at': '2026-01-01T00:00:00+00:00',
+        'ended_at': '2026-01-01T00:00:02+00:00',
+        'observations': [{'read': {'text': 'r' * 50000}}],
+    }, 'node-3')
     module.store.event(run['id'], 'test.output', {
         'message': 'raw output must not count as activity',
     }, 'node-2')
@@ -44,6 +54,16 @@ def test_run_detail_keeps_recent_visible_events_and_compact_call_metadata(client
     assert detail['node_activity']['chief']['type'] == 'orchestration.delegated'
     assert detail['node_activity']['node-2']['type'] == 'node.tool_started'
     assert detail['node_activity']['node-2']['data']['operations'] == ['read']
+    prepared = next(
+        e for e in detail['activity_feed']
+        if e['node_id'] == 'node-3' and e['type'] == 'node.tool_prepared'
+    )
+    assert len(prepared['data']['parameters']) <= 1201
+    result = detail['node_activity']['node-3']
+    assert result['type'] == 'node.tool_result'
+    assert 'observations' not in result['data']
+    assert result['data']['result'].startswith('read:')
+    assert 'r' * 1000 not in response.text
     assert len(response.content) < 20000
 
 

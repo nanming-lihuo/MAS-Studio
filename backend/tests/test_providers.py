@@ -1,6 +1,7 @@
 import asyncio
 from copy import deepcopy
 import json
+import aiohttp
 from aiohttp import web
 import pytest
 from mas.store import Store
@@ -1057,5 +1058,71 @@ def test_interrupted_provider_call_retains_visible_partial_output_and_reservatio
         finally:
             finish.set()
             await server.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_connect_timeout_is_known_unbilled_failure_and_retried(tmp_path, monkeypatch):
+    """A timeout before the request body is sent cannot be billed.
+
+    It must be a known, unbilled failure (safe to retry) rather than an
+    'outcome unknown' result that demands manual recovery and warns about a
+    possible double charge that cannot exist.
+    """
+    async def scenario():
+        store = Store(tmp_path / "connect-timeout.sqlite3")
+        providers = Providers(store)
+        providers.save(
+            "fixture",
+            {
+                "name": "fixture",
+                "base_url": "http://127.0.0.1:9",
+                "protocol": "chat",
+                "model": "fixture-model",
+                "api_key": "fixture-secret",
+                "enabled": True,
+                "stream": True,
+            },
+        )
+
+        class RefusingPost:
+            async def __aenter__(self):
+                raise aiohttp.ConnectionTimeoutError("Connection timeout to host")
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        class RefusingSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+            def post(self, *_args, **_kwargs):
+                return RefusingPost()
+
+        monkeypatch.setattr(aiohttp, "ClientSession", RefusingSession)
+        run = store.create("run", {"budget": {"max_calls": 5, "max_tokens": 50000}})
+        with pytest.raises(ProviderFailure) as raised:
+            await providers.generate(
+                "fixture", None, "sys", "task", run_id=run["id"], max_output=512
+            )
+        assert not isinstance(raised.value, ProviderOutcomeUnknown)
+        calls = store.list("call", parent_id=run["id"])
+        # The connect-phase failure is retried once, then reported.
+        assert len(calls) == 2
+        for call in calls:
+            data = call["data"]
+            assert data["status"] == "failed"
+            assert data["error_category"] is None
+            assert data["usage_known"] is True
+            assert data["usage"] == {}
+            assert "结果未知" not in data["error"]
+            assert "请求未发出" in data["error"]
+        assert store.get(run["id"])["data"]["tokens_charged"] == 0
 
     asyncio.run(scenario())

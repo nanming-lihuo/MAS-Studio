@@ -29,7 +29,8 @@ def uid():
 ACTIVITY_EVENT_TYPES = (
     "call.started", "call.completed", "call.failed",
     "node.started", "node.completed", "node.failed", "node.interrupted",
-    "node.error", "node.tool_started", "node.tool_result", "node.resource_read",
+    "node.error", "node.tool_prepared", "node.tool_started", "node.tool_result",
+    "node.resource_read",
     "test.command_started", "test.submission_command_started",
     "test.development_check", "test.submission_check",
     "test.paired_retest_passed", "files.written",
@@ -38,6 +39,49 @@ ACTIVITY_EVENT_TYPES = (
     "orchestration.delegate_failed", "orchestration.delegate_cancelled",
     "orchestration.delegate_retry",
 )
+
+
+def _clip_text(value, limit):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _observation_summary(value):
+    if isinstance(value, list):
+        parts = []
+        for item in value[:8]:
+            if isinstance(item, dict):
+                if "error" in item:
+                    parts.append("错误：" + _clip_text(item["error"], 160))
+                elif item:
+                    key, nested = next(iter(item.items()))
+                    parts.append(f"{key}: {_clip_text(nested, 140)}")
+                else:
+                    parts.append("空结果")
+            else:
+                parts.append(_clip_text(item, 160))
+        summary = "；".join(parts)
+        return summary + (f" 等 {len(value)} 项" if len(value) > 8 else "")
+    if isinstance(value, dict):
+        if "error" in value:
+            return "错误：" + _clip_text(value["error"], 400)
+        key, nested = next(iter(value.items()), ("结果", ""))
+        return f"{key}: {_clip_text(nested, 240)}"
+    return _clip_text(value, 600)
+
+
+def _activity_event_data(data):
+    """Keep the live log readable and bounded: tool observations can be huge."""
+    value = dict(data)
+    observations = value.pop("observations", None)
+    if observations is not None:
+        value["result"] = _clip_text(_observation_summary(observations), 800)
+    if "parameters" in value:
+        value["parameters"] = _clip_text(value["parameters"], 1200)
+    for key in ("message", "error", "command"):
+        if key in value:
+            value[key] = _clip_text(value[key], 800)
+    return value
 
 
 def budget_loop(db, run, run_id, node_id):
@@ -310,7 +354,7 @@ class Store:
                 continue
             latest[row["node_id"]] = {
                 "type": row["type"], "at": row["at"],
-                "data": json.loads(row["data"]),
+                "data": _activity_event_data(json.loads(row["data"])),
             }
         return latest
 
@@ -329,7 +373,7 @@ class Store:
             {
                 "seq": row["seq"], "node_id": row["node_id"],
                 "type": row["type"], "at": row["at"],
-                "data": json.loads(row["data"]),
+                "data": _activity_event_data(json.loads(row["data"])),
             }
             for row in rows
         ]
@@ -350,7 +394,7 @@ class Store:
         by_seq = {row["seq"]: row for row in rows}
         by_seq.update({row["seq"]: row for row in delegation_rows})
         return [
-            {**dict(row), "data": json.loads(row["data"])}
+            {**dict(row), "data": _activity_event_data(json.loads(row["data"]))}
             for row in sorted(by_seq.values(), key=lambda item: item["seq"])
         ]
 

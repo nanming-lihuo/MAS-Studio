@@ -99,7 +99,7 @@ import DeliveryFields from "./components/DeliveryFields.vue";
 import { executionRoundByNode, latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import { selectedRuntimeNode } from "./delegationViews";
 import { delegationTimeline as buildDelegationTimeline } from "./delegationTimeline";
-import { describeActivity } from "./activity";
+import { nodeActivityEntries } from "./nodeActivity";
 import type {
   ReplyAttachment,
   DeliveryCheck,
@@ -110,7 +110,6 @@ import type {
   Graph,
   Stage,
   RunDetail,
-  ActivityEvent,
   FileEntry,
 } from "./types";
 import { marked } from "marked";
@@ -169,6 +168,13 @@ function clockLabel(value: any) {
   return Number.isNaN(date.getTime())
     ? ""
     : date.toLocaleTimeString("zh-CN", { hour12: false });
+}
+function durationLabel(value?: number) {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return "";
+  if (value < 1) return `${Math.max(1, Math.round(value * 1000))}ms`;
+  if (value < 60) return `${value.toFixed(1)}s`;
+  const minutes = Math.floor(value / 60);
+  return `${minutes}分${Math.round(value % 60)}秒`;
 }
 function tokenLabel(metrics: any) {
   if (!metrics.calls) return "尚无模型调用";
@@ -370,28 +376,42 @@ const nodeCalls = computed(() => {
   ]);
   return run.value?.calls.filter((c) => ids.has(c.data.node_id)) || [];
 });
-const nodeActivity = computed(() => {
-  const ids = new Set(
-    [stageRun.value?.id, ...nodeMembers.value.map((n) => n.id)].filter(Boolean),
-  );
-  const feed: ActivityEvent[] = run.value?.activity_feed || [];
-  return feed
-    .filter((item) => ids.has(item.node_id))
-    .slice(0, 40)
-    .reverse()
-    .map((item) => ({ ...item, ...describeActivity(item) }));
-});
+const nodeActivity = computed(() =>
+  nodeActivityEntries(
+    run.value?.activity_feed || [],
+    [stageRun.value?.id, ...nodeMembers.value.map((n) => n.id)].filter(
+      Boolean,
+    ) as string[],
+  ),
+);
 const activityList = ref<HTMLElement | null>(null);
+const activityAtBottom = ref(true);
+function trackActivityScroll() {
+  const element = activityList.value;
+  if (!element) return;
+  activityAtBottom.value =
+    element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+}
+function scrollActivityToEnd() {
+  const element = activityList.value;
+  if (!element) return;
+  element.scrollTop = element.scrollHeight;
+  activityAtBottom.value = true;
+}
 watch(
   () => nodeActivity.value.at(-1)?.seq,
   async () => {
     await nextTick();
-    const element = activityList.value;
-    if (
-      element &&
-      element.scrollHeight - element.scrollTop - element.clientHeight < 80
-    )
-      element.scrollTop = element.scrollHeight;
+    if (activityAtBottom.value && activityList.value)
+      activityList.value.scrollTop = activityList.value.scrollHeight;
+  },
+);
+watch(
+  () => stageRun.value?.id,
+  async () => {
+    activityAtBottom.value = true;
+    await nextTick();
+    scrollActivityToEnd();
   },
 );
 const completed = computed(
@@ -3223,7 +3243,10 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   </p></template
                 >
                 <div v-if="stageRun" class="node-runtime">
-                  <section v-if="nodeActivity.length" class="node-activity">
+                  <section
+                    v-if="nodeActivity.length || stageStatus === 'running'"
+                    class="node-activity"
+                  >
                     <h4>
                       实时活动
                       <span
@@ -3234,8 +3257,23 @@ watch(() => creationDraft.value.orchestration, (value) => {
                       <span class="activity-count"
                         >{{ nodeActivity.length }} 条</span
                       >
+                      <button
+                        v-if="!activityAtBottom"
+                        class="activity-jump"
+                        @click="scrollActivityToEnd"
+                      >
+                        回到最新 ↓
+                      </button>
                     </h4>
-                    <ol ref="activityList" class="node-activity-list">
+                    <p v-if="!nodeActivity.length" class="activity-empty">
+                      等待节点活动…
+                    </p>
+                    <ol
+                      v-else
+                      ref="activityList"
+                      class="node-activity-list"
+                      @scroll.passive="trackActivityScroll"
+                    >
                       <li
                         v-for="item in nodeActivity"
                         :key="item.seq"
@@ -3243,6 +3281,11 @@ watch(() => creationDraft.value.orchestration, (value) => {
                         :class="item.tone"
                       >
                         <time>{{ clockLabel(item.at) }}</time>
+                        <span
+                          v-if="item.duration !== undefined"
+                          class="activity-duration"
+                          >{{ durationLabel(item.duration) }}</span
+                        >
                         <span class="activity-marker"></span>
                         <div class="activity-text">
                           <strong>{{ item.title }}</strong>
