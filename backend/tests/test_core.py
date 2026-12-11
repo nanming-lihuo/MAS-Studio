@@ -2826,6 +2826,48 @@ def test_existing_regression_is_executed_before_modification(store, tmp_path):
     )
 
 
+def test_baseline_environment_block_reaches_later_agents(store, tmp_path, monkeypatch):
+    runner = build_runner(store, tmp_path)
+    (runner.work / "tests").mkdir()
+    (runner.work / "tests" / "test_existing.py").write_text(
+        "import unittest\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n",
+        encoding="utf-8",
+    )
+
+    async def blocked(*args, **kwargs):
+        # A launcher that never writes output and exits outside (0, 1): the
+        # process ran, so pass/fail was never established.
+        return {
+            "passed": False,
+            "total": 0,
+            "skipped": 0,
+            "failed": 0,
+            "commands": ["python -m unittest discover"],
+            "exit_codes": [5],
+            "log": "",
+        }
+
+    monkeypatch.setattr(runner, "execute_frozen", blocked)
+    asyncio.run(runner.prepare_baseline())
+
+    data = runner.data()
+    assert data["baseline_validation"]["infrastructure_failure"] is True
+    assert data["baseline_validation"]["passed"] is False
+
+    baseline = runner.latest()["source_baseline"]["data"]
+    assert baseline["test_result"]["infrastructure_failure"] is True
+    assert "未能执行" in baseline["summary"]
+    assert "通过：False" not in baseline["summary"]
+
+    # Later implementation nodes read the baseline back from the prompt.
+    assert "infrastructure_failure" in runner.context(
+        runner.latest()["source_baseline"]
+    )
+
+    report = next((runner.root / "artifacts").rglob("baseline.md"))
+    assert "infrastructure_failure" in report.read_text(encoding="utf-8")
+
+
 def test_test_result_attempt_survives_failed_and_interrupted_retries(store, tmp_path, monkeypatch):
     runner = build_runner(store, tmp_path)
     asyncio.run(runner.run_job())
