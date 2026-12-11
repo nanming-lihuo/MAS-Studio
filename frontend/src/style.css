@@ -541,6 +541,10 @@ summary {
   color: #c56870;
   background: #fff0f1;
 }
+.status-chip.tests_blocked {
+  color: #b0791f;
+  background: #fdf6e8;
+}
 .workspace-tabs {
   display: flex;
   align-items: center;
@@ -1294,6 +1298,9 @@ summary {
 .node-dot.review_changes,
 .node-dot.interrupted {
   background: #e19aa1;
+}
+.node-dot.tests_blocked {
+  background: #e0a13b;
 }
 .stage-card strong {
   display: block;

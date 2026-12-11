@@ -1,3 +1,6 @@
+// A value import needs the explicit extension: the unit tests load this file
+// through Node's type stripping, which does not resolve extensionless paths.
+import { nodeRunStatus } from "./types.ts";
 import type { RecordData, Stage } from "./types";
 
 export interface DelegationView {
@@ -6,13 +9,11 @@ export interface DelegationView {
   status: string;
 }
 
+// Delegates are runtime nodes too, so reuse the shared derivation instead of a
+// second copy: otherwise a state added to one (tests_blocked) silently misses
+// the other.
 function delegationStatus(data: RecordData["data"]): string {
-  if (data?.status === "completed") {
-    if (data.test_result) return data.test_result.passed ? "tests_passed" : "tests_failed";
-    if (data.verdict) return data.verdict === "pass" ? "review_passed" : "review_changes";
-    if (data.decision?.action === "needs_input") return "needs_input";
-  }
-  return data?.status || "pending";
+  return nodeRunStatus(data);
 }
 
 export function selectedRuntimeNode(

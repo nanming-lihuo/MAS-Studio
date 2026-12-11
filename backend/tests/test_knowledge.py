@@ -215,6 +215,29 @@ def test_observations_scoped_and_conservative(client):
     assert client.get('/api/projects/missing/knowledge/observations').status_code == 404
 
 
+def test_observations_keep_environment_blocked_marker_on_node_tests(client):
+    pid = project(client, 'observations-blocked')
+    run = api.store.create('run', {'status': 'failed', 'delivery_check': {
+        'passed': False, 'code_version': 'candidate-a', 'infrastructure_failure': True}},
+        project_id=pid)
+    node = api.store.create('node', {'status': 'completed', 'code_version': 'candidate-a',
+        'test_result': {'passed': False, 'infrastructure_failure': True}},
+        project_id=pid, parent_id=run['id'])
+    loose = api.store.create('node', {'status': 'failed', 'test_result': {
+        'passed': False, 'infrastructure_failure': 'true'}},
+        project_id=pid, parent_id=run['id'])
+    items = client.get(f'/api/projects/{pid}/knowledge/observations').raise_for_status().json()['items']
+    run_item = next(item for item in items if item['kind'] == 'run')
+    blocked = next(item for item in items if item['node_id'] == node['id'])
+    assert blocked['test_result']['passed'] is False
+    assert blocked['test_result']['infrastructure_failure'] is True
+    # Delivery checks keep the gate-refusal wording even when the process was blocked.
+    assert 'infrastructure_failure' not in run_item['delivery_check']
+    # Only the exact boolean marker travels; a truthy string must not.
+    unmarked = next(item for item in items if item['node_id'] == loose['id'])
+    assert 'infrastructure_failure' not in unmarked['test_result']
+
+
 def test_observations_success_and_invalid_versions(client):
     pid = project(client, 'observations-versions')
     run = api.store.create('run', {'status': 'passed', 'delivery_check': {'passed': True}}, project_id=pid)

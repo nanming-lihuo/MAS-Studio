@@ -39,7 +39,7 @@ from .prompts import BASE, DRAFT_EDITING, stage_instruction
 from .resume import instruction_for_node
 from .security import safe_path, digest, redact
 from .store import now, uid
-from .executors import ExecutionLog, LogLimitExceeded, execute
+from .executors import ExecutionLog, ExecutionUnavailable, LogLimitExceeded, execute
 from . import (
     acceptance,
     candidate_delta,
@@ -87,7 +87,10 @@ def tagged_test_result(result):
     environment-blocked run a test failure.
     """
     tagged = {k: v for k, v in result.items() if k != "log"}
-    if test_result_infrastructure_failure(result):
+    # An upstream caller may already know the process never started (a refused
+    # spawn raises ExecutionUnavailable/OSError before any exit code exists), so
+    # honour that explicit marker instead of re-deriving it from exit codes.
+    if result.get("infrastructure_failure") is True or test_result_infrastructure_failure(result):
         tagged["infrastructure_failure"] = True
         tagged.setdefault(
             "error",
@@ -2337,7 +2340,14 @@ class Runner:
             result["error"] = "草稿自检已中断"
         except LogLimitExceeded as exc:
             result.update(error=str(exc), log_truncated=True)
-        except (DomainError, OSError, asyncio.TimeoutError) as exc:
+        except asyncio.TimeoutError as exc:
+            result["error"] = str(exc) or "草稿自检超时"
+        except (ExecutionUnavailable, OSError) as exc:
+            # The execution prerequisites live outside the candidate code: the
+            # process never ran, so this says nothing about source quality.
+            result["error"] = str(exc) or "检查未能执行"
+            result["infrastructure_failure"] = True
+        except DomainError as exc:
             result["error"] = str(exc) or "草稿自检超时"
         finally:
             payload = output.finish() if output else b""
@@ -3353,7 +3363,13 @@ class Runner:
         if checks := data.get("submission_checks"):
             lines += ["## 提交前自检"]
             for check in checks:
-                result = "通过" if check["passed"] else "未通过"
+                # A blocked process never evaluated the source; the report must
+                # name the environment instead of asserting a failed check.
+                result = (
+                    "通过" if check["passed"]
+                    else "未能执行（环境）" if check.get("infrastructure_failure")
+                    else "未通过"
+                )
                 detail = check.get("error") or check.get("log") or ""
                 label = {"regression": "回归或构建", "syntax": "语法检查", "short": "短测"}[check["action"]]
                 lines.append(f"- 尝试 {check['attempt']} · {label} · {result} {detail}")
