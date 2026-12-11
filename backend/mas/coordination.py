@@ -234,7 +234,11 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
         batch_size=batch_size,
     )
     record = runner.store.get(created["id"])
-    system = "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
+    system = (
+        "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
+        + "。你没有工具，无法读取文件、目录或运行命令；证据已按授权范围内联在消息中，"
+        "只依据这些证据作答，不要请求 read、search 等工具，也不要输出工具调用标签。"
+    )
     prior = []
     for node in runner.records():
         data = node["data"]
@@ -244,7 +248,8 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
             prior.append(data["summary"][:600])
     prompt = (
         "依据以下已授权证据回答限定问题，保留原权限、预算和验收契约。"
-        '只返回 {"summary":"建议和依据"}。\n'
+        "证据原文已完整附在下方，你无需也无法再读取其他资料。"
+        '只返回一个 JSON 对象 {"summary":"建议和依据"}，不要输出工具调用。\n'
         + json.dumps({"question": question, "evidence": prompt_evidence}, ensure_ascii=False)
     )
     if prior:
@@ -425,11 +430,15 @@ async def recover(runner, owner, expert_id):
         previous_status=previous_status,
     )
     record = runner.store.get(node["id"])
-    system = "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
+    system = (
+        "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
+        + "。你没有工具，无法读取文件、目录或运行命令；证据已内联在上文，"
+        "只依据这些证据作答，不要请求 read、search 等工具，也不要输出工具调用标签。"
+    )
     note = (
         "平台按主智能体的请求恢复上一次未完成的调用；请沿用本会话中已经读取的证据和上文，"
-        "不要重新索取资料或重复已有内容，只返回一个 JSON 对象 "
-        "{\"summary\":\"建议和依据\"}。"
+        "不要重新索取资料或重复已有内容。证据原文已在上文，你无法再读取其他资料；"
+        "只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}，不要输出工具调用。"
     )
     if previous_error:
         note += " 上次失败原因：" + previous_error
@@ -592,9 +601,14 @@ async def consult(runner, owner, trigger, instruction):
     runner.store.patch(record["id"], {"status": "running", "attempt": 1, "started_at": now(),
                                       "coordination_source": decision})
     try:
-        value = await runner.model(record, "你是只读专家，只能提出建议。职责为 " + expert["role"],
+        value = await runner.model(
+            record,
+            "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
+            + "。你没有工具，无法读取文件、目录或运行命令；证据已内联在下一条消息中，"
+            "只依据这些证据作答，不要请求 read、search 等工具，也不要输出工具调用标签。",
             "依据以下运行证据给原负责人一项可检验建议。保留原权限、预算和提交契约。"
-            '只返回 {"summary":"建议和依据"}。\n'
+            "证据已完整附在下方，你无法再读取其他资料。"
+            '只返回一个 JSON 对象 {"summary":"建议和依据"}，不要输出工具调用。\n'
             + json.dumps(decision, ensure_ascii=False), opinion_only=True)
         summary = value.get("summary")
         if not isinstance(summary, str) or not summary.strip():

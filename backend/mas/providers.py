@@ -32,6 +32,13 @@ class ProviderOutcomeUnknown(ProviderFailure):
     category = "provider_outcome_unknown"
 
 
+# aiohttp 3.9–3.10 raise a bare asyncio.TimeoutError for the connect phase;
+# 3.11+ raise ConnectionTimeoutError, a ServerTimeoutError subclass. Resolve it
+# once so an older dependency still separates "never connected" from "read
+# stalled mid-stream" (the latter may already be billed).
+_CONNECT_TIMEOUT = getattr(aiohttp, "ConnectionTimeoutError", None)
+
+
 class RepeatedOutput(ProviderFailure):
     category = "output_repetition"
 
@@ -307,6 +314,11 @@ class Providers:
                         if isinstance(e, ProviderOutcomeUnknown):
                             raise
                         last_error = e
+                        if getattr(e, "connect_timeout", False) and attempt == 0:
+                            # No request body reached the supplier, so retrying
+                            # cannot double-charge. Wait briefly and resend.
+                            await asyncio.sleep(2)
+                            continue
                         if (attempt == 0 and p.get("reasoning_effort") != "auto"
                                 and getattr(e, "category", None) == "unsupported_reasoning"):
                             if run_id:
@@ -813,8 +825,18 @@ class Providers:
             }
         except BaseException as e:
             flush(True)
+            # A connect-phase timeout means the request body was never sent, so
+            # the supplier cannot have processed or billed it. Treat it as a
+            # known, unbilled failure (safe to retry) rather than an unknown
+            # outcome, which would demand manual recovery and warn about a
+            # possible double charge that cannot exist.
+            connect_timeout = (
+                _CONNECT_TIMEOUT is not None and isinstance(e, _CONNECT_TIMEOUT)
+            )
             if isinstance(e, asyncio.CancelledError):
                 message = "模型请求已中断"
+            elif connect_timeout:
+                message = "模型连接建立超时（上限 20 秒），请求未发出，未产生用量"
             elif isinstance(e, aiohttp.ServerTimeoutError):
                 message = f"模型连接或读取超时（连接上限 20 秒，连续无数据上限 90 秒，已收到 {len(text)} 字符）"
             elif isinstance(e, asyncio.TimeoutError):
@@ -834,15 +856,16 @@ class Providers:
             unknown = isinstance(e, ProviderOutcomeUnknown) or (
                 isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError, UnicodeError))
                 and not isinstance(e, aiohttp.ClientConnectorError)
+                and not connect_timeout
             )
             if unknown:
                 message = f"模型调用结果未知（调用 {call_id}），请先核对记录：{message}"
-            # Only an explicitly rejected 4xx request with no output and no
-            # reported usage is known to be unbilled. Every other failure keeps
-            # the conservative reservation, so an uncertain outcome cannot
-            # silently overspend the run budget.
+            # Only an explicitly rejected 4xx request, or a timeout before the
+            # request body was sent, is known to be unbilled. Every other
+            # failure keeps the conservative reservation, so an uncertain
+            # outcome cannot silently overspend the run budget.
             unbilled = (
-                getattr(e, "unbilled", False)
+                (getattr(e, "unbilled", False) or connect_timeout)
                 and not text.strip()
                 and not usage
                 and run_id is not None
@@ -862,9 +885,9 @@ class Providers:
             }
             if unbilled:
                 patch["reservation_released"] = reservation
-                # A supplier 4xx rejection processed no output and reported no
-                # usage: the zero usage is known, not unknown. Telemetry must
-                # not label such calls "用量未确认".
+                # A supplier 4xx rejection, or a connect-phase timeout, processed
+                # no output and reported no usage: the zero usage is known, not
+                # unknown. Telemetry must not label such calls "用量未确认".
                 patch["usage_known"] = True
                 patch["usage"] = {}
             self.store.patch(call_id, patch)
@@ -887,11 +910,11 @@ class Providers:
                 failure = ProviderOutcomeUnknown(message, 502)
                 failure.call_id = call_id
                 raise failure from None
-            if isinstance(e, ProviderFailure):
-                e.call_id = call_id
-                raise
-            failure = ProviderFailure(message, 502)
+            failure = e if isinstance(e, ProviderFailure) else ProviderFailure(message, 502)
             failure.call_id = call_id
+            if connect_timeout:
+                # Lets generate() retry without matching on message text.
+                failure.connect_timeout = True
             raise failure from None
 
 

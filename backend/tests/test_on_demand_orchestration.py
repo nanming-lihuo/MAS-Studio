@@ -568,6 +568,7 @@ def test_delegate_is_readonly_and_experts_are_external_to_pool(tmp_path, monkeyp
 
     async def fake_model(record, system, prompt, **kwargs):
         seen["system"] = system
+        seen["prompt"] = prompt
         seen["opinion_only"] = kwargs.get("opinion_only")
         seen["kind"] = record["data"]["definition"]["kind"]
         return {"summary": "只读建议"}
@@ -576,6 +577,11 @@ def test_delegate_is_readonly_and_experts_are_external_to_pool(tmp_path, monkeyp
     asyncio.run(coordination.delegate(runner, chief, _request()))
 
     assert "只读专家" in seen["system"]
+    # The expert has no tools; evidence is inlined. Telling it so prevents the
+    # model from emitting read/search tool requests instead of a summary.
+    assert "没有工具" in seen["system"]
+    assert "不要输出工具调用" in seen["system"]
+    assert "不要输出工具调用" in seen["prompt"]
     assert seen["opinion_only"] is True
     assert seen["kind"] == "report"
     member_agents = {n["agent_id"] for n in runner.data()["graph"]["nodes"]}

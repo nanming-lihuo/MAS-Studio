@@ -23,14 +23,82 @@ function usageText(data: any): string {
   return `输入 ${input.toLocaleString()} / 输出 ${output.toLocaleString()}` + (cache ? ` / 缓存 ${cache.toLocaleString()}` : "");
 }
 
+function operationDetail(operation: string, value: any): string {
+  if (operation === "draft" && value && typeof value === "object") {
+    const parts = [
+      value.action,
+      value.check ? `检查=${value.check}` : "",
+      value.target ? `目标=${value.target}` : "",
+    ].filter(Boolean);
+    const files =
+      value.files && typeof value.files === "object" ? Object.keys(value.files) : [];
+    if (files.length) parts.push("文件=" + files.join("、"));
+    return `draft: ${parts.join(" · ")}`;
+  }
+  if (operation === "read" && Array.isArray(value)) {
+    const refs = value
+      .map((item) => item?.ref || item?.path || JSON.stringify(item))
+      .filter(Boolean);
+    return (
+      "read: " +
+      refs.slice(0, 6).join("、") +
+      (refs.length > 6 ? ` 等 ${refs.length} 项` : "")
+    );
+  }
+  if (operation === "delegate" && value && typeof value === "object")
+    return "delegate: " + clip(String(value.question || value.role || ""), 160);
+  if (Array.isArray(value))
+    return `${operation}: ${value
+      .map((item) => (typeof item === "string" ? item : clip(JSON.stringify(item), 120)))
+      .join("、")}`;
+  if (value && typeof value === "object")
+    return `${operation}: ${clip(JSON.stringify(value), 160)}`;
+  return `${operation}: ${String(value)}`;
+}
+
+function argumentText(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return clip(String(parsed));
+    if (Array.isArray(parsed))
+      return clip(
+        parsed
+          .map((value) => (typeof value === "string" ? value : JSON.stringify(value)))
+          .join("、"),
+      );
+    return clip(
+      Object.entries(parsed)
+        .map(([operation, value]) => operationDetail(operation, value))
+        .join(" · "),
+      320,
+    );
+  } catch {
+    return clip(raw);
+  }
+}
+
+function commandText(raw: unknown): string {
+  if (Array.isArray(raw)) return raw.join(" ");
+  if (typeof raw !== "string") return "";
+  const text = raw.trim();
+  if (text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.join(" ");
+    } catch {
+      // Keep the original text when it is not a serialized command list.
+    }
+  }
+  return text;
+}
+
 export function describeActivity(event?: { type: string; data?: any } | null): ActivityDescriptor {
   const data = event?.data || {};
   const message = typeof data.message === "string" ? data.message : "";
   const operations = list(data.operations);
   const effects = list(data.effects);
-  const command = Array.isArray(data.command)
-    ? data.command.join(" ")
-    : typeof data.command === "string" ? data.command : "";
+  const command = commandText(data.command);
   const paths = Array.isArray(data.changes)
     ? data.changes.map((change: any) => change?.path).filter(Boolean).join("、")
     : "";
@@ -38,7 +106,11 @@ export function describeActivity(event?: { type: string; data?: any } | null): A
     case "call.started":
       return { title: "调用模型", detail: [data.provider_id, data.model].filter(Boolean).join(" / "), tone: "running" };
     case "call.completed":
-      return { title: "模型已返回", detail: usageText(data), tone: "success" };
+      return {
+        title: "模型已返回",
+        detail: usageText(data) || (data.usage_known === false ? "用量未知" : ""),
+        tone: "success",
+      };
     case "call.failed":
       return { title: "模型调用失败", detail: clip(data.error || message), tone: "failed" };
     case "node.started":
@@ -51,17 +123,44 @@ export function describeActivity(event?: { type: string; data?: any } | null): A
       return { title: "节点中断", detail: clip(message), tone: "warn" };
     case "node.error":
       return { title: "节点错误", detail: clip(message), tone: "failed" };
+    case "node.tool_prepared":
+      return {
+        title: "准备工具：" + (operations || "tool"),
+        detail: argumentText(data.parameters),
+        tone: "info",
+      };
     case "node.tool_started":
       return {
         title: "执行工具：" + (operations || "tool"),
-        detail: clip(effects ? "影响：" + effects : ""),
+        detail: argumentText(data.parameters) || clip(effects ? "影响：" + effects : ""),
         tone: "running",
       };
     case "node.tool_result":
       return {
-        title: data.status === "failed" ? "工具执行失败：" + (operations || "") : "工具完成：" + (operations || ""),
-        detail: clip(data.error || ""),
-        tone: data.status === "failed" ? "failed" : "success",
+        title:
+          data.status === "failed"
+            ? "工具执行失败：" + (operations || "")
+            : data.status === "denied"
+              ? "工具被拒绝：" + (operations || "")
+              : "工具完成：" + (operations || ""),
+        detail: clip(
+          data.error ||
+            data.result ||
+            (data.status === "denied"
+              ? "权限校验未通过"
+              : data.status === "failed"
+                ? data.artifact
+                  ? "错误详情已归档到工具记录"
+                  : "未返回错误详情"
+                : message),
+          400,
+        ),
+        tone:
+          data.status === "failed"
+            ? "failed"
+            : data.status === "denied"
+              ? "warn"
+              : "success",
       };
     case "node.resource_read":
       return { title: "读取资料", detail: clip(message || data.ref || ""), tone: "info" };

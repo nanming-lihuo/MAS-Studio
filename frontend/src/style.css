@@ -1504,6 +1504,34 @@ summary {
   font-size: 10px;
   font-weight: 500;
 }
+.activity-jump {
+  padding: 3px 8px;
+  border: 1px solid #dce2ee;
+  border-radius: 999px;
+  background: #f7f9fd;
+  color: #5b6b8c;
+  font-size: 10px;
+  font-weight: 500;
+}
+.activity-jump:hover:not(:disabled) {
+  background: #eef2fb;
+  color: var(--accent);
+}
+.activity-empty {
+  margin: 0;
+  padding: 14px 12px;
+  border-radius: 8px;
+  background: #111726;
+  color: #73809a;
+  font-size: 11px;
+}
+.activity-duration {
+  flex: 0 0 auto;
+  padding-top: 1px;
+  color: #5f6c85;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
 .node-activity-list {
   list-style: none;
   margin: 0;
