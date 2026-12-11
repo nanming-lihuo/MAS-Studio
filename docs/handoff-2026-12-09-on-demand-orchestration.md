@@ -204,5 +204,16 @@
 
 **环境限制（非平台缺陷）**：从自动化沙箱内启动服务时，平台子进程创建会被拒绝（退出码 5），Python 层删除会被 `safe-delete` 拦截。规避方式是启动服务前把 `PYTHONPATH` 指向仓库 `backend/`（阻止 shim 注入）。用户本机自行启动的 d585 运行中同类检查为 `passed / exit 0`，可作对照。正式演示与验收前，建议用本机终端直接启动服务再运行任务。
 
+### 7.8 验收彩排（2026-12-11，干净路径端到端通过）
+
+`owns_tests` 写入权限修复（单主节点可新增 `tests/` 文件、仍禁止覆盖既有冻结回归）提交后重启服务，用 `data/on_demand_probe/rehearsal.py` 从零彩排了一遍演示将走的完整路径：新建项目 → 确认拓扑 → 运行 → 交付。
+
+- 项目 `f1043f41848d49c2`，运行 `7175ad22156a4ee1`，全程约 53 秒，状态 `passed`。
+- 交付 `text_stats.py`、`cli.py`、中文 `README.md`，以及主节点**新增**的自证测试 `tests/test_text_stats.py`（覆盖空串、Unicode 与空白不归一化、`\r\n`/`\u2028` 换行边界、非 str 抛 `TypeError`、CLI 子进程输出）——上一轮彩排中同样的写入会被平台拒绝，修复生效。
+- 沙箱内草稿回归检查仍因子进程被拒（exit 5）无法真实执行，平台按 `infrastructure_failure` 如实标注「测试待执行，未宣称通过」，未让模型去改不存在的源码缺陷；提交前语法检查经同进程降级通过。
+- 交付代码经独立本机执行验证：`python -m unittest discover -s tests` 5/5 通过，含 CLI 子进程用例。
+
+彩排结果已写入[演示手册](demo-runbook-2026-12-15.md)备用证据库第一行。
+
 ## 八、记录状态
 2026-12-10 复核：昨日交接记录的两项规划错误修复仍在当前源码中——完整新增节点定义的 `update_nodes` 修复见 `backend/mas/assistant.py`，按需规划固定模板见 `backend/mas/assistant.py` 与 `backend/mas/api.py`；固定拓扑不可改门禁见 `backend/mas/api.py`。本次定向回归中，`test_graph_patch_promotes_new_node_misplaced_in_update_nodes`、`test_on_demand_plan_returns_fixed_topology_without_model_call`、两项自定义 Skill 删除 API 测试及 `test_on_demand_api.py` 共 13 项通过。该验证是确定性代码/接口测试，不代表真实模型已发起委派。旧气温运行草稿换行问题的修复及后续恢复状态另见[2026-12-06 事故记录](incident-2026-12-06-draft-newlines.md)，不能据本交接推断原运行已通过。
