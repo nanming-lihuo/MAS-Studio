@@ -358,6 +358,9 @@ const deliveryEvidenceScope = computed(() => {
   const current = run.value?.run.data.candidate_version;
   return !checked || !current ? "unknown" : checked === current ? "current" : "historical";
 });
+const deliveryBlockedByEnvironment = computed(() =>
+  deliveryEvidenceScope.value === "current" && deliveryCheck.value?.blocking === "environment",
+);
 const projectRequest = latestRequest();
 const runRequest = latestRequest();
 const navigationRequest = latestRequest();
@@ -2221,8 +2224,8 @@ watch(() => creationDraft.value.orchestration, (value) => {
               >
                 {{ evidence.tests.passed ? "测试通过" : evidence.tests.infrastructure_failure ? "测试未能执行（环境）" : "测试未通过" }}
               </span>
-              <span v-if="deliveryCheck" class="status-chip" :class="deliveryEvidenceScope !== 'current' ? '' : deliveryCheck.passed ? 'passed' : 'tests_failed'">
-                {{ deliveryCheck.review_version ? 'Word 已独立审阅并归档' : deliveryEvidenceScope === 'historical' ? '历史候选实跑记录' : deliveryEvidenceScope === 'unknown' ? '实跑记录归属未知' : deliveryCheck.passed ? '成果实跑通过' : '成果实跑未通过' }}
+              <span v-if="deliveryCheck" class="status-chip" :class="deliveryEvidenceScope !== 'current' || deliveryBlockedByEnvironment ? '' : deliveryCheck.passed ? 'passed' : 'tests_failed'">
+                {{ deliveryCheck.review_version ? 'Word 已独立审阅并归档' : deliveryEvidenceScope === 'historical' ? '历史候选实跑记录' : deliveryEvidenceScope === 'unknown' ? '实跑记录归属未知' : deliveryBlockedByEnvironment ? '成果实跑未能执行（环境）' : deliveryCheck.passed ? '成果实跑通过' : '成果实跑未通过' }}
               </span>
               <span v-if="run.delivery?.blocked_by_repair_round" class="status-chip">
                 第 {{ run.delivery.blocked_by_repair_round }} 轮修复草稿待验收
@@ -4180,7 +4183,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
           <p class="run-diagnostic-message">{{ run.run.data.message }}</p>
           <section v-if="deliveryCheck">
             <h3>{{ deliveryCheck.review_version ? '最终 Word 交付' : '交付入口实跑' }}</h3>
-            <p><code>{{ deliveryCheck.entry || deliveryCheck.review_version }}</code> · {{ deliveryCheck.passed ? "通过" : "未通过" }}</p>
+            <p><code>{{ deliveryCheck.entry || deliveryCheck.review_version }}</code> · {{ deliveryCheck.passed ? "通过" : deliveryCheck.blocking === "environment" ? "未能执行（环境）" : "未通过" }}</p>
             <p v-if="deliveryCheck.error">{{ deliveryCheck.error }}</p>
             <p v-if="(deliveryCheck.consecutive_failures ?? 0) > 1">同类失败连续出现 {{ deliveryCheck.consecutive_failures }} 次。</p>
             <dl v-if="Object.keys(deliveryCheck.path_suggestions || {}).length">

@@ -1773,6 +1773,28 @@ def test_delivery_archives_partial_logs(store, tmp_path, monkeypatch, reason):
     assert bool(evidence.get("log_truncated")) is (reason == "limit")
 
 
+def test_environment_blocked_delivery_is_not_reported_as_a_failed_output(
+    store, tmp_path, monkeypatch
+):
+    runner = build_runner(store, tmp_path)
+    runner.project["data"].update(
+        delivery_entry="run.py", delivery_outputs=["result.csv"]
+    )
+    runner.update(project_snapshot=runner.project["data"])
+    write_batch(runner.work, {"run.py": "print('ok')\n"})
+    runner.seal("candidate")
+
+    async def refused(*_args, **_kwargs):
+        raise executors.ExecutionUnavailable("缺少所选语言的构建/测试环境")
+
+    monkeypatch.setattr(delivery, "run_batches", refused)
+    assert not asyncio.run(delivery.verify(runner))
+    data = runner.data()
+    assert data["delivery_check"]["blocking"] == "environment"
+    assert "未能执行（环境）" in data["message"]
+    assert "交付成果验收未通过" not in data["message"]
+
+
 def test_batch_budget_resume_and_verified_sources(store, tmp_path):
     runner = build_runner(store, tmp_path)
     runner.project["data"].update(
@@ -2265,6 +2287,62 @@ def test_unstartable_check_process_is_named_as_environment_not_a_defect(store, t
         assert "缺少所选语言的构建/测试环境" in result["error"]
         checks = store.get(record["id"])["data"]["development_checks"]
         assert checks[-1]["infrastructure_failure"] is True
+        feed = [
+            e for e in store.events(runner.id)
+            if e["type"] == "test.development_check"
+        ]
+        assert "缺少所选语言的构建/测试环境" in feed[-1]["data"]["message"]
+
+    asyncio.run(run())
+
+
+def test_file_setup_oserror_is_a_check_failure_not_an_environment_block(store, tmp_path, monkeypatch):
+    """A file-system error while assembling the draft says nothing about the
+    execution environment; only an OSError from the executor itself means no
+    source was evaluated."""
+    from mas import engine as engine_module
+
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    )
+
+    def broken_copy(*_args, **_kwargs):
+        raise OSError("草稿文件名在 Windows 上无效")
+
+    monkeypatch.setattr(engine_module, "copy_text", broken_copy)
+
+    async def run():
+        result = await runner.check_development_draft(
+            record, {"action": "regression", "files": {"draft.py": "value = 1\n"}},
+        )
+        assert result["passed"] is False
+        assert "infrastructure_failure" not in result
+        assert "草稿文件名在 Windows 上无效" in result["error"]
+
+    asyncio.run(run())
+
+
+def test_executor_oserror_is_an_environment_block(store, tmp_path, monkeypatch):
+    from mas import engine as engine_module
+
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    )
+
+    async def refused(*_args, **_kwargs):
+        raise OSError("进程被拒绝启动")
+
+    monkeypatch.setattr(engine_module, "execute", refused)
+
+    async def run():
+        result = await runner.check_development_draft(
+            record, {"action": "regression", "files": {"draft.py": "value = 1\n"}},
+        )
+        assert result["passed"] is False
+        assert result["infrastructure_failure"] is True
+        assert "进程被拒绝启动" in result["error"]
 
     asyncio.run(run())
 
@@ -2493,6 +2571,21 @@ def test_repair_runs_regression_before_publishing_and_retries_same_node(
         assert latest["fix_2"]["data"]["draft_checkpoint"]["revision"] == 3
         assert "review_r2" not in latest
     assert "fix_3" not in latest
+
+
+def test_run_report_names_environment_blocked_test(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    runner.update(status="failed")
+    node = runner.new_node({
+        "id": "tests", "kind": "tests", "title": "真实测试", "role": "执行测试",
+        "agent_id": "runtime", "depends_on": [], "mode": "single",
+    }, 1)
+    store.patch(node["id"], {"test_result": {
+        "passed": False, "infrastructure_failure": True, "exit_codes": [5]}})
+    runner.report()
+    text = (runner.root / "report.md").read_text(encoding="utf-8")
+    assert "测试验收未能执行（环境）" in text
+    assert "测试验收未通过" not in text
 
 
 def test_replan_reads_test_log_and_reevaluates_after_clarification(store, tmp_path):

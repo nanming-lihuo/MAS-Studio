@@ -15,11 +15,16 @@ def test_correction_targets(project, run, nodes):
         "failed", "cancelled", "interrupted", "limit_reached", "waiting_provider", "needs_input",
     } or not data.get("candidate_version") or not data.get("source_baseline_snapshot"):
         return []
-    failed_tests = any(
-        n["data"].get("code_version") == data["candidate_version"]
-        and (n["data"].get("test_result") or {}).get("passed") is False
-        for n in nodes
-    )
+    failed_tests = False
+    for n in nodes:
+        result = n["data"].get("test_result") or {}
+        if (
+            n["data"].get("code_version") == data["candidate_version"]
+            and result.get("passed") is False
+            and not result.get("infrastructure_failure")
+        ):
+            failed_tests = True
+            break
     audits = []
     if data.get('status') == 'needs_input':
         audits = [n['data'] for n in nodes

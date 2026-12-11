@@ -51,6 +51,14 @@ def test_real_test_result_closes_only_its_own_source_and_index_is_bounded(tmp_pa
     assert test_issue['status'] == 'fixed' and test_issue['fixed_version'] == 'v2'
 
 
+def test_environment_blocked_test_does_not_open_a_regression_issue(tmp_path):
+    store = Store(tmp_path / 'db.sqlite3')
+    blocked = observation(store, 'tests', 'v1', kind='tests',
+                          result={'passed': False, 'infrastructure_failure': True})
+    sync(store, [blocked])
+    assert entries(store, 'run', 'v1') == []
+
+
 def test_incomplete_review_or_unknown_test_usage_does_not_grant_resolution(tmp_path):
     store = Store(tmp_path / 'db.sqlite3')
     missing = observation(store, 'review', None, verdict='pass')
