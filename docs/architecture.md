@@ -1,6 +1,6 @@
 # MAS Studio 系统架构与设计规范
 
-本文包含设计目标。**当前代码结构、部署方式、一次任务的实际调用链及数据库/文件存储边界**见[系统架构与运行原理（当前实现）](system-overview.md)。当前行为及未完成工作以 [可靠性说明](reliability-status.md) 和 [实施台账](agent-guide-progress.md) 为准。尚未完成通用循环与能力声明重构，也未据此证明任意真实任务都能自主交付。
+本文包含设计目标。**当前代码结构、部署方式、一次任务的实际调用链及数据库/文件存储边界**见[系统架构与运行原理（当前实现）](system-overview.md)。当前能力与未完成项以[当前状态](current-status.md)和[可靠性说明](reliability-status.md)为准；[实施台账](agent-guide-progress.md)是阶段历史记录。尚未完成通用循环与能力声明重构，也未据此证明任意真实任务都能自主交付。
 
 MAS Studio 是一个在本地运行的**通用多智能体成果生产工场（Universal Multi-Agent Outcome Platform）**。本文档阐明系统的顶层架构设计、核心子系统协作逻辑与关键技术规范。
 
@@ -191,7 +191,7 @@ sequenceDiagram
 
 ## 后续维护：大文件模块化评估（待排期，暂不实施）
 
-当前体量（2026-12-11 统计）：`backend/mas/engine.py` 约 4416 行、`backend/mas/api.py` 约 3600 行、`frontend/src/App.vue` 约 4539 行，`providers.py`、`assistant.py` 也已超过千行。结论：**模块化拆分可行且有必要，但应渐进拆分，不做一次性大重构**。
+当前体量（2026-12-11 统计）：`backend/mas/engine.py` 约 4416 行、`backend/mas/api.py` 约 3610 行、`frontend/src/App.vue` 约 4647 行，`providers.py`、`assistant.py` 也已超过千行。结论：**模块化拆分可行且有必要，但应渐进拆分，不做一次性大重构**。已完成的示范是把实时活动映射抽为 `frontend/src/nodeActivity.ts` 纯函数并配单测，后续按同一方式推进。
 
 - **优先级建议**：
   1. `App.vue`：先按标签页/面板拆组件，再把项目表单、运行轮询、助手对话、文件工作区等状态迁入 composable，风险最低、收益直观。
