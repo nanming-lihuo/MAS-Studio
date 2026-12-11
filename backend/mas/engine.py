@@ -2276,6 +2276,21 @@ class Runner:
             result["error"] = str(exc) or "草稿自检超时"
         finally:
             payload = output.finish() if output else b""
+        # A check that produced no output and exited with something other than
+        # the documented failure code did not evaluate the source at all (for
+        # example a denied process start). Reporting it as "check failed" makes
+        # the agent repair a defect that was never observed.
+        if (
+            not result.get("passed")
+            and not payload
+            and any(code not in (0, 1) for code in result.get("exit_codes") or [])
+        ):
+            codes = ", ".join(str(code) for code in result["exit_codes"])
+            result["infrastructure_failure"] = True
+            result["error"] = (
+                f"检查未能执行：进程以退出码 {codes} 结束且没有任何输出。"
+                "这通常表示执行环境拒绝启动进程或未给出诊断，不能证明源码有缺陷；不要据此修改源码。"
+            )
         if command_started or payload:
             log_kind = "submission-check" if submission else "development-check"
             result["log"] = self.artifact(
@@ -2751,12 +2766,28 @@ class Runner:
                                     "syntax": "语法检查",
                                     "short": "短测",
                                 }[validation["action"]]
-                                feedback = (
-                                    f"提交前{check_name}未通过，请在同一节点继续局部修复。"
-                                    "待修文件已保存为草稿。\n"
-                                    + (validation.get("error") or validation.get("log") or "")
-                                    + "\n" + validation.get("excerpt", "")
-                                )
+                                if validation.get("infrastructure_failure"):
+                                    feedback = (
+                                        f"提交前{check_name}未能执行，源码未被评估。"
+                                        "这是执行环境问题，不是源码缺陷：不要修改源码。"
+                                        "可稍后重试同一检查；若持续失败，请如实说明检查未执行，不要声称通过。\n"
+                                        + (validation.get("error") or "")
+                                    )
+                                    terminal = (
+                                        f"节点提交前{check_name}未能执行（非源码缺陷），草稿已保存。"
+                                        + (validation.get("error") or "")
+                                    )
+                                else:
+                                    feedback = (
+                                        f"提交前{check_name}未通过，请在同一节点继续局部修复。"
+                                        "待修文件已保存为草稿。\n"
+                                        + (validation.get("error") or validation.get("log") or "")
+                                        + "\n" + validation.get("excerpt", "")
+                                    )
+                                    terminal = (
+                                        f"节点提交前{check_name}仍未通过，草稿已保存，可继续同一节点。"
+                                        + (" 日志：" + validation["log"] if validation.get("log") else "")
+                                    )
                                 if definition.get("mode", "single") == "single":
                                     NodeSession(
                                         self.store, self.store.get(record["id"]),
@@ -2764,10 +2795,7 @@ class Runner:
                                     ).append("user", feedback, kind="validation_error")
                                 check_failures += 1
                                 if check_failures >= response_attempts:
-                                    raise DomainError(
-                                        f"节点提交前{check_name}仍未通过，草稿已保存，可继续同一节点。"
-                                        + (" 日志：" + validation["log"] if validation.get("log") else "")
-                                    )
+                                    raise DomainError(terminal)
                                 prompt += "\n" + feedback
                                 continue
                         break

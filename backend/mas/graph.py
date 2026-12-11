@@ -172,6 +172,10 @@ def on_demand_template():
     graph["nodes"][0].update({
         "id": "chief", "title": "主智能体", "agent_id": "chief",
         "kind": "implementation",
+        # A single mixed chief has no separate tests node, so it must author and
+        # run its own tests. Preplanned graphs keep the "no tests/" rule because
+        # a dedicated tests node owns them.
+        "owns_tests": True,
         "role": (
             "按确认需求完成同一交付目标：软件任务交付可运行源码及配套 README/使用说明，并按平台权限执行适用检查；"
             "非软件任务交付需求相关文件，不生成无关代码。读取证据后自行判断是否需要只读专家核查；"

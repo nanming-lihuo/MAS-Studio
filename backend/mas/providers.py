@@ -604,11 +604,19 @@ class Providers:
                     )
                 last_flush = time.monotonic()
 
-        output_limit_message = (
-            f"模型报告达到输出上限（请求上限 {max_output:,} Token）"
-            if max_output
-            else "模型报告达到供应商的输出上限（平台未指定单次上限）"
-        )
+        def limit_message():
+            # Reasoning tokens count against the same output cap on thinking
+            # models. Without this hint an empty answer looks like a provider
+            # bug, when the run simply spent its whole budget on reasoning.
+            if not max_output:
+                return "模型报告达到供应商的输出上限（平台未指定单次上限）"
+            if not text:
+                return (
+                    f"模型报告达到输出上限（请求上限 {max_output:,} Token），"
+                    "且没有任何可见输出：推理模型的思考内容也计入该上限，"
+                    "可提高单次输出上限或降低思考强度后重试"
+                )
+            return f"模型报告达到输出上限（请求上限 {max_output:,} Token）"
 
         def consume(value):
             nonlocal text, usage, finished, anthropic_stop_reason
@@ -621,7 +629,7 @@ class Providers:
                 if kind == "response.incomplete" or status == "incomplete":
                     reason = (response.get("incomplete_details") or {}).get("reason")
                     if reason == "max_output_tokens":
-                        raise OutputLimitReached(output_limit_message, 502)
+                        raise OutputLimitReached(limit_message(), 502)
                     if reason == "content_filter":
                         raise ProviderFailure("模型服务因内容过滤停止生成", 502)
                     raise ProviderFailure("模型服务将响应标记为未完成，原因未识别", 502)
@@ -669,7 +677,7 @@ class Providers:
                     usage = {**usage, **(value.get("usage") or {})}
                     anthropic_stop_reason = (value.get("delta") or {}).get("stop_reason")
                     if anthropic_stop_reason == "max_tokens":
-                        raise OutputLimitReached(output_limit_message, 502)
+                        raise OutputLimitReached(limit_message(), 502)
                     if anthropic_stop_reason == "tool_use":
                         raise ProviderFailure("模型返回原生工具调用，当前平台请求未声明该工具", 502)
                 elif kind == "message_stop":
@@ -680,7 +688,7 @@ class Providers:
                     usage = value.get("usage") or usage
                     anthropic_stop_reason = value.get("stop_reason")
                     if anthropic_stop_reason == "max_tokens":
-                        raise OutputLimitReached(output_limit_message, 502)
+                        raise OutputLimitReached(limit_message(), 502)
                     if anthropic_stop_reason == "tool_use":
                         raise ProviderFailure("模型返回原生工具调用，当前平台请求未声明该工具", 502)
                     finished = anthropic_stop_reason == "end_turn"
@@ -692,7 +700,7 @@ class Providers:
                         if not part.get("thought")
                     )
                     if candidate.get("finishReason") == "MAX_TOKENS":
-                        raise OutputLimitReached(output_limit_message, 502)
+                        raise OutputLimitReached(limit_message(), 502)
                     if candidate.get("finishReason"):
                         finished = True
                 usage = value.get("usageMetadata", usage)
@@ -705,7 +713,7 @@ class Providers:
                     if isinstance(content, str):
                         text += content
                     if choice.get("finish_reason") == "length":
-                        raise OutputLimitReached(output_limit_message, 502)
+                        raise OutputLimitReached(limit_message(), 502)
                     if choice.get("finish_reason"):
                         finished = True
             if len(text) > 1_500_000:

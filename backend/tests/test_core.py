@@ -2155,6 +2155,39 @@ def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp
     assert len(store.get(record["id"])["data"]["development_checks"]) == 2
 
 
+def test_unexecutable_check_is_not_reported_as_a_source_defect(store, tmp_path, monkeypatch):
+    """A denied process start must not read as "your syntax is wrong".
+
+    The observed failure was a check that exited 5 with no output at all. The
+    agent then spent its whole step budget repairing source that never failed,
+    so the platform has to name the difference.
+    """
+    from mas import engine as engine_module
+
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    )
+
+    async def fake_execute(*_args, **_kwargs):
+        return {"passed": False, "exit_codes": [5], "total": 0, "skipped": 0,
+                "log": "", "commands": []}
+
+    monkeypatch.setattr(engine_module, "execute", fake_execute)
+
+    async def run():
+        result = await runner.check_development_draft(
+            record,
+            {"action": "syntax", "target": "draft.py", "files": {"draft.py": "value = 1\n"}},
+        )
+        assert result["passed"] is False
+        assert result["infrastructure_failure"] is True
+        assert "检查未能执行" in result["error"]
+        assert "不要据此修改源码" in result["error"]
+
+    asyncio.run(run())
+
+
 def test_node_check_budget_resume_and_amendment_preserve_accumulated_checks(store, tmp_path):
     runner = build_runner(store, tmp_path)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")

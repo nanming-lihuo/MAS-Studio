@@ -38,7 +38,14 @@ def stage_instruction(node, executor, profile):
             "问题须有原文证据，未知事实不得当作已核实。结论只适用于本次目标产物版本。"
         )
     if kind == "implementation":
-        return f"实现 {executor} 项目，严格遵循接口和已有代码；只写产品代码、README、必要构建清单，不写 tests/ 测试。先用草稿工具自检并根据日志修复，再提交检查点及 summary；平台会对实际提交的文件复核。返工时先核对失败断言与原需求是否一致，不能改变需求规定的公式或参数去迁就无依据的断言，冲突须给出原文和实测证据。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
+        scope = (
+            "本节点是唯一交付者，没有独立的测试节点：除产品代码和 README 外，"
+            "须自行新建覆盖关键行为的可运行测试文件（置于 tests/），并实际执行；"
+            "不得修改平台冻结的既有基线测试。"
+            if node.get("owns_tests")
+            else "只写产品代码、README、必要构建清单，不写 tests/ 测试。"
+        )
+        return f"实现 {executor} 项目，严格遵循接口和已有代码；{scope}先用草稿工具自检并根据日志修复，再提交检查点及 summary；平台会对实际提交的文件复核。返工时先核对失败断言与原需求是否一致，不能改变需求规定的公式或参数去迁就无依据的断言，冲突须给出原文和实测证据。文件归属：{node.get('owned_files') or '本实现者负责产品文件'}。"
     if kind == "review":
         if profile in {"patch", "adaptive", "direct"}:
             return "只读评审冻结候选的局部改动和兼容性。输出 verdict=pass|changes_requested、issues=[{severity,requirement,file,quote,verification,description}]、简短的 summary 和 files={}。阻断问题必须有代码证据和具体影响。"

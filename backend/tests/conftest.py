@@ -7,7 +7,10 @@ import time
 os.environ["MAS_DATA_DIR"] = tempfile.mkdtemp(prefix="mas-test-session-")
 os.environ["MAS_DISABLE_WORKER"] = "1"
 
-_progress = {"total": 0, "done": 0, "seen": set(), "started": time.monotonic(), "current": None}
+_progress = {
+    "total": 0, "done": 0, "seen": set(), "started": time.monotonic(),
+    "current": None, "failed": 0, "skipped": 0,
+}
 _stop_heartbeat = threading.Event()
 
 
@@ -28,6 +31,13 @@ def pytest_sessionstart(session):
 
 def pytest_sessionfinish(session, exitstatus):
     _stop_heartbeat.set()
+    total = _progress["total"] or _progress["done"]
+    elapsed = time.monotonic() - _progress["started"]
+    sys.stderr.write(
+        f"\n[progress] finished {_progress['done']}/{total} in {elapsed:.0f}s, "
+        f"failed {_progress['failed']}, skipped {_progress['skipped']}\n"
+    )
+    sys.stderr.flush()
 
 
 def pytest_runtest_logstart(nodeid, location):
@@ -52,21 +62,27 @@ def pytest_runtest_logreport(report):
         return
     _progress["seen"].add(report.nodeid)
     _progress["done"] += 1
+    if report.failed:
+        _progress["failed"] += 1
+    if report.skipped:
+        _progress["skipped"] += 1
     done = _progress["done"]
     total = _progress["total"] or done
     tty = sys.stderr.isatty()
-    if not tty and done != total and done % 20:
+    # A failure is always worth a line of its own, even when output is piped.
+    if not tty and not report.failed and done != total and done % 20:
         return
     percent = done * 100 // total
     width = 24
     filled = width * done // total
     label = report.nodeid.split("::")[-1].encode("ascii", "replace").decode()
     elapsed = time.monotonic() - _progress["started"]
+    eta = elapsed / done * (total - done) if done else 0.0
     state = "FAIL" if report.failed else "skip" if report.skipped else "ok"
     sys.stderr.write(
         ("\r" if tty else "\n")
         + f"[{'#' * filled}{'-' * (width - filled)}] {percent:3d}% "
-        f"{done}/{total} {elapsed:5.0f}s {state:4s} {label[:72]}"
+        f"{done}/{total} {elapsed:5.0f}s eta {eta:4.0f}s {state:4s} {label[:72]}"
         + ("" if tty and done != total else "\n")
     )
     sys.stderr.flush()
