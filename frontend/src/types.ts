@@ -232,6 +232,8 @@ export interface RunDetail {
       total: number;
       skipped: number;
       exit_codes: number[];
+      infrastructure_failure?: boolean;
+      error?: string;
     };
     review?: "pass" | "changes_requested";
     review_reports?: { title: string; path: string }[];

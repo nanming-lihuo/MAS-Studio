@@ -69,6 +69,34 @@ from .resources import Resources, ResourceLimitExceeded, VISUAL_SKILL_REF
 from .tool_runtime import ToolRuntime, recover as recover_tool
 from .skills import DOCUMENT_VISUAL_SKILL, catalog as skill_catalog, for_node
 
+def test_result_infrastructure_failure(result):
+    """A test process that died outside exit codes (0, 1) without output
+    proves nothing about the tests — it names the environment, not them."""
+    return (
+        result.get("passed") is False
+        and not (result.get("log") or "").strip()
+        and any(c not in (0, 1) for c in result.get("exit_codes") or [])
+    )
+
+
+def tagged_test_result(result):
+    """Store a test execution result with the environment-block marker.
+
+    check_development_draft already tags that situation; without the same
+    marker here the evidence page and summaries would call an
+    environment-blocked run a test failure.
+    """
+    tagged = {k: v for k, v in result.items() if k != "log"}
+    if test_result_infrastructure_failure(result):
+        tagged["infrastructure_failure"] = True
+        tagged.setdefault(
+            "error",
+            "测试进程未能执行：进程以异常退出码结束且没有任何输出。"
+            "这通常是执行环境问题，不能证明测试失败；不要据此修改源码。",
+        )
+    return tagged
+
+
 def _parse_error_may_contain_edit(text):
     """Only dismiss edit ambiguity for a complete, isolated non-edit envelope.
 
@@ -688,7 +716,7 @@ class Runner:
                     {
                         "status": "completed",
                         "summary": f"原有回归实际执行 {result['total']} 条，通过：{result['passed']}",
-                        "test_result": {k: v for k, v in result.items() if k != "log"},
+                        "test_result": tagged_test_result(result),
                         # Baseline execution does not start a stage attempt.
                         "test_result_attempt": None,
                         "ended_at": now(),
@@ -3175,7 +3203,7 @@ class Runner:
                     json.dumps(self.suite_manifest(test_root), sort_keys=True)
                 )
                 result.update(
-                    test_result={k: v for k, v in test.items() if k != "log"},
+                    test_result=tagged_test_result(test),
                     test_result_attempt=attempt,
                     code_version=data["candidate_version"],
                     tests_hash=tests_hash,
@@ -3183,6 +3211,10 @@ class Runner:
                 result["summary"] = (
                     f"实际运行 {test['total']} 条测试，跳过 {test['skipped']}，通过：{test['passed']}"
                 )
+                if test_result_infrastructure_failure(test):
+                    result["summary"] = (
+                        "测试进程未能执行（执行环境拒绝启动进程，测试未被评估）"
+                    )
                 if test.get("integrity_changes"):
                     result["summary"] = (
                         "受测文件在验收期间发生变化，交付已阻止："

@@ -2217,9 +2217,9 @@ watch(() => creationDraft.value.orchestration, (value) => {
               <span
                 v-if="evidence?.tests"
                 class="status-chip"
-                :class="evidence.tests.passed ? 'passed' : 'tests_failed'"
+                :class="evidence.tests.passed ? 'passed' : evidence.tests.infrastructure_failure ? '' : 'tests_failed'"
               >
-                {{ evidence.tests.passed ? "测试通过" : "测试未通过" }}
+                {{ evidence.tests.passed ? "测试通过" : evidence.tests.infrastructure_failure ? "测试未能执行（环境）" : "测试未通过" }}
               </span>
               <span v-if="deliveryCheck" class="status-chip" :class="deliveryEvidenceScope !== 'current' ? '' : deliveryCheck.passed ? 'passed' : 'tests_failed'">
                 {{ deliveryCheck.review_version ? 'Word 已独立审阅并归档' : deliveryEvidenceScope === 'historical' ? '历史候选实跑记录' : deliveryEvidenceScope === 'unknown' ? '实跑记录归属未知' : deliveryCheck.passed ? '成果实跑通过' : '成果实跑未通过' }}
@@ -2987,6 +2987,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 "
                 :graph="canvasGraph"
                 :runtime="runtimeMode ? run?.nodes : undefined"
+                :runtime-round="runtimeMode ? visibleRunRound : undefined"
                 :activity="runtimeMode ? run?.node_activity : undefined"
                 :caption="
                   runtimeMode && visibleRunRound > 1
