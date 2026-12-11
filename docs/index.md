@@ -13,6 +13,6 @@
 | **维护与排障** | [恢复事务](runtime-recovery-notes.md) · [存储升级](storage-upgrades.md) · [文件保留](file-retention.md) · [前端加载性能](frontend-performance.md) · [节点能力审计](task-capability-audit.md) |
 | **案例与成本证据** | [全新任务验收](fresh-task-acceptance.md) · [最优化案例](optimization-case-study.md) · [跨轮 Token 核查](iteration-cost-audit.md) |
 | **演示与历史记录** | [验收演示手册](demo-runbook-2026-12-15.md) · [历史记录与归档](history.md) |
-| **计划与研究** | [冻结的里程碑与验收台账](milestone-plan.md) · [长期路线与研究方向](roadmap.md) · [历史实施台账](agent-guide-progress.md) |
+| **计划与研究** | [里程碑进度总览与冻结台账](milestone-plan.md) · [长期路线与研究方向](roadmap.md) · [历史实施台账](agent-guide-progress.md) |
 
 本导航只负责选择阅读入口；专业操作、实现细节、当前状态和历史证据分别以对应专题页为准。历史计划与日期型记录不会自动成为当前排期。
