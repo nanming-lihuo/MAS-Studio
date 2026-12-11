@@ -2239,6 +2239,36 @@ def test_unexecutable_check_is_not_reported_as_a_source_defect(store, tmp_path, 
     asyncio.run(run())
 
 
+def test_unstartable_check_process_is_named_as_environment_not_a_defect(store, tmp_path, monkeypatch):
+    """A refused spawn raises before any exit code exists, so the exit-code
+    heuristic cannot see it; it must still read as an environment block rather
+    than a check the draft failed."""
+    from mas import engine as engine_module
+    from mas.executors import ExecutionUnavailable
+
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    )
+
+    async def refused(*_args, **_kwargs):
+        raise ExecutionUnavailable("缺少所选语言的构建/测试环境")
+
+    monkeypatch.setattr(engine_module, "execute", refused)
+
+    async def run():
+        result = await runner.check_development_draft(
+            record, {"action": "regression", "files": {"draft.py": "value = 1\n"}},
+        )
+        assert result["passed"] is False
+        assert result["infrastructure_failure"] is True
+        assert "缺少所选语言的构建/测试环境" in result["error"]
+        checks = store.get(record["id"])["data"]["development_checks"]
+        assert checks[-1]["infrastructure_failure"] is True
+
+    asyncio.run(run())
+
+
 def test_node_check_budget_resume_and_amendment_preserve_accumulated_checks(store, tmp_path):
     runner = build_runner(store, tmp_path)
     definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")

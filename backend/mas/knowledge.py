@@ -242,6 +242,12 @@ def _observation(row):
                                          else evidence.get('code_version'))
         item[evidence_key] = {'passed': evidence['passed'], 'code_version': candidate_version,
                               'version_available': candidate_version is not None}
+        # An execution that never started proves nothing about the code, so the
+        # observation text must name the environment instead of calling it a
+        # failure. Only node results carry the marker: a delivery check keeps
+        # the gate-refusal wording even when its process was blocked.
+        if row['kind'] == 'node' and evidence.get('infrastructure_failure') is True:
+            item[evidence_key]['infrastructure_failure'] = True
     return item
 
 
