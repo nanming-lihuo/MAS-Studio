@@ -14,7 +14,7 @@
 
 ## 星辰 Anthropic Messages
 
-本机供应商 `teleai` 已登记，地址为 `https://api-maas.teleai.com.cn/v1`，协议为 Anthropic Messages；密钥在服务端加密保存，设置页只显示已保存状态，不回传明文。保留现有默认供应商，项目或节点可单独选择星辰。官方当前确认此协议支持 `Xing4.0-29B-A4B`、`TeleChat3-438B-A24B`、`Xing4.1-Preview`；模型列表过滤掉同一账号返回但不适用于 Messages 的视频、视觉等模型。运行时使用 `/v1/messages`、`x-api-key` 和独立 `system` 字段。流式思考块不拼入可见正文，最终用量按 `input_tokens + output_tokens` 记录；缺少最终用量时保留未知预留。
+本机供应商 `teleai` 已登记，地址为 `https://api-maas.teleai.com.cn/v1`，协议为 Anthropic Messages；密钥在服务端加密保存，设置页只显示已保存状态，不回传明文。截至 2026-12-11，本机默认供应商为 `teleai`、默认模型 `Xing4.1-Preview`；项目或节点仍可单独选择并覆盖。官方当前确认此协议支持 `Xing4.0-29B-A4B`、`TeleChat3-438B-A24B`、`Xing4.1-Preview`；模型列表过滤掉同一账号返回但不适用于 Messages 的视频、视觉等模型。运行时使用 `/v1/messages`、`x-api-key` 和独立 `system` 字段。流式思考块不拼入可见正文，最终用量按 `input_tokens + output_tokens` 记录；缺少最终用量时保留未知预留。
 
 `Xing4.1-Preview` 的本机小请求已成功：默认思考时，一个简短 JSON 问题约 2.08 秒、输入 25/输出 92 Token；明确关闭思考时约 0.61 秒、输入 23/输出 9 Token。这只是当时网络与简单任务的单次观察。另一道代码问题约 1.14 秒，回答内容正确但带 JSON 代码围栏；历史标记提取约 0.75 秒，只返回纯文本，未遵循要求的 JSON 包装。平台可解析完整围栏 JSON，但不能把纯文本当成合法工具动作。后续需用真实项目任务检验结构化输出、工具调用和交付质量。
 

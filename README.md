@@ -137,6 +137,8 @@ python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 
 完整分类导航见 [文档索引](docs/index.md)。
 
+- [当前状态与未完成项](docs/current-status.md)：当前能力、最近真实运行、验证口径和下一步边界
+- [历史记录索引](docs/history.md)：按日期归档的交接、事故、验收与汇报材料
 - [系统架构与运行原理（当前实现）](docs/system-overview.md)：说明前后端、API/Worker、SQLite/文件存储和一次任务的真实运行路径
 - [系统核心架构设计规范](docs/architecture.md)：深入拆解成果驱动模型、有界状态机与会话连续机制
 - [新旧需求统一里程碑](docs/milestone-plan.md)：当前顺序、原工作包映射、依赖与阶段退出标准
@@ -145,17 +147,17 @@ python -m uvicorn mas.api:app --host 127.0.0.1 --port 8877
 - [跨轮 Token 与读取核查](docs/iteration-cost-audit.md)：实际用量、未知额度和会话历史重放的诊断方法
 - [真实实验案例与复核方法](docs/optimization-case-study.md)：平台截图、实验结果、独立验证与现有功能
 - [下游向上游澄清](docs/upstream-clarification.md)：减少交接猜测的只读问答设计、实现进度及验证边界
-- [角色知识与技能沉淀](docs/role-knowledge.md)：三种架构共用的知识分层、证据核验与版本撤回计划（尚未开发）
-- [当前交接状态](docs/current-status.md)：实验最终状态、成果位置与剩余待办
+- [角色知识与技能沉淀](docs/role-knowledge.md)：知识分层、证据核验与版本撤回计划；首期推进中，自动复用仍关闭
 - [能力矩阵与验证范围](docs/requirements.md)：当前支持的多语言、执行隔离与产物验证边界
 - [模型与运行预算设置](docs/model-settings.md)：多级思考强度、单次输出放宽与 Token 治理策略
 - [执行验收与回归操作](docs/platform-validation.md)：自动化测试套件与浏览器端到端测试运行指南
+- [可靠性与验收边界](docs/reliability-status.md)：怎样区分节点完成、测试通过、实跑和领域验收
 
 ---
 
 ## 开发与自测
 
-在仓库根目录下运行全量质量保障套件：
+在仓库根目录下运行质量保障套件。开发阶段优先运行与改动相关的测试文件；发布或用户明确要求时再跑全量：
 
 ```powershell
 # 安装开发依赖；测试数量以当前收集结果为准
@@ -171,7 +173,7 @@ npm run build
 Pop-Location
 ```
 
-可靠性改造的实际状态、验证范围和待完成项见 [实施台账](docs/agent-guide-progress.md) 与 [可靠性说明](docs/reliability-status.md)。Windows CI 已在 PR #1 的提交上通过；后续改动仍须按实际提交重新验证。
+后端测试会输出 `[progress]` 百分比、完成数、耗时和当前用例；超过 60 秒的单测会打印心跳，便于区分慢用例和卡死。当前状态与未完成项以[当前状态](docs/current-status.md)为准；[可靠性说明](docs/reliability-status.md)解释验收层次。Windows CI 已在 PR #1 的提交上通过；后续改动仍须按实际提交重新验证。
 
 ---
 
