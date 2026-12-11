@@ -2012,8 +2012,16 @@ class Runner:
                 .as_posix()
                 .casefold()
             )
-            if normalized.startswith(("tests/", "src/test/", "docs/")):
+            if normalized.startswith("docs/"):
                 raise DomainError("实现者不得修改测试或阶段文档")
+            if normalized.startswith(("tests/", "src/test/")):
+                if not definition.get("owns_tests"):
+                    raise DomainError("实现者不得修改测试或阶段文档")
+                # The single mixed chief has no tests node, so it authors its
+                # own tests — but only as new files. Existing regressions stay
+                # frozen exactly as for a dedicated tests node.
+                if safe_path(self.work, path).exists():
+                    raise DomainError("本节点自证测试只能新增文件，不得覆盖既有测试")
             if owned and path not in owned:
                 raise DomainError("实现者越过 declared owned_files")
 
