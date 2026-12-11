@@ -12,7 +12,7 @@
 
 | 日期 | 项目/运行 | 结果 | 证据边界 |
 |---|---|---|---|
-| 2026-12-11 | 委派收益探针（8 个项目，`70c9ccf1…` 为主实验） | 0 次委派；唯一完整产出（gpt-6.2-sol）交付了 `clean.py`、`cleaned.csv`、`audit.md`、`README.md` | 八次运行均未出现 `orchestration.delegate_*`；卡点依次为输出预算、JSON 遵从、虚构路径、限流、检查进程无法启动。**不构成委派有效证据**；详见[按需交接 7.7](handoff-2026-12-09-on-demand-orchestration.md#77-委派真实收益探针2026-12-118-次真实运行0-次委派) |
+| 2026-12-11 | 委派收益探针（8 个项目，主实验 `70c9ccf1…` / `6494a1bf81b04025`） | `passed` 并交付：`clean.py`、`cleaned.csv`（48 行，7.6–26.3°C，无越界）、`audit.md`、`README.md` | 八次运行均未出现 `orchestration.delegate_*`；卡点依次为输出预算、JSON 遵从、虚构路径、限流、检查进程无法启动。交付证明**按需架构可在受限环境下完成含证据审计的真实交付**，不构成委派有效证据；详见[按需交接 7.7](handoff-2026-12-09-on-demand-orchestration.md#77-委派真实收益探针2026-12-118-次真实运行0-次委派) |
 | 2026-12-11 | 实时活动区验证（`d585dbbd5da7446b`）/ `1d9ad6f780e54bea` | `on_demand + adaptive`，运行 `passed`，候选 `52153875…` 已交付 | 主节点完成了代码与 README；委派记录为 `delegate_started → delegate_retry → delegate_failed(unknown)`。根因已核查：首次是旧版本未支持的 XML 工具方言，纠正调用是连接阶段超时（请求未发出），而运行版本尚无恢复工具；详见[按需交接 7.6.1](handoff-2026-12-09-on-demand-orchestration.md#761-委派失败根因核查2026-12-11) |
 | 2026-12-07 | 气温 v2 / `5047a5cbdfc546be` | `passed`，交付 `气温预测课程设计报告-v2.docx`（892,754 字节） | 反复中断后沿同一运行恢复，协调节点真实触发并通过；详见 [v2 交接](handoff-2026-12-07-v2-delivered.md) |
 | 2026-12-01 | 最优化实验 / `900cda241cb9401c` | 已交付，13 项成果独立复核 | 在外部 GPT 辅助调控与平台修复过程中完成，不等于平台自主端到端验收；详见[最优化案例](optimization-case-study.md) |
