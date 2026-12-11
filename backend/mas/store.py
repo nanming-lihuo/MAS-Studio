@@ -27,7 +27,7 @@ def uid():
 # Events that describe actually executed work, not model plans or raw stream
 # deltas. Shared by the node-card latest marker and the live activity feed.
 ACTIVITY_EVENT_TYPES = (
-    "call.started", "call.completed", "call.failed",
+    "call.started", "call.completed", "call.failed", "call.budget_released",
     "node.started", "node.completed", "node.failed", "node.interrupted",
     "node.error", "node.tool_prepared", "node.tool_started", "node.tool_result",
     "node.resource_read",

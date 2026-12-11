@@ -899,6 +899,16 @@ class Providers:
                 patch["usage_known"] = True
                 patch["usage"] = {}
             self.store.patch(call_id, patch)
+            if run_id:
+                # The live activity feed pairs call.started with a terminal
+                # event to show duration and outcome. Without this record a
+                # failed call would hang as "调用模型" forever in the feed.
+                self.store.event(
+                    run_id,
+                    "call.failed",
+                    {"call_id": call_id, "error": message},
+                    node_id,
+                )
             if unbilled:
                 self.store.settle_tokens(run_id, reservation, 0, node_id=node_id)
                 self.store.event(

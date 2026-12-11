@@ -74,6 +74,22 @@ def test_explicit_rejection_releases_reservation(tmp_path, status):
                 if e["type"] == "call.budget_released"
             ]
             assert released
+            # The live feed needs a terminal record per call; without it a
+            # failed call would hang as "调用模型" with no duration pair.
+            # A rejected call may sit at the head of a retry chain, so match
+            # by call_id rather than by position.
+            failed_events = {
+                e["data"]["call_id"]
+                for e in store.events(run["id"])
+                if e["type"] == "call.failed"
+            }
+            assert raised.value.call_id in failed_events
+            match = next(
+                e for e in store.events(run["id"])
+                if e["type"] == "call.failed"
+                and e["data"]["call_id"] == raised.value.call_id
+            )
+            assert match["data"]["error"] == f"模型服务 HTTP {status}"
         finally:
             await runner.cleanup()
 
