@@ -1048,13 +1048,22 @@ def test_interrupted_provider_call_retains_visible_partial_output_and_reservatio
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            call = store.list("call", parent_id=run["id"])[0]["data"]
+            record = store.list("call", parent_id=run["id"])[0]
+            call = record["data"]
             assert (
                 call["status"] == "interrupted"
                 and call["output"] == "partial"
                 and not call["usage_known"]
             )
             assert store.get(run["id"])["data"]["tokens_charged"] >= 512
+            interrupted = [
+                e for e in store.events(run["id"])
+                if e["type"] == "call.failed"
+                and e["data"]["call_id"] == record["id"]
+            ]
+            assert interrupted
+            assert interrupted[-1]["data"]["status"] == "interrupted"
+            assert "中断" in interrupted[-1]["data"]["error"]
         finally:
             finish.set()
             await server.cleanup()

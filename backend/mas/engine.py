@@ -2376,7 +2376,7 @@ class Runner:
         self.event(
             "test.submission_check" if submission else "test.development_check",
             (
-                "检查未能执行（执行环境拒绝启动进程，源码未被评估）"
+                "检查未能执行（进程异常结束且无输出，源码未被评估）"
                 if result.get("infrastructure_failure")
                 else "草稿自检通过"
                 if result["passed"]
@@ -3213,7 +3213,7 @@ class Runner:
                 )
                 if test_result_infrastructure_failure(test):
                     result["summary"] = (
-                        "测试进程未能执行（执行环境拒绝启动进程，测试未被评估）"
+                        "测试进程未能执行（进程异常结束且无输出，测试未被评估）"
                     )
                 if test.get("integrity_changes"):
                     result["summary"] = (

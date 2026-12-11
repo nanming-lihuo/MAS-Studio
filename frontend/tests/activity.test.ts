@@ -65,6 +65,21 @@ test("unknown usage stays explicit instead of showing empty tokens", () => {
   assert.equal(item.detail, "用量未知");
 });
 
+test("cancelled model calls are shown as interrupted, not failed", () => {
+  const item = describeActivity({
+    type: "call.failed",
+    data: { status: "interrupted", error: "模型请求已中断" },
+  });
+  assert.equal(item.title, "模型调用已中断");
+  assert.equal(item.tone, "warn");
+  const failed = describeActivity({
+    type: "call.failed",
+    data: { status: "failed", error: "模型服务 HTTP 500" },
+  });
+  assert.equal(failed.title, "模型调用失败");
+  assert.equal(failed.tone, "failed");
+});
+
 test("serialized command arrays are displayed as one command line", () => {
   const item = describeActivity({
     type: "test.command_started",

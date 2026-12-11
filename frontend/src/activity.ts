@@ -112,7 +112,9 @@ export function describeActivity(event?: { type: string; data?: any } | null): A
         tone: "success",
       };
     case "call.failed":
-      return { title: "模型调用失败", detail: clip(data.error || message), tone: "failed" };
+      return data.status === "interrupted"
+        ? { title: "模型调用已中断", detail: clip(data.error || message), tone: "warn" }
+        : { title: "模型调用失败", detail: clip(data.error || message), tone: "failed" };
     case "call.budget_released":
       return { title: "释放调用预留用量", detail: clip(data.reason || message), tone: "warn" };
     case "node.started":
