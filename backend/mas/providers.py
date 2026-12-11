@@ -903,10 +903,20 @@ class Providers:
                 # The live activity feed pairs call.started with a terminal
                 # event to show duration and outcome. Without this record a
                 # failed call would hang as "调用模型" forever in the feed.
+                # A cancellation is not a failure: keep the terminal status so
+                # the UI can say the request was interrupted.
                 self.store.event(
                     run_id,
                     "call.failed",
-                    {"call_id": call_id, "error": message},
+                    {
+                        "call_id": call_id,
+                        "error": message,
+                        "status": (
+                            "interrupted"
+                            if isinstance(e, asyncio.CancelledError)
+                            else "failed"
+                        ),
+                    },
                     node_id,
                 )
             if unbilled:

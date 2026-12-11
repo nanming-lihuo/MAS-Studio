@@ -68,7 +68,7 @@ function activityLabel(activity?: { type: string; data: any }): string {
   switch (activity.type) {
     case "call.started": text = "模型调用中…"; break;
     case "call.completed": text = "模型已返回"; break;
-    case "call.failed": text = "模型调用失败：" + (d.error || ""); break;
+    case "call.failed": text = (d.status === "interrupted" ? "模型调用已中断" : "模型调用失败：") + (d.error || ""); break;
     case "call.budget_released": text = "释放调用预留用量"; break;
     case "node.started": text = "开始执行"; break;
     case "node.tool_started": text = "执行：" + (operations || d.message || ""); break;
