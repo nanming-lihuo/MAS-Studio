@@ -244,7 +244,11 @@ export interface RunDetail {
 export function nodeRunStatus(data?: RecordData["data"]) {
   if (data?.status === "completed") {
     if (data.test_result)
-      return data.test_result.passed ? "tests_passed" : "tests_failed";
+      return data.test_result.passed
+        ? "tests_passed"
+        : data.test_result.infrastructure_failure
+          ? "tests_blocked"
+          : "tests_failed";
     if (data.verdict)
       return data.verdict === "pass" ? "review_passed" : "review_changes";
     if (data.decision?.action === "needs_input") return "needs_input";
@@ -275,6 +279,7 @@ export const statusNames: Record<string, string> = {
   completed: "已完成",
   tests_passed: "测试通过",
   tests_failed: "测试未通过",
+  tests_blocked: "测试未能执行（环境）",
   review_passed: "评审通过",
   review_changes: "评审需修改",
   passed: "验收通过",
