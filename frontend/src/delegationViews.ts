@@ -30,11 +30,16 @@ export function selectedRuntimeNode(
     : undefined;
 }
 
-export function delegationViews(runtime: RecordData[] = []): DelegationView[] {
+export function delegationViews(
+  runtime: RecordData[] = [],
+  visibleRound?: number,
+): DelegationView[] {
   const byId = new Map(runtime.map((record) => [record.id, record.data]));
   return runtime.flatMap((record) => {
     const data = record.data;
     if (!data.delegated_by) return [];
+    if (visibleRound !== undefined && (Number(data.round) || 1) !== visibleRound)
+      return [];
     const owner = byId.get(data.delegated_by);
     return [{
       data,
