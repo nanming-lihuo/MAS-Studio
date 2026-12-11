@@ -15,6 +15,20 @@ test("runtime graph maps parallel delegate records to owner and live statuses", 
   assert.deepEqual(views.map((view) => view.status), ["running", "completed", "failed"]);
 });
 
+test("delegation views only include delegates from the visible repair round", () => {
+  const runtime = [
+    { id: "chief-r1", data: { stage_id: "chief_r1", round: 1, status: "completed" } },
+    { id: "delegate-r1", data: { stage_id: "delegate_r1", round: 1, delegated_by: "chief-r1", status: "completed" } },
+    { id: "chief-r2", data: { stage_id: "chief_r2", round: 2, status: "running" } },
+    { id: "delegate-r2", data: { stage_id: "delegate_r2", round: 2, delegated_by: "chief-r2", status: "running" } },
+  ] as any;
+
+  const views = delegationViews(runtime, 2);
+
+  assert.deepEqual(views.map((view) => view.data.stage_id), ["delegate_r2"]);
+  assert.deepEqual(views.map((view) => view.ownerStage), ["chief_r2"]);
+});
+
 test("selecting a dynamic delegate resolves its runtime definition for the details panel", () => {
   const definition = {
     id: "delegate_a", kind: "report", title: "只读专家核验", role: "检查证据",
