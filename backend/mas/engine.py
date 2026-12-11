@@ -2186,6 +2186,7 @@ class Runner:
         output = None
         interrupted = False
         command_started = False
+        execution_started = False
 
         def started(command):
             nonlocal command_started
@@ -2279,6 +2280,7 @@ class Runner:
                         action=action,
                     )
                 data_env = execution_inputs.stage(self.store, data, scratch) if action != "syntax" else None
+                execution_started = True
                 executed = await execute(
                     executor,
                     scratch,
@@ -2296,6 +2298,7 @@ class Runner:
                     ],
                     working_directory=config.cwd if action == "short" else "",
                 )
+                execution_started = False
                 log = executed.pop("log")
                 result.update(executed)
                 if (
@@ -2342,11 +2345,20 @@ class Runner:
             result.update(error=str(exc), log_truncated=True)
         except asyncio.TimeoutError as exc:
             result["error"] = str(exc) or "草稿自检超时"
-        except (ExecutionUnavailable, OSError) as exc:
+        except ExecutionUnavailable as exc:
             # The execution prerequisites live outside the candidate code: the
             # process never ran, so this says nothing about source quality.
             result["error"] = str(exc) or "检查未能执行"
             result["infrastructure_failure"] = True
+        except OSError as exc:
+            # Only an OSError raised while the executor was starting or running
+            # means no source was evaluated. A file-setup OSError (for example
+            # an invalid draft filename) stays an ordinary check failure.
+            result["error"] = str(exc) or (
+                "检查未能执行" if execution_started else "草稿自检失败"
+            )
+            if execution_started:
+                result["infrastructure_failure"] = True
         except DomainError as exc:
             result["error"] = str(exc) or "草稿自检超时"
         finally:
@@ -2383,15 +2395,18 @@ class Runner:
                 ]
             },
         )
+        if result.get("infrastructure_failure"):
+            detail = str(result.get("error") or "").strip()
+            message = (
+                detail
+                if detail.startswith("检查未能执行")
+                else "检查未能执行（源码未被评估）：" + (detail or "执行环境未就绪")
+            )
+        else:
+            message = "草稿自检通过" if result["passed"] else "草稿自检未通过"
         self.event(
             "test.submission_check" if submission else "test.development_check",
-            (
-                "检查未能执行（进程异常结束且无输出，源码未被评估）"
-                if result.get("infrastructure_failure")
-                else "草稿自检通过"
-                if result["passed"]
-                else "草稿自检未通过"
-            ),
+            message,
             record["id"],
             action=action,
             infrastructure_failure=bool(result.get("infrastructure_failure")),
@@ -3642,7 +3657,20 @@ class Runner:
                     )
                     or delivery_check.get("passed") is False
                 ):
-                    self.update(status="needs_input", message="未通过项不在已确认的自动返工范围内，请核对验收证据")
+                    self.update(
+                        status="needs_input",
+                        message=(
+                            "未通过项不在已确认的自动返工范围内，请核对验收证据"
+                            + (
+                                "；其中测试进程未能执行（环境），源码未被评估"
+                                if any(
+                                    (r["data"].get("test_result") or {}).get("infrastructure_failure")
+                                    for r in tests
+                                )
+                                else ""
+                            )
+                        ),
+                    )
                     return
                 regression_log = ""
                 if observed["supplemental_checks"]:
@@ -3886,7 +3914,13 @@ class Runner:
                         }, ensure_ascii=False)
                         + "。以本轮冻结候选为准，旧草稿和历史工具请求不可重放。"
                     )
-                if regression_log and not (observed["tests"] or {}).get("passed"):
+                observed_tests = observed["tests"] or {}
+                if observed_tests.get("infrastructure_failure"):
+                    fix_evidence += (
+                        "\n本轮测试进程未能执行（环境），源码未被评估；"
+                        "不要据此修改源码或测试。"
+                    )
+                elif regression_log and not observed_tests.get("passed"):
                     fix_evidence += "\n当前失败的回归摘要：\n" + feedback.failure_excerpt(regression_log)
                     if test_log:
                         fix_evidence += "\n完整日志：evidence:" + test_log
@@ -4028,7 +4062,11 @@ class Runner:
             self.update(
                 test_correction=None,
                 status="failed",
-                message="纠正后的完整回归未通过，请检查测试节点日志",
+                message=(
+                    "纠正后的回归未能执行（环境），源码未被评估；请检查执行环境后重试"
+                    if result.get("infrastructure_failure")
+                    else "纠正后的完整回归未通过，请检查测试节点日志"
+                ),
             )
             return
         from .corrected_test_review import accepted, review
@@ -4099,6 +4137,8 @@ class Runner:
                     message=(
                         "冻结候选原样测试通过，仍需结合评审决定后续修复或交付。"
                         if test["passed"]
+                        else "冻结候选复验未能执行（环境）：源码未被评估，请检查执行环境后重试。"
+                        if test.get("infrastructure_failure")
                         else "冻结候选原样测试未通过，请在运行诊断查看真实错误。"
                     ),
                 )
@@ -4386,11 +4426,12 @@ class Runner:
         ]
         tests = evidence["tests"]
         if tests:
-            lines.append(
-                "测试验收通过。"
-                if tests["passed"]
-                else f"测试验收未通过。退出码为 {tests.get('exit_codes', [])}。"
-            )
+            if tests["passed"]:
+                lines.append("测试验收通过。")
+            elif tests.get("infrastructure_failure"):
+                lines.append("测试验收未能执行（环境）：测试进程未评估源码；请检查执行环境后重试。")
+            else:
+                lines.append(f"测试验收未通过。退出码为 {tests.get('exit_codes', [])}。")
             if tests.get("integrity_changes"):
                 lines.append(
                     "验收期间发生变化的文件：" + "、".join(tests["integrity_changes"])

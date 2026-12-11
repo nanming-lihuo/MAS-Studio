@@ -104,7 +104,12 @@ onBeforeUnmount(() => {
       <details v-if="data.node?.test_result">
         <summary>实际测试命令与结果</summary>
         <pre>{{ data.node.test_result.commands }}</pre>
-        <p>
+        <p v-if="data.node.test_result.infrastructure_failure">
+          测试未能执行（环境）：{{
+            data.node.test_result.error || "源码未被评估"
+          }}
+        </p>
+        <p v-else>
           通过：{{ data.node.test_result.passed }} · 测试
           {{ data.node.test_result.total }} 项
         </p>

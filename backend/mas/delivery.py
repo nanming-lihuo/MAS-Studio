@@ -760,13 +760,16 @@ async def verify(runner):
                 "mode": data.get("execution_mode"),
             })
         runner.update(delivery_check=evidence)
-    message = (
-        "交付入口运行成功，已归档本次生成的必交产物"
-        if evidence["passed"]
-        else (
-            "交付成果验收未通过。" + evidence.get("error", "请查看运行日志和缺失产物。")
+    if evidence["passed"]:
+        message = "交付入口运行成功，已归档本次生成的必交产物"
+    elif evidence.get("blocking") == "environment":
+        message = "交付入口未能执行（环境）：" + evidence.get(
+            "error", "执行环境未就绪，源码与成果未被评估。"
         )
-    )
+    else:
+        message = "交付成果验收未通过。" + evidence.get(
+            "error", "请查看运行日志和缺失产物。"
+        )
     if evidence.get("next_action"):
         message += " " + evidence["next_action"]
     runner.store.patch(

@@ -5,11 +5,15 @@ import re
 
 def stage_reference(record):
     state = record['data']
-    return {
+    tests = state.get('test_result') or {}
+    reference = {
         'stage_id': state.get('stage_id'), 'code_version': state.get('code_version'),
-        'verdict': state.get('verdict'), 'tests_passed': (state.get('test_result') or {}).get('passed'),
+        'verdict': state.get('verdict'), 'tests_passed': tests.get('passed'),
         'evidence_ref': 'issue-source:' + record['id'],
     }
+    if tests.get('infrastructure_failure'):
+        reference['tests_blocked'] = True
+    return reference
 
 
 def failure_excerpt(text):

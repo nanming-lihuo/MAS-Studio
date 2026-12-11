@@ -11,3 +11,6 @@ def test_repair_feedback_has_real_error_and_readable_full_evidence_ref():
     assert 'missing' not in check and check['log'] == 'run/actual.log'
     reference = stage_reference({'id': 'review-id', 'data': {'verdict': 'changes_requested', 'issues': ['huge']*1000, 'code_version': 'v2'}})
     assert 'issues' not in reference and reference['evidence_ref'] == 'issue-source:review-id'
+    blocked = stage_reference({'id': 'test-id', 'data': {
+        'test_result': {'passed': False, 'infrastructure_failure': True}}})
+    assert blocked['tests_passed'] is False and blocked['tests_blocked'] is True

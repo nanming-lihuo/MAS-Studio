@@ -29,6 +29,21 @@ test("delegation views only include delegates from the visible repair round", ()
   assert.deepEqual(views.map((view) => view.ownerStage), ["chief_r2"]);
 });
 
+test("completed delegates with an environment-blocked test read as tests_blocked", () => {
+  const views = delegationViews([
+    {
+      id: "delegate-b",
+      data: {
+        stage_id: "delegate_b",
+        delegated_by: "chief",
+        status: "completed",
+        test_result: { passed: false, infrastructure_failure: true },
+      },
+    },
+  ] as any);
+  assert.equal(views[0].status, "tests_blocked");
+});
+
 test("selecting a dynamic delegate resolves its runtime definition for the details panel", () => {
   const definition = {
     id: "delegate_a", kind: "report", title: "只读专家核验", role: "检查证据",

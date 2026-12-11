@@ -26,7 +26,10 @@ def sync(store, records):
             kind = state['definition']['kind']
             test = state.get('test_result') or {}
             verdict = state.get('verdict') if kind in {'review', 'artifact_review'} else (
-                'pass' if test.get('passed') is True else 'changes_requested' if test.get('passed') is False else None
+                None if test.get('infrastructure_failure') is True
+                else 'pass' if test.get('passed') is True
+                else 'changes_requested' if test.get('passed') is False
+                else None
             )
             if verdict not in {'pass', 'changes_requested'}:
                 continue

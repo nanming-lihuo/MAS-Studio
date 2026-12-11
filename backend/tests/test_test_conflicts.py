@@ -44,6 +44,17 @@ def test_baseline_cannot_be_relabelled_as_new_and_source_code_is_not_accepted():
         validate_diagnosis(value, origins, set(value['source_refs']))
 
 
+def test_environment_blocked_tests_do_not_offer_test_correction(tmp_path):
+    store = Store(tmp_path / 'blocked.sqlite3')
+    runner = build_runner(store, tmp_path)
+    runner.update(status='failed', candidate_version='frozen',
+                  source_baseline_snapshot=str(tmp_path / 'baseline'))
+    store.create('node', {'code_version': 'frozen',
+                          'test_result': {'passed': False, 'infrastructure_failure': True}},
+                 project_id=runner.project['id'], parent_id=runner.id)
+    assert correction_targets(runner.project, store.get(runner.id), runner.records()) == []
+
+
 @pytest.mark.parametrize('kind,action', [('implementation_error', 'repair_code'), ('added_test_error', 'needs_input')])
 def test_independent_readonly_audit_routes_without_writing_tests(tmp_path, monkeypatch, kind, action):
     store = Store(tmp_path / 'audit.sqlite3')
