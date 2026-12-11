@@ -589,6 +589,23 @@ def test_delegate_is_readonly_and_experts_are_external_to_pool(tmp_path, monkeyp
     assert all(e["agent_id"] not in member_agents for e in experts.values())
 
 
+def test_on_demand_chief_is_told_to_write_its_own_tests():
+    from mas.prompts import stage_instruction
+
+    chief = graph_module.on_demand_template()["nodes"][0]
+    assert chief.get("owns_tests") is True
+    instruction = stage_instruction(chief, "python", "adaptive")
+    # A single mixed chief has no separate tests node; forbidding tests would
+    # leave a software delivery without any executable verification.
+    assert "没有独立的测试节点" in instruction
+    assert "不写 tests/ 测试" not in instruction
+
+    preplanned = graph_module.template("standard")["nodes"]
+    implementation = next(n for n in preplanned if n["kind"] == "implementation")
+    assert not implementation.get("owns_tests")
+    assert "不写 tests/ 测试" in stage_instruction(implementation, "python", "standard")
+
+
 def test_validate_on_demand_rejects_invalid_graphs():
     good = graph_module.on_demand_template()
     assert coordination.validate_on_demand(good, "adaptive") is None

@@ -1126,3 +1126,54 @@ def test_connect_timeout_is_known_unbilled_failure_and_retried(tmp_path, monkeyp
         assert store.get(run["id"])["data"]["tokens_charged"] == 0
 
     asyncio.run(scenario())
+
+
+def test_output_limit_without_visible_text_explains_reasoning_budget(tmp_path):
+    """A reasoning model can spend the whole output cap on thinking.
+
+    Reporting a bare "output limit" leaves the user unable to tell a provider
+    fault from an exhausted reasoning budget, so the message names the cause.
+    """
+    async def scenario():
+        async def handle(request):
+            result = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await result.prepare(request)
+            events = [
+                {"type": "message_start", "message": {"usage": {"input_tokens": 11, "output_tokens": 1}}},
+                {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "x" * 200}},
+                {"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                 "usage": {"input_tokens": 11, "output_tokens": 512}},
+                {"type": "message_stop"},
+            ]
+            for event in events:
+                await result.write(("event: " + event["type"] + "\n"
+                                    + "data: " + json.dumps(event) + "\n\n").encode())
+            return result
+
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", handle)
+        server = web.AppRunner(app)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        store = Store(tmp_path / "reasoning-limit.sqlite3")
+        providers = Providers(store)
+        providers.save("fixture", {
+            "name": "fixture", "base_url": f"http://127.0.0.1:{port}/v1",
+            "protocol": "anthropic", "model": "Xing4.1-Preview",
+            "api_key": "private-test-secret", "enabled": True, "stream": True,
+        })
+        run = store.create("run", {"budget": {"max_calls": 3, "max_tokens": 50000}})
+        try:
+            with pytest.raises(ProviderFailure) as raised:
+                await providers.generate(
+                    "fixture", None, "system", "task", run_id=run["id"], max_output=512
+                )
+            message = str(raised.value)
+            assert "输出上限" in message
+            assert "推理" in message and "可见输出" in message
+        finally:
+            await server.cleanup()
+
+    asyncio.run(scenario())
