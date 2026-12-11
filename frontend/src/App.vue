@@ -2411,6 +2411,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                           {
                             "call.started": "发起模型请求",
                             "call.completed": "模型返回",
+                            "call.failed": "模型调用失败",
                             "files.written": "写入文件",
                             "node.completed": "节点完成",
                           } as any
@@ -3417,7 +3418,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   <details v-if="stageRun.data.development_checks?.length" open>
                     <summary>实现草稿自检</summary>
                     <div v-for="(check, index) in stageRun.data.development_checks" :key="index">
-                      <p>{{ check.action === 'syntax' ? '语法检查' : '回归试跑' }} · {{ check.passed ? '通过' : '未通过' }}</p>
+                      <p>{{ check.action === 'syntax' ? '语法检查' : '回归试跑' }} · {{ check.passed ? '通过' : check.infrastructure_failure ? '未能执行（环境）' : '未通过' }}</p>
                       <p v-if="check.error">{{ check.error }}</p>
                       <button v-if="check.log" class="small" @click="openFile(check.log)">查看自检日志</button>
                     </div>

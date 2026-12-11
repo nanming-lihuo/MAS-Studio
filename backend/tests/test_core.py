@@ -2176,8 +2176,25 @@ def test_unexecutable_check_is_not_reported_as_a_source_defect(store, tmp_path, 
     monkeypatch.setattr(engine_module, "execute", fake_execute)
 
     async def run():
+        # A genuine check failure (exit 2, real diagnostics) still reads as a
+        # source defect in the activity feed.
+        async def failing_execute(*_args, **_kwargs):
+            # Exit 1 with real diagnostics is a genuine check failure: the
+            # infrastructure marker only covers exit codes outside (0, 1).
+            return {"passed": False, "exit_codes": [1], "total": 1,
+                    "skipped": 0, "log": "1 failed", "commands": []}
+
+        monkeypatch.setattr(engine_module, "execute", failing_execute)
+        failed = await runner.check_development_draft(
+            record,
+            {"action": "regression", "files": {"draft.py": "value = 1\n"}},
+        )
+        assert failed["passed"] is False
+        assert "infrastructure_failure" not in failed
+
         # Regression has no in-process fallback, so an unstartable process must
         # still be named as an environment problem rather than a code defect.
+        monkeypatch.setattr(engine_module, "execute", fake_execute)
         result = await runner.check_development_draft(
             record,
             {"action": "regression", "files": {"draft.py": "value = 1\n"}},
@@ -2186,6 +2203,15 @@ def test_unexecutable_check_is_not_reported_as_a_source_defect(store, tmp_path, 
         assert result["infrastructure_failure"] is True
         assert "检查未能执行" in result["error"]
         assert "不要据此修改源码" in result["error"]
+
+        feed = [
+            e for e in store.events(runner.id)
+            if e["type"] == "test.development_check"
+        ]
+        assert feed[-1]["data"]["message"].startswith("检查未能执行")
+        assert feed[-1]["data"]["infrastructure_failure"] is True
+        assert feed[-2]["data"]["message"] == "草稿自检未通过"
+        assert not feed[-2]["data"]["infrastructure_failure"]
 
     asyncio.run(run())
 

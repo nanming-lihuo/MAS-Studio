@@ -113,6 +113,8 @@ export function describeActivity(event?: { type: string; data?: any } | null): A
       };
     case "call.failed":
       return { title: "模型调用失败", detail: clip(data.error || message), tone: "failed" };
+    case "call.budget_released":
+      return { title: "释放调用预留用量", detail: clip(data.reason || message), tone: "warn" };
     case "node.started":
       return { title: "开始执行", detail: clip(message), tone: "running" };
     case "node.completed":
@@ -172,7 +174,11 @@ export function describeActivity(event?: { type: string; data?: any } | null): A
       return {
         title: "执行检查" + (data.action ? "：" + data.action : ""),
         detail: clip(message),
-        tone: /未通过|失败/.test(message) ? "failed" : "success",
+        tone: data.infrastructure_failure
+          ? "warn"
+          : /未通过|失败/.test(message)
+            ? "failed"
+            : "success",
       };
     case "test.paired_retest_passed":
       return { title: "配对复验通过", detail: clip(message), tone: "success" };

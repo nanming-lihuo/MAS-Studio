@@ -2347,9 +2347,16 @@ class Runner:
         )
         self.event(
             "test.submission_check" if submission else "test.development_check",
-            "草稿自检通过" if result["passed"] else "草稿自检未通过",
+            (
+                "检查未能执行（执行环境拒绝启动进程，源码未被评估）"
+                if result.get("infrastructure_failure")
+                else "草稿自检通过"
+                if result["passed"]
+                else "草稿自检未通过"
+            ),
             record["id"],
             action=action,
+            infrastructure_failure=bool(result.get("infrastructure_failure")),
         )
         if on_result:
             on_result(result)
