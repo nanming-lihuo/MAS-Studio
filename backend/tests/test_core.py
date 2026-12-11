@@ -2155,6 +2155,29 @@ def test_implementation_draft_check_does_not_write_into_the_candidate(store, tmp
     assert len(store.get(record["id"])["data"]["development_checks"]) == 2
 
 
+def test_frozen_test_results_carry_the_environment_block_marker():
+    """Baseline and tests-node results must not read as test failures when the
+    test process itself could not start."""
+    from mas.engine import tagged_test_result, test_result_infrastructure_failure
+
+    blocked = tagged_test_result({"passed": False, "exit_codes": [5],
+                                  "total": 0, "skipped": 0, "log": ""})
+    assert blocked["infrastructure_failure"] is True
+    assert "不能证明测试失败" in blocked["error"]
+    assert "log" not in blocked
+    assert test_result_infrastructure_failure(blocked)
+
+    # Exit 1 with real diagnostics is a genuine test failure.
+    genuine = tagged_test_result({"passed": False, "exit_codes": [1],
+                                  "total": 3, "skipped": 0, "log": "FAILED test_x"})
+    assert "infrastructure_failure" not in genuine
+    assert not test_result_infrastructure_failure(genuine)
+
+    passing = tagged_test_result({"passed": True, "exit_codes": [0],
+                                  "total": 3, "skipped": 0, "log": "OK"})
+    assert "infrastructure_failure" not in passing
+
+
 def test_unexecutable_check_is_not_reported_as_a_source_defect(store, tmp_path, monkeypatch):
     """A denied process start must not read as "your syntax is wrong".
 
