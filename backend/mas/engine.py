@@ -2259,6 +2259,35 @@ class Runner:
                 )
                 log = executed.pop("log")
                 result.update(executed)
+                if (
+                    action == "syntax"
+                    and executor == "python"
+                    and result.get("passed") is False
+                    and any(code not in (0, 1) for code in result.get("exit_codes") or [])
+                ):
+                    # The check process could not start at all (a denied process
+                    # creation, for example), so nothing was evaluated. Parsing
+                    # in-process neither executes the source nor writes bytecode,
+                    # so it still answers "is the syntax valid?" instead of
+                    # failing the node for an environment problem.
+                    problem = None
+                    for path in targets:
+                        try:
+                            compile(
+                                (scratch / path).read_text(encoding="utf-8"),
+                                path,
+                                "exec",
+                            )
+                        except SyntaxError as exc:
+                            problem = f"{path}:{exc.lineno}: {exc.msg}"
+                            break
+                        except (OSError, UnicodeError) as exc:
+                            problem = f"{path}: {exc}"
+                            break
+                    result["in_process_fallback"] = True
+                    result["passed"] = problem is None
+                    result["error"] = problem
+                    result["exit_codes"] = []
                 if paired_tests:
                     result["paired_expert"] = paired_tests["expert"]
                     result["paired_suite"] = digest(json.dumps(self.suite_manifest(scratch), sort_keys=True))

@@ -2176,9 +2176,11 @@ def test_unexecutable_check_is_not_reported_as_a_source_defect(store, tmp_path, 
     monkeypatch.setattr(engine_module, "execute", fake_execute)
 
     async def run():
+        # Regression has no in-process fallback, so an unstartable process must
+        # still be named as an environment problem rather than a code defect.
         result = await runner.check_development_draft(
             record,
-            {"action": "syntax", "target": "draft.py", "files": {"draft.py": "value = 1\n"}},
+            {"action": "regression", "files": {"draft.py": "value = 1\n"}},
         )
         assert result["passed"] is False
         assert result["infrastructure_failure"] is True
@@ -3017,3 +3019,45 @@ def test_resume_keeps_old_attempt_and_report_links_to_completed_attempt(
     assert "attempt-2/reports/stage.md" in (runner.root / "report.md").read_text(
         encoding="utf-8"
     )
+
+
+def test_syntax_check_falls_back_to_in_process_parse_when_the_process_cannot_start(
+    store, tmp_path, monkeypatch
+):
+    """A denied process start must not fail a node whose syntax is fine.
+
+    Parsing in-process executes nothing and writes no bytecode, so it answers
+    the only question the check asks while recording that it degraded.
+    """
+    from mas import engine as engine_module
+
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    )
+
+    async def denied(*_args, **_kwargs):
+        return {"passed": False, "exit_codes": [5], "total": 0, "skipped": 0,
+                "log": "", "commands": []}
+
+    monkeypatch.setattr(engine_module, "execute", denied)
+
+    async def run():
+        good = await runner.check_development_draft(
+            record,
+            {"action": "syntax", "target": "draft.py", "files": {"draft.py": "value = 1\n"}},
+        )
+        assert good["passed"] is True
+        assert good["in_process_fallback"] is True
+        assert not good.get("infrastructure_failure")
+
+        store.patch(record["id"], {"attempt": 2})
+        broken = await runner.check_development_draft(
+            record,
+            {"action": "syntax", "target": "draft.py", "files": {"draft.py": "def f(:\n"}},
+        )
+        assert broken["passed"] is False
+        assert broken["in_process_fallback"] is True
+        assert "draft.py:1" in broken["error"]
+
+    asyncio.run(run())

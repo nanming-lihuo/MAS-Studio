@@ -256,7 +256,14 @@ def archive_workspace(folder, frozen, repository):
                 backup.rename(folder)
             raise
         if backup.resolve().parent == folder.parent and not backup.is_symlink():
-            shutil.rmtree(backup)
+            try:
+                shutil.rmtree(backup)
+            except OSError:
+                # The swap already succeeded and the frozen folder is verified;
+                # failing the run over a leftover backup would discard a real
+                # delivery. The backup stays under .archive-backup-* inside the
+                # gitignored data tree for manual removal.
+                pass
     finally:
         if staging.is_dir() and (staging / git_objects.MARKER).is_file():
             (staging / git_objects.MARKER).unlink()
