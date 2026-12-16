@@ -14,11 +14,12 @@ from .loops import LoopBudgetExceeded
 from .dependency_records import DependencyIndex
 from .node_session import NodeSession
 from .run_config import config_for, delivery_gap, entry_program
-from tempfile import TemporaryDirectory
 from .tracked_temp import tracked_temporary
 
+from . import execution_requirements as requirements
 from .config import CallTokenBudgetExceeded, DomainError
 from .files import (
+    SCRATCH_DIR,
     root_for,
     copy_text,
     text_files,
@@ -26,16 +27,20 @@ from .files import (
     file_bytes,
     materialize_workspace,
     archive_workspace,
+    virtualize_workspace,
     write_batch,
+    normalize_file_texts,
     validate_files,
     snapshot,
     diff_files,
     workspace_hash,
     candidate_version,
+    safe_temporary,
 )
 from .graph import validate, inspect
 from .providers import InvalidJsonEscape, ModelOutputError, Providers, ProviderFailure, OutputLimitReached, RepeatedOutput, image_context, json_output
 from .prompts import BASE, DRAFT_EDITING, stage_instruction
+from . import prompt_examples as examples
 from .resume import instruction_for_node
 from .security import safe_path, digest, redact
 from .store import now, uid
@@ -100,12 +105,31 @@ def tagged_test_result(result):
     return tagged
 
 
+def _rejected_regression_tag(text):
+    # Classification only. Never extract arguments or execute a tagged request.
+    return isinstance(text, str) and text.strip() == "<tool_call>regression</tool_call>"
+
+
+def _rejected_short_check_tag(text):
+    # Classify intent only. Never extract a target or dispatch a rejected response.
+    return isinstance(text, str) and re.fullmatch(
+        r"<tool_call>draft"
+        r"<param_key>action</param_key><param_value>run</param_value>"
+        r"<param_key>check</param_key><param_value>short</param_value>"
+        r"(?:<param_key>target</param_key><param_value>[A-Za-z0-9_]+"
+        r"(?:[.-][A-Za-z0-9_]+)*</param_value>)?"
+        r"</tool_call>", text.strip(),
+    ) is not None
+
+
 def _parse_error_may_contain_edit(text):
     """Only dismiss edit ambiguity for a complete, isolated non-edit envelope.
 
     Incomplete objects, prose, multiple objects and tool tags may conceal an
     unexecuted request. A stray closing delimiter cannot introduce one.
     """
+    if _rejected_regression_tag(text) or _rejected_short_check_tag(text):
+        return False
     clean = text.strip()
     if clean and not re.search(r'[{}<>`]', clean):
         return False
@@ -140,6 +164,72 @@ def _parse_error_may_contain_edit(text):
     keys = set(value)
     return not (bool(keys & readonly) and keys <= readonly | {"index_offset"}
                 or bool(keys & terminal) and keys <= terminal)
+
+
+def _verified_regression_retry(store, record, guard, draft):
+    """Recognize a historical false edit guard only after an actual regression retry."""
+    trigger = guard.get("trigger_call_id")
+    offset = guard.get("tool_steps")
+    steps = record["data"].get("tool_steps", [])
+    last = draft.status().get("last_check") or {}
+    if (not trigger or type(offset) is not int or not 0 <= offset < len(steps)
+            or draft.status()["revision"] != guard.get("revision")
+            or digest(json.dumps(draft.files, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"))) != guard.get("files_hash")
+            or last.get("action") != "regression" or last.get("passed") is not True):
+        return False
+    retries = {step["id"] for step in steps[offset:] if step.get("id")
+               and step.get("status") == "succeeded" and step.get("effects") == ["draft:run"]}
+    if not retries:
+        return False
+    with store.connect() as db:
+        call = db.execute(
+            "SELECT data FROM objects WHERE id=? AND kind='call' AND parent_id=? AND project_id=?",
+            (trigger, record["parent_id"], record["project_id"]),
+        ).fetchone()
+        if not call:
+            return False
+        data = json.loads(call["data"])
+        if (data.get("node_id") != record["id"] or data.get("status") != "completed"
+                or not _rejected_regression_tag(data.get("output"))):
+            return False
+        # Session rotation may copy a rejected response. Use the original event
+        # and require a subsequent successful tool receipt for this same node.
+        rows = db.execute(
+            "SELECT type,data FROM events WHERE run_id=? AND node_id=? AND type IN "
+            "('node.tool_result','call.failed','node.session_message') AND "
+            "(type!='node.session_message' OR json_extract(data,'$.kind')='invalid_response') "
+            "ORDER BY seq", (record["parent_id"], record["id"]),
+        )
+        rejected = retried = ambiguous = False
+        for row in rows:
+            event = json.loads(row["data"])
+            if row["type"] == "node.tool_result":
+                if event.get("status") == "succeeded" and "draft:edit" in event.get("effects", []):
+                    rejected = retried = ambiguous = False
+                elif rejected and event.get("id") in retries:
+                    retried = True
+            elif row["type"] == "node.session_message" and event.get("call_id") == trigger:
+                rejected = True
+            else:
+                ambiguous = True
+    return rejected and retried and not ambiguous
+
+
+GUARD_REVIEW_OUTCOME = "no_pending_edit"
+
+
+def _guard_review_confirms_no_pending_edit(guard, value):
+    """Accept a guard release only when the model names the exact invalid call."""
+    call_id = guard.get("trigger_call_id")
+    review = value.get("guard_review")
+    return (
+        isinstance(review, dict)
+        and isinstance(call_id, str)
+        and bool(call_id)
+        and review.get("call_id") == call_id
+        and review.get("outcome") == GUARD_REVIEW_OUTCOME
+    )
 
 
 def _legacy_guard_has_only_readonly_parse_failures(store, record, guard):
@@ -245,6 +335,41 @@ class NodeIncomplete(DomainError):
     """An explicit unfinished result is not a malformed successful submission."""
 
 
+def normalize_todo_items(arguments):
+    """Validate a whole todo list; returns (cleaned, error)."""
+    items = arguments
+    if isinstance(items, dict) and set(items) == {"todos"}:
+        items = items["todos"]
+    if not isinstance(items, list) or not 1 <= len(items) <= 50:
+        return None, (
+            'todo_write 须提交 1–50 项的完整列表，格式为 '
+            '{"todo_write":[{"content":"动作","status":"pending"}]}'
+        )
+    cleaned = []
+    seen = set()
+    active = 0
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or set(item) != {"content", "status"}:
+            return None, f"第 {index} 项须只含 content 与 status 两个字段"
+        content = item.get("content")
+        status = item.get("status")
+        if not isinstance(content, str) or not content.strip() or len(content.strip()) > 200:
+            return None, f"第 {index} 项 content 须为 1–200 字的非空字符串"
+        if status not in {"pending", "in_progress", "completed"}:
+            return None, f"第 {index} 项 status 须为 pending、in_progress 或 completed"
+        content = content.strip()
+        key = content.casefold()
+        if key in seen:
+            return None, f"todo_write 列表存在重复项：{content}"
+        seen.add(key)
+        if status == "in_progress":
+            active += 1
+        cleaned.append({"content": content, "status": status})
+    if active > 1:
+        return None, "同一时间最多只能有一项 status=in_progress，请先完成或暂停其他项"
+    return cleaned, None
+
+
 class Runner:
     def __init__(self, store, run_id, owner):
         self.store = store
@@ -266,9 +391,20 @@ class Runner:
         self.work.mkdir(parents=True, exist_ok=True)
         self.running = {}
         self.write_lock = asyncio.Lock()
-        self.tool_lock = asyncio.Lock()
+        self.tool_locks = {}
         self.document_evidence_lock = asyncio.Lock()
         self.model_slots = asyncio.Semaphore(self.run["data"]["budget"]["concurrency"])
+
+    def tool_lock_for(self, node_id):
+        """Serialize tool execution per node.
+
+        A single run-wide lock deadlocks when a node's tool (delegate) awaits
+        another node whose expert uses read/find/search through ToolRuntime.
+        """
+        lock = self.tool_locks.get(node_id)
+        if lock is None:
+            lock = self.tool_locks[node_id] = asyncio.Lock()
+        return lock
 
     def data(self):
         return self.store.get(self.id)["data"]
@@ -313,7 +449,16 @@ class Runner:
     async def run_job(self):
         try:
             issue_ledger.sync(self.store, self.records())
+            if git_objects.manifest(self.work):
+                # Resuming a released run: restore the writable checkout from
+                # its frozen Git objects before any stage observes the manifest.
+                materialize_workspace(self.work)
             data = self.data()
+            project = self.project["data"]
+            requirements.validate_plan(project, data["graph"])
+            if requirements.needs_existing_data(project):
+                source = Path(data["source_baseline_snapshot"]) if data.get("source_baseline_snapshot") else root_for(self.project) / "workspace"
+                requirements.validate_inputs(project, file_entries(source), data.get("document_ids"))
             first = data.get("started_at") or self.store.first_call_started_at(self.id) or now()
             self.update(started_at=first, ended_at=None, last_resumed_at=now())
             from .corrected_test_review import pending_legacy_correction
@@ -545,6 +690,14 @@ class Runner:
                 task.cancel()
             await asyncio.gather(*self.running.values(), return_exceptions=True)
             raise
+        except SystemExit as error:
+            # A host delete guard can raise SystemExit from cleanup code; keep
+            # the worker alive and leave the run resumable with evidence intact.
+            self.update(
+                status="interrupted",
+                message="工作进程清理被宿主拦截，已完成证据保留",
+            )
+            self.event("run.error", f"宿主清理拦截：{error}")
         except Exception as error:
             status = (
                 "needs_input"
@@ -583,6 +736,29 @@ class Runner:
             )
             self.update(ended_at=now())
             self.report()
+            self.release_workspace()
+
+    def release_workspace(self):
+        """Freeze a finished run's checkout into Git objects.
+
+        Physical copies are only needed while nodes are executing. Terminal runs
+        keep every file as content-addressed blobs and a manifest, so history
+        stays readable without duplicate folders on disk.
+        """
+        status = self.data().get("status")
+        if status in {"queued", "running", "paused"} or git_objects.manifest(self.work):
+            return
+        try:
+            if virtualize_workspace(self.work, self.object_store()):
+                self.event(
+                    "workspace.archived",
+                    "运行工作区已冻结为 Git 对象快照，原文件已释放",
+                )
+        except (DomainError, OSError, SystemExit) as error:
+            self.event(
+                "workspace.archive_failed",
+                f"运行工作区未能冻结，原文件保留：{error}",
+            )
 
     def seal(self, label):
         previous = self.data()
@@ -1021,6 +1197,18 @@ class Runner:
             return binding, provider_id, context_tokens
 
         resources = self.resources(record, data)
+        # A delegated read-only expert reviews the delegator's current work:
+        # merge the delegator's draft overlay so `file:` reads see the same
+        # files the owner just read instead of the stale workspace copy.
+        if delegated_by := record["data"].get("delegated_by"):
+            try:
+                owner_record = self.store.get(delegated_by)
+            except DomainError:
+                owner_record = None
+            if owner_record and owner_record["data"]["definition"].get("kind") in {
+                "implementation", "tests",
+            }:
+                NodeDraft(self, owner_record, resources)
         shared_reads = read_handoff.index(resources, self.records(), record["id"], data.get("candidate_version"))
         owner = record["data"].get("member_of") or record["id"]
         reply_files = {}
@@ -1117,6 +1305,27 @@ class Runner:
             "交接内容用自然语言写在 summary 或 handoff；只有工具参数、文件和验收决定需要结构化字段。"
             "每次答复只能有一个裸 JSON 对象，勿使用 <tool_call> 或 Markdown 包装。请求一次工具后必须等待平台真实结果；不要连续输出多个工具请求或臆测未返回的结果并向用户提问。"
         )
+        system += (
+            "\n任务清单：多步骤任务开工时，可单独回复 "
+            '{"todo_write":[{"content":"具体可验证的动作","status":"pending"}]} '
+            "建立当前节点的整份任务清单，并随进展整表替换更新；status 仅限 pending、in_progress、completed，"
+            "同一时间最多一项 in_progress，完成一项立即标为 completed。"
+            "简单或单步任务不必建立；待办只用于向用户展示进度，不作为验收依据。"
+        )
+        system += (
+            "\n运行测试或脚本产生的中间文件必须写入工作区根目录的 "
+            + SCRATCH_DIR
+            + "/ 目录（不进入候选快照、不参与验收完整性比对、不会交付）；不要改写候选工作区文件。"
+        )
+        configured_outputs = [
+            path for path in self.project["data"].get("delivery_outputs", [])
+            if isinstance(path, str) and path
+        ]
+        if configured_outputs:
+            system += (
+                "项目配置的最终交付产物固定路径为：" + "、".join(configured_outputs)
+                + "。这些文件由交付入口在验收运行时生成，不要提前写入候选草稿。"
+            )
         if shared_reads:
             system += (
                 "\n其他节点已定位下列冻结资料片段。按需要用行范围或字符偏移读取，也可搜索相关关键词。"
@@ -1124,6 +1333,7 @@ class Runner:
                 "索引不携带源码正文，也不表示新会话已经读过；具体结论请结合正文核对。\n"
                 + json.dumps(shared_reads, ensure_ascii=False)
             )
+        had_checkpoint_at_start = bool(draft and draft.files)
         if replan:
             system += (
                 "\n返工规划是只读决策。可以调用资料工具；最终只返回"
@@ -1131,8 +1341,20 @@ class Runner:
                 "需要用户决定时可返回 status=needs_input 和 decision_request。"
                 "不要在 JSON 前后加说明，不要提交 files 或补丁，不要声称已执行测试。"
             )
-        if draft:
-            system += "\n" + DRAFT_EDITING
+        if replan:
+            system += examples.example("repair-planning decision, not an execution", examples.REPAIR)
+        elif opinion_only:
+            system += examples.example("read-only expert reply", examples.SUMMARY)
+        elif handoff_only:
+            system += examples.draft_example("checkpoint")
+        elif draft:
+            executor = self.project["data"]["executor"]
+            system += "\n" + DRAFT_EDITING + examples.draft_examples(
+                executor, has_checkpoint=had_checkpoint_at_start,
+                short_configured=bool(self.project["data"].get("delivery_entry"))
+                and config_for(self.project["data"]).short_args is not None,
+            )
+        if draft and not (handoff_only or opinion_only or replan):
             if draft.files:
                 revision = draft.status()["revision"]
                 system += (
@@ -1255,14 +1477,16 @@ class Runner:
                 output_tokens = min(output_tokens or 32768, 32768)
             if opinion_only:
                 # Reasoning models spend part of the output budget on hidden
-                # reasoning; a 2048 cap made experts fail while producing a
-                # valid summary. The summary itself is bounded at 2000 chars.
-                output_tokens = min(output_tokens or 4096, 8192)
+                # reasoning; a fixed low cap made experts fail with zero
+                # visible output. Experts follow the run's output budget just
+                # like the main node (the summary itself is bounded at 2000
+                # chars).
+                output_tokens = output_tokens or 4096
             if handoff_only:
                 output_tokens = min(output_tokens or 2048, 2048)
-            output_reserve = output_tokens or default_output
+            output_reserve = output_tokens or min(32768, (context_tokens or 16000) // 4)
             history = None
-            if not compress and page_batch is None and not (handoff_only or opinion_only):
+            if not compress and page_batch is None and not handoff_only:
                 import base64
 
                 refs = []
@@ -1397,7 +1621,10 @@ class Runner:
                 "你只负责忠实压缩历史资料，返回 JSON。" if compress else
                 system + ("\n" + notice if notice else "")
             )
-            request_output = min(1800, output_reserve) if compress else output_tokens
+            if (not compress and page_batch is None and not (handoff_only or opinion_only or replan)
+                    and draft and draft.files and not had_checkpoint_at_start):
+                request_system += examples.draft_example("checkpoint", self.project["data"]["executor"])
+            request_output = min(8192, output_reserve) if compress else output_tokens
             request_window = context_tokens or 16000
             reserved_output = request_output or min(output_reserve, request_window // 4)
             estimated_input = compaction.request_tokens(request_system, history, message, request_images)
@@ -1421,6 +1648,8 @@ class Runner:
                         or current.get("reasoning_effort")
                         or "auto",
                         **({"history": history} if history is not None else {}),
+                        **({"structured_contract": "node_json_object"}
+                           if not compress and page_batch is None else {}),
                         **(
                             {"allow_fallback": False}
                             if binding.get("allow_fallback") is False
@@ -1483,6 +1712,20 @@ class Runner:
             except DomainError as error:
                 if isinstance(error, ModelOutputError) and not compress and page_batch is None:
                     error.ambiguous_tool_request = _parse_error_may_contain_edit(response["text"])
+                    error.rejected_regression_tag = _rejected_regression_tag(response["text"])
+                    error.rejected_short_check_tag = _rejected_short_check_tag(response["text"])
+                    # A prompt hint only: never extract or reissue any arguments from rejected text.
+                    text = response["text"]
+                    if draft and re.match(
+                        r'\s*(?:<tool_call>\s*draft\s*<param_key>action</param_key>\s*<param_value>edit</param_value>|'
+                        r'\{\s*"draft"\s*:\s*\{\s*"action"\s*:\s*"edit"\s*[,}])',
+                        text, re.IGNORECASE,
+                    ):
+                        # Pick edit shape only; neither values nor paths are recovered.
+                        error.draft_edit_format_hint = (
+                            "replace" if re.search(r'"replace"\s*:|<param_key>replace</param_key>', text, re.IGNORECASE)
+                            else "file-edit"
+                        )
                 if not compress and page_batch is None:
                     session.append(
                         "assistant",
@@ -1598,7 +1841,9 @@ class Runner:
                         "图像按下列顺序对应原件页码："
                         + json.dumps(batch)
                         + '\n逐页完整转写可读正文、公式、上下标、图题及边界，不压缩或省略内容。无法辨认时明确标注，不补写原件没有的定义。答复仅用 JSON {"pages":[{"page":数字,"markdown":"逐页内容"}]}。',
-                        page_batch=(visual.values(), guidance),
+                        page_batch=(visual.values(), guidance + examples.example("transcription using supplied page numbers", {
+                            "pages": [{"page": page, "markdown": "[Transcribe that page only.]"} for page in batch],
+                        })),
                     )
                     if (
                         await asyncio.to_thread(document_evidence.source_hash, path)
@@ -1884,7 +2129,14 @@ class Runner:
         node_steps = budget.get("max_node_steps", 10)
         settled_steps = len(self.store.get(record["id"])["data"].get("tool_steps", []))
         resource_rounds = budget.get("max_resource_rounds", 4)
-        step_limit = min(resource_rounds, 2) if replan else node_steps if draft else resource_rounds
+        # Read-only experts use the read/find/search tool loop; reading source
+        # files is their job, so their step budget follows max_node_steps like
+        # draft nodes instead of the small resource-request allowance.
+        step_limit = (
+            min(resource_rounds, 2) if replan
+            else node_steps if draft or opinion_only
+            else resource_rounds
+        )
         def handoff_text(text, limit):
             return (
                 isinstance(text, str) and bool(text.strip()) and len(text) <= limit
@@ -1892,11 +2144,50 @@ class Runner:
                 and not any(secret and secret in text for secret in self.providers.secrets())
             )
 
+        async def todo_write(arguments):
+            return self.update_todo(record, arguments)
+
         if opinion_only:
-            value = await call(prompt)
-            if set(value) != {"summary"} or not handoff_text(value.get("summary"), 2000):
-                raise ModelOutputError("只读专家须返回单个 summary 字段，结论须有可核对依据")
-            return value
+            # Experts get a read-only resource environment (read/find/search)
+            # over this run's files plus the delegator's draft overlay, so a
+            # review is not limited to the short evidence excerpt inlined by
+            # the owner. They still cannot edit drafts, submit files or run
+            # checks; only the final JSON summary is accepted.
+            value = await resources.complete(
+                call,
+                prompt,
+                record_read,
+                self.providers.secrets(),
+                include_index=False,
+                char_budget=budget.get("max_resource_chars", 48000),
+                rounds=max(0, step_limit - settled_steps),
+                on_todo=todo_write,
+                read_rounds=max(0, step_limit - settled_steps),
+                tool_execution=ToolRuntime(
+                    self, record, resources, authorize_tools, session=session
+                ),
+                session=session,
+                compact=compact_history,
+                context_tokens=context_tokens,
+                on_budget_notice=set_budget_notice,
+                limit_kind="expert",
+            )
+            if (
+                not isinstance(value, dict)
+                or "summary" not in value
+                or set(value) - {"summary", "todos"}
+                or not handoff_text(value.get("summary"), 2000)
+            ):
+                raise ModelOutputError(
+                    "只读专家须返回单个 summary 字段（可选 todos 子任务清单），结论须有可核对依据"
+                )
+            todos = value.get("todos")
+            if todos is not None and todos != []:
+                cleaned, error = normalize_todo_items(todos)
+                if error:
+                    raise ModelOutputError("只读专家 todos 子任务清单无效：" + error)
+                self.update_todo(record, cleaned)
+            return {"summary": value["summary"]}
         if handoff_only:
             value = await call(prompt)
             handoff = value.get("handoff")
@@ -1950,8 +2241,12 @@ class Runner:
                 rounds=max(0, step_limit - settled_steps),
                 can_recover_local=lambda: len(self.store.get(record['id'])['data'].get('tool_steps', [])) < node_steps,
                 on_unread=record_unread,
-                on_check=check_candidate if can_check else None,
+                # Roles with a draft check through draft.run (the draft already
+                # holds the files); only read-only reviewers, who have no draft,
+                # use the resource-level check with an explicit file map.
+                on_check=check_candidate if can_check and draft is None else None,
                 on_draft=draft.tool if draft else None,
+                on_todo=None if replan else todo_write,
                 read_rounds=resource_rounds,
                 tool_execution=ToolRuntime(
                     self, record, resources, authorize_tools, session=session
@@ -1970,6 +2265,7 @@ class Runner:
                 on_web_search=(lookup_public if web_permission != "deny" else None),
                 on_clarify=clarify_upstream if definition.get('depends_on') and not replan else None,
                 on_delegate=delegate_expert if on_demand else None,
+                require_delegation=self.project["data"].get("require_delegation", False),
                 delegate_experts=(
                     (data["graph"].get("on_demand") or {}).get("experts", {})
                     if on_demand else None
@@ -2034,6 +2330,105 @@ class Runner:
                 )
         return value
 
+    def protected_documents(self):
+        """Stage-owned docs paths an implementation node must never overwrite.
+
+        Derived from the confirmed graph: every non-implementation node owns
+        its stage document (docs/<logical stage>.md), any docs/ paths it
+        declared, and the test plan/case documents. Delivery documents written
+        by an implementation node itself are not stage documents and stay
+        writable.
+        """
+        protected = {"docs/test-plan.md", "docs/test-cases.md"}
+        for node in (self.data().get("graph") or {}).get("nodes", []):
+            if not isinstance(node, dict) or node.get("kind") == "implementation":
+                continue
+            stage = node.get("logical_stage_id") or node.get("id")
+            if isinstance(stage, str) and stage:
+                protected.add("docs/" + stage.casefold() + ".md")
+            for path in node.get("owned_files") or []:
+                if isinstance(path, str) and path.casefold().startswith("docs/"):
+                    protected.add(path.casefold())
+        return protected
+
+    def implementation_document_history(self, definition):
+        """docs/ files this implementation lineage already published.
+
+        The lineage follows the same definition id, the same logical stage, and
+        any rework chain (fix_N records record the node they rework in
+        data.rework_of) so a rework round may keep editing the delivery document
+        its predecessor wrote.
+        """
+        ids = {definition["id"]}
+        logical = {definition.get("logical_stage_id") or definition["id"]}
+        records = {record["id"]: record for record in self.records()}
+        pending = {definition["rework_of"]} if isinstance(definition.get("rework_of"), str) else set()
+        seen = set()
+        while pending:
+            record_id = pending.pop()
+            if record_id in seen or record_id not in records:
+                continue
+            seen.add(record_id)
+            other = (records[record_id].get("data") or {}).get("definition") or {}
+            if other.get("kind") != "implementation":
+                continue
+            if isinstance(other.get("id"), str):
+                ids.add(other["id"])
+            logical.add(other.get("logical_stage_id") or other.get("id"))
+            parent = (records[record_id].get("data") or {}).get("rework_of")
+            if isinstance(parent, str):
+                pending.add(parent)
+        paths = set()
+        for record in records.values():
+            data = record.get("data") or {}
+            other = data.get("definition") or {}
+            if other.get("kind") != "implementation":
+                continue
+            if other.get("id") not in ids and (
+                other.get("logical_stage_id") or other.get("id")
+            ) not in logical:
+                continue
+            for change in data.get("file_changes") or []:
+                path = change.get("path") if isinstance(change, dict) else None
+                if isinstance(path, str) and path.casefold().startswith("docs/"):
+                    paths.add(path.casefold())
+        return paths
+
+    def check_implementation_document(self, definition, normalized, path):
+        """Allow new delivery documents; block stage documents and foreign files."""
+        if normalized in self.protected_documents():
+            raise DomainError("实现者不得修改阶段文档：" + normalized)
+        if normalized in self.implementation_document_history(definition):
+            return
+        if safe_path(self.work, path).exists():
+            raise DomainError("实现者不得覆盖已有的阶段文档：" + normalized)
+
+    def update_todo(self, record, arguments):
+        """Replace the current node's entire task list (DSH-style todo_write).
+
+        Only a UI progress aid owned by this node's session: no acceptance
+        gate, no workspace effect, and malformed input returns an error to the
+        model instead of failing the node.
+        """
+        cleaned, error = normalize_todo_items(arguments)
+        if error:
+            return {"error": error}
+        counts = {
+            status: sum(1 for item in cleaned if item["status"] == status)
+            for status in ("pending", "in_progress", "completed")
+        }
+        self.store.patch(
+            record["id"], {"todos": cleaned, "todos_updated_at": now()}
+        )
+        self.event(
+            "node.todos_updated",
+            "任务清单已更新",
+            record["id"],
+            todos=cleaned,
+            counts=counts,
+        )
+        return {"counts": counts, "note": "已保存为当前节点任务清单（整表替换）"}
+
     def validate_implementation_files(self, definition, files):
         validate_files(files)
         secrets = self.providers.secrets()
@@ -2048,7 +2443,7 @@ class Runner:
                 .casefold()
             )
             if normalized.startswith("docs/"):
-                raise DomainError("实现者不得修改测试或阶段文档")
+                self.check_implementation_document(definition, normalized, path)
             if normalized.startswith(("tests/", "src/test/")):
                 if not definition.get("owns_tests"):
                     raise DomainError("实现者不得修改测试或阶段文档")
@@ -2102,9 +2497,11 @@ class Runner:
         ) else []
         if assembled:
             has_tests = (
-                any((self.work / "tests").glob("test*.py"))
+                (any((self.work / "tests").glob("test*.py"))
+                 or any(Path(p).parent == Path("tests") and Path(p).match("test*.py") for p in files))
                 if executor == "python"
-                else any((self.work / "tests").glob("*.test.*"))
+                else (any((self.work / "tests").glob("*.test.*"))
+                      or any(Path(p).parent == Path("tests") and Path(p).match("*.test.*") for p in files))
                 if executor == "node"
                 else "pom.xml" in files or (self.work / "pom.xml").is_file()
             )
@@ -2283,6 +2680,8 @@ class Runner:
                         record["id"],
                         action=action,
                     )
+                if checkpoint or (submission and action == "regression" and self.project["data"].get("require_code_tests")):
+                    result["checked_workspace_hash"] = workspace_hash(scratch)
                 data_env = execution_inputs.stage(self.store, data, scratch) if action != "syntax" else None
                 execution_started = True
                 executed = await execute(
@@ -2685,11 +3084,29 @@ class Runner:
                 if required_reads:
                     prompt += "\n本节点提交前须按引用实际读取以下冻结材料。PNG 使用 view_document 查看原图：" + json.dumps(required_reads, ensure_ascii=False)
                 format_retries = 0
+                guard_retries = 0
                 last_retry_steps = 0
                 check_failures = 0
                 interrupted_edit_guard = self.store.get(record["id"])["data"].get(
                     "interrupted_edit_guard"
                 )
+                if (interrupted_edit_guard is not None
+                        and isinstance(interrupted_edit_guard.get("trigger_call_id"), str)
+                        and interrupted_edit_guard["trigger_call_id"]):
+                    prompt += (
+                        "\n当前仍有草稿变更保护：此前有一次无效输出未执行，可能包含未执行的草稿修改。"
+                        "请先核对那次调用与当前草稿：若确有未执行的修改，用 draft.edit 把它补进草稿后再提交；"
+                        "若确认原调用没有未执行的修改，可直接提交当前草稿（use_checkpoint=true），"
+                        "并在提交 JSON 顶层附加 guard_review 字段，例如 "
+                        + json.dumps(
+                            {"guard_review": {
+                                "call_id": interrupted_edit_guard["trigger_call_id"],
+                                "outcome": GUARD_REVIEW_OUTCOME,
+                            }},
+                            ensure_ascii=False,
+                        )
+                        + "。不要为解除保护做无意义的修改。"
+                    )
                 single_draft = kind in {"implementation", "tests"} and definition.get("mode", "single") == "single"
                 single_document = kind in {"document", "report"} and definition.get("mode", "single") == "single"
                 document_escape_retry = single_document
@@ -2704,6 +3121,12 @@ class Runner:
                     response_attempts + int(kind == "implementation") + int(single_draft)
                     + int(document_escape_retry)
                 )
+                contract = self.project["data"]
+                chief = definition.get("id") == "chief" and kind == "implementation"
+                if chief and contract.get("require_delegation"):
+                    prompt += "\n必须真实委派已声明的只读专家独立核查任务，取得成功回执并核实建议。不得编造调用图或结果。"
+                if chief and contract.get("require_code_tests"):
+                    prompt += "\n提交独立可运行源码与实际回归测试，不能只交付文档。Python 使用 tests/test_*.py 中的 unittest 用例。"
                 for response_attempt in range(total_attempts + int(coordinate)):
                     try:
                         value = (
@@ -2711,6 +3134,7 @@ class Runner:
                             if definition.get("mode", "single") != "single"
                             else await self.model(record, BASE, prompt)
                         )
+                        value = normalize_file_texts(value)
                         if coordinate and set(value) == {"coordination_request"}:
                             advice = None if handed_off else coordination.dispute(self, record, value["coordination_request"])
                             if not advice:
@@ -2735,12 +3159,23 @@ class Runner:
                                 "节点明确报告尚未完成，未发布本次文件或完成阶段。"
                                 + redact(str(value.get("summary", "")), self.providers.secrets())[:1200]
                             )
+                        if (interrupted_edit_guard is not None
+                                and interrupted_edit_guard.get("trigger_call_id")
+                                and _verified_regression_retry(
+                                    self.store, self.store.get(record["id"]), interrupted_edit_guard,
+                                    NodeDraft(self, record, Resources()))):
+                            self.event("output.recovery_guard_cleared",
+                                       "已核实原请求仅为无效回归标签，同版草稿已重新执行回归并通过",
+                                       record["id"], trigger_call_id=interrupted_edit_guard["trigger_call_id"])
+                            self.store.patch(record["id"], {"interrupted_edit_guard": None})
+                            interrupted_edit_guard = None
                         if interrupted_edit_guard is not None:
                             # A guard protects saved draft state from a checkpoint
                             # that might omit an unexecuted edit. The model can
-                            # re-issue it either with a later successful draft
-                            # edit or with a self-contained submission carrying
-                            # new files; both then pass normal stage validation.
+                            # re-issue the edit (later successful draft edit or a
+                            # resubmission carrying new files), or explicitly
+                            # confirm after reviewing the invalid call that no
+                            # pending edit was lost and keep the saved draft.
                             steps = self.store.get(record["id"])["data"].get("tool_steps", [])
                             later_steps = steps[interrupted_edit_guard["tool_steps"]:]
                             saved_draft = NodeDraft(self, record, Resources())
@@ -2774,10 +3209,26 @@ class Runner:
                                 and submitted_hash is not None
                                 and submitted_hash != baseline_hash
                             )
-                            if not (draft_edited or resubmitted):
-                                raise NodeIncomplete(
+                            reviewed = _guard_review_confirms_no_pending_edit(
+                                interrupted_edit_guard, value
+                            )
+                            if not (draft_edited or resubmitted or (reviewed and preserves_draft)):
+                                error = NodeIncomplete(
                                     "上次无效的工具请求未执行，草稿未产生新修改。"
-                                    "请检查原调用和草稿，再恢复同一节点。"
+                                    "若已核对原调用且确认没有未执行的修改，请在提交 JSON 中附加 "
+                                    'guard_review={"call_id":"原无效调用标识","outcome":"no_pending_edit"} 后重新提交；'
+                                    "若确有未执行的修改，请先用 draft.edit 补进草稿再提交或恢复同一节点。"
+                                )
+                                error.edit_guard_blocked = True
+                                error.guard_call_id = interrupted_edit_guard.get("trigger_call_id")
+                                raise error
+                            if reviewed and not (draft_edited or resubmitted):
+                                self.event(
+                                    "output.recovery_guard_cleared",
+                                    "模型核对上次无效调用后确认没有未执行的草稿修改，已解除草稿变更保护",
+                                    record["id"],
+                                    trigger_call_id=interrupted_edit_guard["trigger_call_id"],
+                                    review=GUARD_REVIEW_OUTCOME,
                                 )
                             self.store.patch(record["id"], {"interrupted_edit_guard": None})
                             interrupted_edit_guard = None
@@ -2785,6 +3236,14 @@ class Runner:
                             definition, record["data"]["round"], value
                         )
                         self.validate_stage_files(definition, value)
+                        if chief and contract.get("require_delegation") and not requirements.delegated(self.records(), record):
+                            raise ModelOutputError("本次缺少真实委派回执。请用 delegate 请专家核查已读证据，收到 completed 后再提交，勿模拟委派。")
+                        if chief and contract.get("require_code_tests"):
+                            paths = (set(file_entries(self.work)) | {p for p, text in value["files"].items() if text.strip()}) - set(deletions)
+                            if not requirements.has_source(paths, contract["executor"]):
+                                raise ModelOutputError("请提交独立的可运行源码文件，文档中的代码块不能代替源码。")
+                            if not any(c["action"] == "regression" for c in self.implementation_checks(record, value["files"], deletions)):
+                                raise ModelOutputError("缺少可执行回归测试。请提交与程序对应的测试文件，Python 使用 tests/test_*.py 和 unittest。")
                         if required_reads:
                             missing = coordination.missing_reads(self.store.get(record["id"])["data"], required_reads)
                             if missing:
@@ -2974,16 +3433,21 @@ class Runner:
                             raise ModelOutputError(
                                 "节点输出格式纠错额度已用完，原始输出和草稿已保留：" + str(e)
                             ) from e
+                        guard_blocked = getattr(e, "edit_guard_blocked", False)
+                        if guard_blocked and guard_retries >= 1:
+                            guard_blocked = False
                         if (
-                            isinstance(e, NodeIncomplete)
+                            (isinstance(e, NodeIncomplete) and not guard_blocked)
                             or isinstance(e, CallTokenBudgetExceeded)
                             or isinstance(e, ResourceLimitExceeded)
                             or check_failures >= response_attempts
-                            or not can_correct
+                            or (not can_correct and not guard_blocked)
                             or response_attempt == total_attempts - 1
                             or "需要用户确认" in str(e)
                         ):
                             raise
+                        if guard_blocked:
+                            guard_retries += 1
                         if document_escape:
                             document_escape_retry = False
                         else:
@@ -3009,6 +3473,27 @@ class Runner:
                                 "公式优先写成普通文本；正文中的字面反斜杠须按 JSON 转义。"
                                 "不要重复读取资料或把工具请求混入交付对象。"
                             )
+                        elif getattr(e, "edit_guard_blocked", False):
+                            guard_call_id = getattr(e, "guard_call_id", None) or ""
+                            if isinstance(guard_call_id, str) and guard_call_id:
+                                retry_advice = (
+                                    "草稿变更保护仍在：上次无效的工具请求没有执行，平台无法确认其中是否含未执行的草稿修改。"
+                                    "请核对原调用和当前草稿：若确认没有未执行的修改，请提交当前草稿（use_checkpoint=true），"
+                                    "并在 JSON 顶层附加 "
+                                    + json.dumps(
+                                        {"guard_review": {
+                                            "call_id": guard_call_id,
+                                            "outcome": GUARD_REVIEW_OUTCOME,
+                                        }},
+                                        ensure_ascii=False,
+                                    )
+                                    + "；若确有未执行的修改，先用 draft.edit 把它补进草稿后再提交。"
+                                    "不要为解除保护做无意义的修改，也不要遗漏草稿中的文件。"
+                                )
+                            else:
+                                retry_advice = (
+                                    "草稿变更保护仍在：请先用 draft.edit 把原无效调用中未执行的修改补进草稿，再提交检查点。"
+                                )
                         elif isinstance(e, IncompleteDecisionOutput):
                             retry_advice = (
                                 "上条进度摘要不会发给用户。若能继续，请完成当前步骤并正常提交；"
@@ -3021,7 +3506,28 @@ class Runner:
                                 "现在只提交一个简短 JSON 对象：若已有确切代码锚点，只用 draft.edit.replace 修改一处；"
                                 "缺少锚点时，用 read 请求一个具体符号或短行段。不要重写文件，不输出文字说明。"
                             )
-                        elif reissue_tool or ambiguous:
+                        elif getattr(e, "rejected_short_check_tag", False) and single_draft:
+                            if (self.project["data"].get("delivery_entry")
+                                    and config_for(self.project["data"]).short_args is not None):
+                                retry_advice = (
+                                    "短测请求未执行。请用单独的合法 JSON 重新发起短测，"
+                                    "通过原有参数校验，等待真实结果，不要为纠正格式改写草稿。"
+                                    + examples.draft_example("short", self.project["data"]["executor"])
+                                )
+                            else:
+                                retry_advice = "短测请求未执行，当前没有已配置的短测入口。不要重发短测、改写草稿来消除格式错误或声称短测已通过。"
+                        elif getattr(e, "rejected_regression_tag", False) and single_draft:
+                            retry_advice = (
+                                '回归标签未执行。请按下面的格式单独重发回归检查，'
+                                '等待真实结果后再提交。无需为修正格式改写草稿。'
+                            )
+                        elif ambiguous:
+                            retry_advice = (
+                                "无法确定上次未执行的请求是否包含源码修改，保留草稿保护。"
+                                "只有在你明确知道原本要执行什么、且符合当前授权时，才单独重发合法 JSON，等待真实回执。"
+                                "如果不能确定原意，说明缺少的证据并停下；不要猜测，不要为解除保护做无意义的修改。"
+                            )
+                        elif reissue_tool:
                             retry_advice = (
                                 "上一条格式无效响应中的工具请求没有执行。请只返回一个完整 JSON 对象，不要附加说明或多个动作；"
                                 "等待实际结果后再继续，不要声称未执行的修改已经保存或测试通过。"
@@ -3035,6 +3541,47 @@ class Runner:
                             retry_advice = (
                                 "当前测试节点无草稿，省略 use_checkpoint。请阅读冻结候选，在 files 里提交实际新增的测试及摘要；"
                                 "确有资料缺项时，按待确认事项格式提出具体问题。"
+                            )
+                        retry_executor = self.project["data"]["executor"]
+                        if isinstance(e, IncompleteDecisionOutput):
+                            retry_advice += examples.example(
+                                "clarification only when a genuine user decision blocks progress",
+                                examples.CLARIFY_DRAFT_RETRY,
+                            )
+                        elif getattr(e, "rejected_short_check_tag", False) and single_draft:
+                            # Only the configured short example above is appropriate here.
+                            if not (self.project["data"].get("delivery_entry")
+                                    and config_for(self.project["data"]).short_args is not None):
+                                retry_advice += examples.example(
+                                    "clarification only if the missing prerequisite blocks progress",
+                                    examples.CLARIFY_DRAFT_RETRY,
+                                )
+                        elif getattr(e, "rejected_regression_tag", False) and single_draft:
+                            retry_advice += examples.draft_example("regression", retry_executor)
+                        elif (edit_shape := getattr(e, "draft_edit_format_hint", None)) and single_draft:
+                            retry_advice += examples.draft_example(edit_shape, retry_executor)
+                        elif recover_output_limit:
+                            retry_advice += examples.draft_example("replace", retry_executor)
+                        elif ambiguous or reissue_tool:
+                            retry_advice += examples.example(
+                                "clarification only if missing evidence or authorization blocks progress; do not guess an action",
+                                examples.CLARIFY_DRAFT_RETRY,
+                            )
+                        elif getattr(e, "edit_guard_blocked", False):
+                            # The guard-release instruction above is exact and complete.
+                            pass
+                        elif single_draft and kind == "implementation":
+                            if NodeDraft(self, record, Resources()).files:
+                                retry_advice += examples.draft_example("checkpoint", retry_executor)
+                            else:
+                                retry_advice += examples.example(
+                                    "clarification only if missing evidence or authorization blocks progress",
+                                    examples.CLARIFY_DRAFT_RETRY,
+                                )
+                        else:
+                            retry_advice += examples.stage_example(
+                                kind, definition.get("logical_stage_id") or definition["id"],
+                                retry_executor, self.project["data"]["profile"],
                             )
                         if (
                             kind == "tests" and self.project["data"]["profile"] in {"standard", "light"}
@@ -4296,6 +4843,14 @@ class Runner:
             return False
         self.confirm_frozen_candidate()
         data = self.data()
+        project = self.project["data"]
+        if requirements.required(project):
+            problem = requirements.acceptance_problem(
+                project, self.records(), file_entries(Path(data["candidate_snapshot"])), data.get("candidate_bytes_hash")
+            )
+            if problem:
+                self.update(status="needs_input", message=problem)
+                return False
         if not data.get("delivery_supplement") and (
             data.get("development_only") or delivery_gap(self.project["data"])
         ):
@@ -4342,8 +4897,8 @@ class Runner:
         snapshot_id = "run-" + self.id
         dest = root / "versions" / snapshot_id
         dest.parent.mkdir(exist_ok=True)
-        with TemporaryDirectory(prefix=".publish-", dir=dest.parent) as temporary:
-            staged = Path(temporary) / "snapshot"
+        with safe_temporary(prefix=".publish-", directory=dest.parent) as temporary:
+            staged = temporary / "snapshot"
             self.copy_candidate_suite(frozen, staged)
             snapshot_hash = workspace_hash(staged)
             if dest.exists() and workspace_hash(dest, verify=True) != snapshot_hash:
@@ -4353,14 +4908,31 @@ class Runner:
                 snapshot(staged, dest, self.object_store())
             elif workspace_hash(dest, verify=True) != snapshot_hash:
                 raise DomainError("同名交付快照已存在且内容不同，无法覆盖")
+        commit_oid = None
         if not any(v['data'].get('delivery_snapshot_id') == snapshot_id
                    for v in self.store.iter_all("version", parent_id=self.id)):
+            parent_commit = self.store.get(self.project["id"])["data"].get("git_head")
+            try:
+                commit_oid = git_objects.commit(
+                    self.object_store(),
+                    dest,
+                    f"交付版本 {version}（运行 {self.id}）",
+                    parent=parent_commit,
+                    ref=f"refs/heads/versions/{snapshot_id}",
+                )
+            except (DomainError, OSError) as error:
+                commit_oid = None
+                self.event(
+                    "git.commit_failed",
+                    f"交付版本未写入 Git 提交历史：{error}",
+                )
             self.store.create(
                 "version",
                 {
                     "hash": version,
                     "delivery_snapshot_id": snapshot_id,
                     "delivery_snapshot_sha256": snapshot_hash,
+                    **({"git_commit": commit_oid} if commit_oid else {}),
                     **({"word_output": data["delivery_check"]["outputs"][0]} if data.get("delivery_check", {}).get("review_version") else {}),
                     "path": str(dest),
                     "run_id": self.id,
@@ -4380,6 +4952,7 @@ class Runner:
                 "status": "ready",
                 "dirty": False,
                 "workspace_hash": workspace_hash(root / "workspace"),
+                **({"git_head": commit_oid} if commit_oid else {}),
             },
         )
         self.update(
@@ -4428,6 +5001,20 @@ class Runner:
             data.get("message", ""),
             "## 成果与操作",
         ]
+        experts = [n for n in records if n["data"].get("delegated_by")]
+        completed = [n for n in experts if n["data"].get("status") == "completed"
+                     and n["data"].get("summary") and n["data"].get("delegation_fingerprint")]
+        lines.append(f"本次运行实际委派 {len(experts)} 个专家节点，成功返回 {len(completed)} 个。"
+                     "此处统计平台记录，文档中的流程示意图不计入。")
+        for expert in experts:
+            d = expert["data"]
+            lines.append(f"- 主节点 {d['delegated_by']} → 专家 {expert['id']}（{d.get('status')}）")
+        for n in records:
+            if n["data"].get("stage_id") == "chief":
+                for check in n["data"].get("submission_checks", []):
+                    if check.get("action") == "regression":
+                        verdict = "通过" if check.get("passed") else "未通过"
+                        lines.append(f"- 主节点提交回归{verdict}，日志 {check.get('log') or '未生成'}")
         tests = evidence["tests"]
         if tests:
             if tests["passed"]:
@@ -4575,7 +5162,7 @@ class Runner:
             "模型生成的测试建议补充团队独立验收。可信本地执行不是沙箱；环境缺失、未决需求和非通过状态须人工处理。",
         ]
         path = self.root / "report.md"
-        path.write_text("\n\n".join(lines), encoding="utf-8")
+        path.write_bytes("\n\n".join(lines).encode("utf-8"))
         self.update(report=path.relative_to(root_for(self.project)).as_posix())
         write_report_index(self.store, self.project)
         self.event("report.updated", "报告已更新，包含阶段、版本与测试证据")

@@ -5,10 +5,9 @@ import json
 import re
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from .config import DATA, DomainError
-from .files import candidate_version, copy_text, text_files
+from .files import candidate_version, copy_text, safe_temporary, text_files
 from .security import digest, safe_path
 from .executors import execute
 from .git_objects import manifest
@@ -48,8 +47,8 @@ async def verify(run_root, data, settings, **callbacks):
     if snapshots != run_root.resolve() / "snapshots" or snapshot.parent != snapshots:
         raise DomainError("无法核验候选快照位置", 409)
     if manifest(snapshot):
-        with TemporaryDirectory(
-            prefix=".acceptance-source-", dir=run_root
+        with safe_temporary(
+            prefix=".acceptance-source-", directory=run_root
         ) as directory:
             materialized = Path(directory)
             copy_text(snapshot, materialized)
@@ -78,7 +77,7 @@ async def verify_materialized(run_root, data, settings, snapshot, **callbacks):
     if candidate != data["candidate_version"]:
         raise DomainError("快照源码与记录中的候选版本不符", 409)
     fingerprint_builder = hashlib.sha256()
-    with TemporaryDirectory(prefix="acceptance-", dir=run_root) as folder:
+    with safe_temporary(prefix="acceptance-", directory=run_root) as folder:
         workspace = Path(folder).resolve()
         mounted = workspace / settings["mount"]
         copy_text(source, mounted)

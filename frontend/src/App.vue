@@ -3,6 +3,7 @@ import { runOutputs as collectRunOutputs } from "./runOutputs";
 import { countWorkspaceFiles } from "./fileScopes";
 import {
   ref,
+  reactive,
   computed,
   onMounted,
   onBeforeUnmount,
@@ -45,9 +46,16 @@ const RunHistoryPager = defineAsyncComponent(() => import("./components/RunHisto
 import { mergeRunHistory } from "./runHistory";
 import { renderMarkdown } from "./markdown";
 import ResizeHandle from "./components/ResizeHandle.vue";
+import TodoList from "./components/TodoList.vue";
 import { panelSize } from "./panelSizes";
 const sidebarWidth = ref(panelSize("mas.sidebar.width", 224, 190, 460));
 const inspectorWidth = ref(panelSize("mas.inspector.width", 350, 280, 760));
+const inspectorTodoOpen = ref(
+  localStorage.getItem("mas.inspector.todo-open") === "1",
+);
+watch(inspectorTodoOpen, (open) =>
+  localStorage.setItem("mas.inspector.todo-open", open ? "1" : "0"),
+);
 const upperPanel = ref<HTMLElement>();
 const upperPanelHeight = ref(
   panelSize("mas.workspace.upper-height", 0, 0, 720),
@@ -94,12 +102,20 @@ import PublicSearchPermission from "./components/PublicSearchPermission.vue";
 import ReplyAttachments from "./components/ReplyAttachments.vue";
 const SkillManager = defineAsyncComponent(() => import("./components/SkillManager.vue"));
 import { api, post, put, setCsrf } from "./api";
+import { canOpenNavigatorRecovery, navigatorRecoveryPath, navigatorReanalysisPath, scopedReanalysis, makeReanalysisKey, reanalysisEligibleStates } from "./navigatorRecovery";
+import type { NavigatorRecoveryCard, NavigatorRecoveryOption, NavigatorReanalysisPreview, AutoReanalysisState } from "./navigatorRecovery";
 import { stageNames, statusNames, nodeRunStatus } from "./types";
 import DeliveryFields from "./components/DeliveryFields.vue";
 import { executionRoundByNode, latestRequest, projectDraft, rebaseProjectDraft, runtimeBudgetDraft, sameOrNewer } from "./workspaceState";
 import { selectedRuntimeNode } from "./delegationViews";
 import { delegationTimeline as buildDelegationTimeline } from "./delegationTimeline";
 import { nodeActivityEntries } from "./nodeActivity";
+import { callProgress, callRetryIds, liveCallProgress, nodeLiveCalls, sidebarProjectStatus } from "./liveCallProgress";
+import {
+  filterProjects,
+  projectStatusOptions as projectStatusOptionsOf,
+  statusFilterStillAvailable,
+} from "./projectFilter";
 import type {
   ReplyAttachment,
   DeliveryCheck,
@@ -149,8 +165,7 @@ const graph = ref<Graph>(),
   validation = ref<any>(),
   callView = ref<any>(),
   contextPart = ref("output");
-const rawContext = ref(false),
-  purgePreview = ref<any>(),
+const purgePreview = ref<any>(),
   runPurgePreview = ref<{ id: string; path: string; exists: boolean }>(),
   purgeMode = ref("records"),
   purgeName = ref("");
@@ -294,14 +309,59 @@ const graphReadonly = computed(() =>
 let events: EventSource | undefined,
   poll: any,
   refreshTimer: any,
+  progressClock: ReturnType<typeof setInterval> | undefined,
   toastTimer: any;
 const project = computed(() => detail.value?.project),
   node = computed(() =>
     selectedRuntimeNode(canvasGraph.value?.nodes ?? [], run.value?.nodes ?? [], selected.value),
   );
+const projectQuery = ref("");
+const projectStatusFilter = ref("all");
+const projectStatusOptions = computed(() =>
+  projectStatusOptionsOf(projects.value, run.value, statusNames),
+);
+const filteredProjects = computed(() =>
+  filterProjects(projects.value, projectQuery.value, projectStatusFilter.value, run.value, statusNames),
+);
+const projectFilterActive = computed(
+  () => !!projectQuery.value.trim() || projectStatusFilter.value !== "all",
+);
+watch(projectStatusOptions, (options) => {
+  if (!statusFilterStillAvailable(options, projectStatusFilter.value))
+    projectStatusFilter.value = "all";
+});
 const active = computed(() =>
   ["queued", "running", "paused"].includes(run.value?.run.data.status),
 );
+const progressNow = ref(Date.now());
+const retryCallIds = computed(() => callRetryIds(run.value?.calls || [], run.value?.activity_feed || []));
+const runningModelCalls = computed(() => active.value
+  ? [...liveCallProgress((run.value?.calls || []).filter(c => !c.data.node_id), progressNow.value, retryCallIds.value),
+     ...[...progressByNode.value.values()].flat()] : []);
+const progressByNode = computed(() => nodeLiveCalls(run.value?.calls || [], run.value?.nodes || [], progressNow.value, retryCallIds.value));
+const topologyCallProgress = computed(() => {
+  const progress = new Map(progressByNode.value);
+  for (const member of run.value?.nodes || []) {
+    const parent = member.data.member_of, children = progressByNode.value.get(member.id);
+    if (parent && children?.length) progress.set(parent, [...(progress.get(parent) || []), ...children]);
+  }
+  return progress;
+});
+const inspectionRecord = computed(() => run.value?.calls.find(c => c.id === callView.value?.id));
+const inspectionProgress = computed(() => inspectionRecord.value ? progressForCall(inspectionRecord.value) : undefined);
+// The provider can mark a call complete just before the node parser records its response.
+// One event-driven terminal refetch covers that race without restarting a timer.
+const inspectionParsed = computed(() => (run.value?.timeline || []).some(e =>
+  e.type === "node.session_message" && e.data?.kind === "response" && e.data.call_id === inspectionRecord.value?.id));
+function progressForCall(call: RunDetail["calls"][number]) {
+  const node = run.value?.nodes.find(n => n.id === call.data.node_id);
+  const stale = node && call.data.status === "running" && call.data.node_attempt != null && call.data.node_attempt !== (node.data.attempt ?? 0);
+  const qualified = stale ? { ...call, data: { ...call.data, status: "interrupted" } } : call;
+  // Inactive calls derive elapsed time from their own start/end records, so
+  // they must not subscribe to the one-second clock and re-render consumers.
+  const live = qualified.data.status === "running" || qualified.data.status === "queued";
+  return callProgress(qualified, live ? progressNow.value : 0, retryCallIds.value.has(call.id));
+}
 const deliveryWaiting = computed(() => !!run.value?.delivery?.required && !!run.value.delivery.code_accepted && !run.value.delivery.delivery_passed);
 const canRunDelivery = computed(() => !!run.value?.delivery?.can_run && !projectActive.value);
 const canRepairDelivery = computed(() => !!run.value?.run.data.candidate_version && !projectActive.value
@@ -363,6 +423,7 @@ const deliveryBlockedByEnvironment = computed(() =>
 );
 const projectRequest = latestRequest();
 const runRequest = latestRequest();
+const contextRequest = latestRequest();
 const navigationRequest = latestRequest();
 const navigating = ref(false);
 const briefOwner = ref("");
@@ -425,6 +486,75 @@ const completed = computed(
 );
 const agentCount = computed(
   () => new Set(graph.value?.nodes.map((n) => n.agent_id)).size + 1,
+);
+type TodoItem = { content: string; status: "pending" | "in_progress" | "completed" };
+type TodoGroup = {
+  id: string;
+  owner: string;
+  items: TodoItem[];
+  total: number;
+  done: number;
+  percent: number;
+  chief: boolean;
+  root: boolean;
+};
+const todoGroups = computed<TodoGroup[]>(() =>
+  (run.value?.nodes || [])
+    .map((node) => {
+      const raw = node.data?.todos;
+      if (!Array.isArray(raw)) return null;
+      const items = raw.filter(
+        (item: any) =>
+          item &&
+          typeof item.content === "string" &&
+          ["pending", "in_progress", "completed"].includes(item.status),
+      ) as TodoItem[];
+      if (!items.length) return null;
+      const total = items.length;
+      const done = items.filter((item) => item.status === "completed").length;
+      const definition = node.data.definition || {};
+      return {
+        id: node.id,
+        owner:
+          definition.title ||
+          node.data.stage_id ||
+          definition.agent_id ||
+          node.id,
+        items,
+        total,
+        done,
+        percent: Math.round((done / total) * 100),
+        chief:
+          definition.id === "chief" || definition.agent_id === "chief",
+        root:
+          !node.data.delegated_by &&
+          !node.data.member_of &&
+          !(definition.depends_on || []).length,
+      };
+    })
+    .filter((group): group is TodoGroup => Boolean(group)),
+);
+const mainTodoGroup = computed(
+  () =>
+    todoGroups.value.find((group) => group.chief) ||
+    todoGroups.value.find((group) => group.root) ||
+    (todoGroups.value.length === 1 ? todoGroups.value[0] : null),
+);
+const otherTodoGroups = computed(() =>
+  todoGroups.value.filter((group) => group !== mainTodoGroup.value),
+);
+const stageTodos = computed<TodoItem[]>(() => {
+  const raw = stageRun.value?.data?.todos;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item: any) =>
+      item &&
+      typeof item.content === "string" &&
+      ["pending", "in_progress", "completed"].includes(item.status),
+  ) as TodoItem[];
+});
+const stageTodoDone = computed(
+  () => stageTodos.value.filter((item) => item.status === "completed").length,
 );
 const currentStatus = computed(
   () => run.value?.run.data.status || project.value?.data.status || "draft",
@@ -593,6 +723,7 @@ async function choose(id: string) {
   clearTimeout(refreshTimer);
   const current = projectRequest.begin();
   runRequest.begin();
+  contextRequest.begin();
   run.value = undefined;
   files.value = [];
   filesLoadedFor.value = "";
@@ -772,16 +903,25 @@ async function chooseRun(id: string) {
   events?.close();
   clearTimeout(refreshTimer);
   const current = runRequest.begin();
+  const projectId = project.value?.id;
+  contextRequest.begin();
+  callView.value = undefined;
   const loaded = await api<RunDetail>("/runs/" + id);
-  if (!current()) return;
+  if (!current() || !projectId || project.value?.id !== projectId || loaded.run.project_id !== projectId) return;
   run.value = loaded;
   selectedRunRound.value = undefined;
   selected.value = "";
   runtimeMode.value = true;
   events = new EventSource("/api/runs/" + id + "/events");
+  const eventSource = events;
+  let refreshScheduled = false;
   events.onmessage = () => {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => refreshRun(), 350);
+    if (refreshScheduled) return;
+    refreshScheduled = true;
+    refreshTimer = setTimeout(() => {
+      refreshScheduled = false;
+      if (events === eventSource && run.value?.run.id === id) void refreshRun();
+    }, 350);
   };
   events.onerror = () => {};
 }
@@ -843,7 +983,7 @@ async function refreshRun(syncProject = false) {
   const projectId = project.value?.id;
   try {
     const result = await api<RunDetail>("/runs/" + id);
-    if (!sameOrNewer(run.value?.run, result.run) || !run.value)
+    if (!sameOrNewer(run.value?.run, result.run) || !run.value || result.run.project_id !== project.value?.id)
       return;
     const changed = result.run.data.status !== run.value.run.data.status;
     const wasActive = active.value;
@@ -1163,6 +1303,145 @@ async function restoreProject(id: string) {
   trash.value = await api("/projects/trash");
   tell("项目已恢复");
 }
+const navigatorResume = ref<NavigatorRecoveryCard>();
+const navigatorReanalysis = ref<NavigatorReanalysisPreview>();
+const navigatorReanalysisProject = ref("");
+const newRunSource = ref<NavigatorRecoveryCard>();
+const newRunTask = ref("");
+const newRunNote = ref("");
+const newRunMaxCalls = ref(60);
+const newRunMaxTokens = ref(300000);
+const newRunDocuments = computed(() => detail.value?.documents || []);
+const newRunValid = computed(() =>
+  newRunTask.value.trim().length >= 5 &&
+  Number.isInteger(newRunMaxCalls.value) && newRunMaxCalls.value >= 1 && newRunMaxCalls.value <= 10000 &&
+  Number.isInteger(newRunMaxTokens.value) && newRunMaxTokens.value >= 5000 && newRunMaxTokens.value <= 50000000,
+);
+async function confirmNewRun() {
+  if (!newRunSource.value || !newRunValid.value || busy.value) return;
+  await task("准备新运行", async () => {
+    const source = newRunSource.value!;
+    const p = await post("/projects/" + source.project_id + "/revise", {
+      feedback: newRunNote.value.trim() || "从原任务准备新运行",
+      keep_task: true,
+      patch: {
+        task: newRunTask.value.trim(),
+        budget: {
+          max_calls: newRunMaxCalls.value,
+          max_tokens: newRunMaxTokens.value,
+        },
+      },
+    });
+    modal.value = "";
+    projects.value = await api("/projects");
+    await choose(p.id);
+    editBrief();
+    tell("已准备新运行草稿；请核对任务与有限预算后再确认启动，平台不会自动执行。");
+  });
+}
+const autoReanalysisByVersion = reactive(new Map<string, AutoReanalysisState>());
+const selectedReanalysisSource = computed(() => {
+  const current = run.value?.run;
+  const projectId = project.value?.id;
+  if (!current || !projectId || current.project_id !== projectId || current.data.archived_at ||
+      !reanalysisEligibleStates.has(current.data.status) || !Number.isSafeInteger(current.version)) return undefined;
+  return { project_id: projectId, run_id: current.id, version: current.version,
+    key: makeReanalysisKey(projectId, current.id, current.version) };
+});
+const autoReanalysis = computed<AutoReanalysisState | undefined>(() => {
+  const source = selectedReanalysisSource.value;
+  return source ? (autoReanalysisByVersion.get(source.key) || { status: "loading" }) : undefined;
+});
+watch(selectedReanalysisSource, (source) => {
+  if (!source || autoReanalysisByVersion.has(source.key)) return;
+  autoReanalysisByVersion.set(source.key, { status: "loading" });
+  void api<NavigatorReanalysisPreview>(navigatorReanalysisPath(source, source.version), { signal: AbortSignal.timeout(12000) })
+    .then(preview => autoReanalysisByVersion.set(source.key,
+      scopedReanalysis(preview, source.run_id, source.version)
+        ? { status: "ready", preview } : { status: "unavailable" }))
+    .catch(() => autoReanalysisByVersion.set(source.key, { status: "unavailable" }));
+}, { immediate: true });
+watch(modal, (next) => {
+  if (next !== "resume") navigatorResume.value = undefined;
+  if (next !== "navigator-reanalysis") navigatorReanalysis.value = undefined;
+  if (next !== "new-run") newRunSource.value = undefined;
+});
+const currentReanalysis = computed(() =>
+  navigatorReanalysisProject.value === project.value?.id &&
+  scopedReanalysis(navigatorReanalysis.value, run.value?.run.id, run.value?.run.version)
+    ? navigatorReanalysis.value : undefined);
+function showNavigatorReanalysisDetail() {
+  const state = autoReanalysis.value;
+  const source = selectedReanalysisSource.value;
+  if (!source || state?.status !== "ready" || modal.value ||
+      !scopedReanalysis(state.preview, source.run_id, source.version)) return;
+  navigatorReanalysisProject.value = source.project_id;
+  navigatorReanalysis.value = state.preview;
+  modal.value = "navigator-reanalysis";
+}
+async function prepareNavigatorReanalysisQuestion() {
+  const preview = currentReanalysis.value;
+  if (!preview || modal.value !== "navigator-reanalysis") return;
+  rightTab.value = "assistant";
+  await nextTick();
+  if (currentReanalysis.value !== preview || modal.value !== "navigator-reanalysis") return;
+  if (!projectAssistant.value?.prefillReanalysis(preview.prepared_instruction, preview.run_id)) {
+    tell("\u9886\u822a\u5df2\u6709\u8349\u7a3f\u3001\u9644\u4ef6\u6216\u6b63\u5728\u5904\u7406\u6d88\u606f\uff0c\u8bf7\u5148\u5904\u7406\u518d\u586b\u5165\u3002");
+    return;
+  }
+  modal.value = "";
+  tell("\u95ee\u9898\u5df2\u586b\u5165\u9886\u822a\uff0c\u5c1a\u672a\u53d1\u9001\u3002");
+}
+
+async function openNavigatorRecovery(card: NavigatorRecoveryCard, option: NavigatorRecoveryOption) {
+  if (!canOpenNavigatorRecovery(card, project.value?.id, run.value?.run.id, option) || busy.value || modal.value) return;
+  if (option === "reanalysis_preview") {
+    showNavigatorReanalysisDetail();
+    return;
+  }
+  await task("\u6838\u5bf9\u5f53\u524d\u8fd0\u884c", async () => {
+    const fresh = await api<NavigatorRecoveryCard>(navigatorRecoveryPath(card));
+    if (project.value?.id !== card.project_id || run.value?.run.id !== card.run_id || modal.value) return;
+    if (!canOpenNavigatorRecovery(fresh, card.project_id, card.run_id, option)) {
+      tell(fresh?.blocker || "\u8fd0\u884c\u72b6\u6001\u5df2\u53d8\u5316\u3002");
+      return;
+    }
+    if (option === "resume_preview") {
+      instruction.value = "";
+      retryNodesOnly.value = false;
+      retryToolSteps.value = [];
+      navigatorResume.value = fresh;
+      modal.value = "resume";
+    } else if (option === "budget_preview") {
+      await refreshRun();
+      if (project.value?.id === card.project_id && run.value?.run.id === card.run_id && !modal.value) openBudget();
+    } else if (option === "revision_preview") {
+      const budget = project.value?.data.budget || {};
+      newRunSource.value = fresh;
+      newRunTask.value = project.value?.data.task || "";
+      newRunNote.value = "";
+      const calls = budget.max_calls;
+      const tokens = budget.max_tokens;
+      newRunMaxCalls.value =
+        typeof calls === "number" && Number.isInteger(calls) && calls > 0
+          ? calls
+          : 60;
+      newRunMaxTokens.value =
+        typeof tokens === "number" && Number.isInteger(tokens) && tokens > 0
+          ? tokens
+          : 300000;
+      modal.value = "new-run";
+    } else if (option === "task_review") {
+      view.value = "brief";
+    } else if (option === "versions_review") {
+      const versions = await api<typeof developmentVersions.value>("/projects/" + encodeURIComponent(card.project_id) + "/development-versions");
+      if (project.value?.id === card.project_id && run.value?.run.id === card.run_id && !modal.value) {
+        developmentVersions.value = versions;
+        modal.value = "development-versions";
+      }
+    }
+  });
+}
 function openBudget() {
   const data = run.value!.run.data;
   const execution = (data.delivery_supplement ?? data.project_snapshot)?.execution_config;
@@ -1405,6 +1684,17 @@ async function control(action: string) {
   if (action === "resume" && uploadingReply.value) return;
   await task("运行控制", async () => {
     const id = run.value!.run.id;
+    const recovery = action === "resume" && navigatorResume.value;
+    if (recovery) {
+      if (recovery.run_id !== id || recovery.project_id !== project.value?.id) return;
+      const fresh = await api<NavigatorRecoveryCard>(navigatorRecoveryPath(recovery));
+      if (modal.value !== "resume" || run.value?.run.id !== id || project.value?.id !== recovery.project_id) return;
+      if (!canOpenNavigatorRecovery(fresh, recovery.project_id, id, "resume_preview")) {
+        modal.value = "";
+        tell(fresh?.blocker || "\u8fd0\u884c\u72b6\u6001\u5df2\u53d8\u5316\u3002");
+        return;
+      }
+    }
     const humanReply = action === "resume" && awaitingInput.value;
     const result = await post<RecordData>("/runs/" + id + "/control", {
       action,
@@ -1647,25 +1937,27 @@ function openVersionDownload(projectId: string, versionId: string) {
   window.location.assign(`/api/projects/${projectId}/versions/${versionId}/download`);
 }
 async function showContext(id: string, part = contextPart.value) {
-  rawContext.value = false;
-  contextPart.value = part;
-  callView.value = {
-    ...(await api("/calls/" + id + "?part=" + part + "&limit=40000")),
-    id,
-  };
+  const current = contextRequest.begin();
+  if (part === "output") {
+    const record = run.value?.calls.find(c => c.id === id);
+    if (record && current()) {
+      contextPart.value = part;
+      callView.value = { ...record.data, id, total: record.data.characters || 0 };
+    }
+    return;
+  }
+  const response = await api("/calls/" + encodeURIComponent(id) + "?part=input&limit=40000");
+  if (current()) {
+    contextPart.value = part;
+    callView.value = { ...response, id };
+  }
 }
 async function moreContext() {
   const c = callView.value;
-  const next = await api(
-    "/calls/" +
-      c.id +
-      "?part=" +
-      contextPart.value +
-      "&offset=" +
-      c.content.length +
-      "&limit=40000",
-  );
-  c.content += next.content;
+  if (!c || contextPart.value !== "input") return;
+  const next = await api("/calls/" + encodeURIComponent(c.id)
+    + "?part=input&offset=" + Array.from(c.content).length + "&limit=40000");
+  if (callView.value === c && contextPart.value === "input") c.content += next.content;
 }
 async function browse(target: "source_directory" | "output_directory") {
   folderTarget.value = target;
@@ -1707,6 +1999,7 @@ function chatLink(e: MouseEvent) {
   else tell("报告可从文档与代码工作区查看，助手给出的链接未匹配实际文件。");
 }
 onMounted(async () => {
+  progressClock = setInterval(() => { progressNow.value = Date.now(); }, 1000);
   window.addEventListener("resize", measureViewport);
   window.addEventListener("beforeunload", warnUnsaved);
   await task("连接平台", async () => {
@@ -1721,33 +2014,15 @@ onMounted(async () => {
           : projects.value[0].id,
       );
   });
-  poll = setInterval(async () => {
-    if (active.value) refreshRun();
-    if (
-      callView.value?.status === "running" &&
-      contextPart.value === "output"
-    ) {
-      try {
-        const c = callView.value;
-        const offset = c.content.length > 40000 ? c.content.length : 0;
-        const next = await api(
-          "/calls/" + c.id + "?part=output&offset=" + offset + "&limit=40000",
-        );
-        if (callView.value?.id === c.id)
-          callView.value = {
-            ...next,
-            id: c.id,
-            content: offset ? c.content + next.content : next.content,
-          };
-      } catch {}
-    }
-  }, 5000);
+  // Existing run-detail fallback; individual call views never poll.
+  poll = setInterval(() => { if (active.value) void refreshRun(); }, 5000);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("resize", measureViewport);
   window.removeEventListener("beforeunload", warnUnsaved);
   events?.close();
   clearInterval(poll);
+  clearInterval(progressClock);
   clearTimeout(refreshTimer);
 });
 function warnUnsaved(e: BeforeUnloadEvent) {
@@ -1774,9 +2049,17 @@ watch(creationDraft, (value) => writeDraft("new-project", value), { deep: true, 
 // 按需调用仅在按任务规划模式下有效，选择时自动切回 adaptive。
 watch(() => draft.value.orchestration, (value) => {
   if (value === "on_demand") draft.value.profile = "adaptive";
+  else {
+    draft.value.require_delegation = false;
+    draft.value.require_code_tests = false;
+  }
 });
 watch(() => creationDraft.value.orchestration, (value) => {
   if (value === "on_demand") creationDraft.value.profile = "adaptive";
+  else {
+    creationDraft.value.require_delegation = false;
+    creationDraft.value.require_code_tests = false;
+  }
 });
 </script>
 
@@ -1832,11 +2115,30 @@ watch(() => creationDraft.value.orchestration, (value) => {
         <Sparkles :size="14" />和领航对话新建
       </button>
       <div class="sidebar-label">
-        工作空间 <span>{{ projects.length }}</span>
+        工作空间
+        <span>{{
+          projectFilterActive
+            ? filteredProjects.length + " / " + projects.length
+            : projects.length
+        }}</span>
+      </div>
+      <div v-if="projects.length" class="project-filters">
+        <input
+          v-model="projectQuery"
+          type="search"
+          placeholder="按名称筛选项目"
+          aria-label="按名称筛选项目"
+        />
+        <select v-model="projectStatusFilter" aria-label="按状态筛选项目">
+          <option value="all">全部状态</option>
+          <option v-for="option in projectStatusOptions" :key="option.value" :value="option.value">
+            {{ option.label }}（{{ option.count }}）
+          </option>
+        </select>
       </div>
       <div class="project-list">
         <button
-          v-for="p in projects"
+          v-for="p in filteredProjects"
           :key="p.id"
           class="project-link"
           :class="{ active: sameProjectGroup(p) }"
@@ -1847,12 +2149,25 @@ watch(() => creationDraft.value.orchestration, (value) => {
             ><strong>{{ p.data.name }}</strong
             ><small
               >{{ p.data.executor?.toUpperCase() }} ·
-              {{ statusNames[p.data.status] || p.data.status }}</small
+              {{ statusNames[sidebarProjectStatus(p, run)] || sidebarProjectStatus(p, run) }}</small
             ></span
           ><ChevronRight v-if="sameProjectGroup(p)" :size="14" />
         </button>
         <p v-if="!projects.length" class="empty-small">
           从一个需求开始，建立你的第一个协作项目。
+        </p>
+        <p v-else-if="!filteredProjects.length" class="empty-small">
+          没有匹配的项目。
+          <button
+            class="quiet small"
+            type="button"
+            @click="
+              projectQuery = '';
+              projectStatusFilter = 'all';
+            "
+          >
+            清除筛选
+          </button>
         </p>
       </div>
       <div class="sidebar-footer">
@@ -2360,11 +2675,58 @@ watch(() => creationDraft.value.orchestration, (value) => {
                     ></strong
                   >
                   <p>
-                    Token 计入
+                    预算占用（含预留）
                     {{ (run?.run.data.tokens_charged || 0).toLocaleString() }}
                   </p>
                 </article>
               </div>
+              <section class="content-card run-todo-card" v-if="todoGroups.length">
+                <div class="run-todo-heading">
+                  <div>
+                    <h3>任务待办</h3>
+                    <p class="field-hint">
+                      由智能体按任务自行规划并按实际进展勾选；仅用于展示进度，不作为验收依据。
+                    </p>
+                  </div>
+                  <div v-if="mainTodoGroup" class="run-todo-progress">
+                    <div class="run-todo-bar">
+                      <i :style="{ width: mainTodoGroup.percent + '%' }"></i>
+                    </div>
+                    <strong>{{ mainTodoGroup.done }}/{{ mainTodoGroup.total }}</strong>
+                  </div>
+                </div>
+                <div v-if="mainTodoGroup" class="run-todo-main">
+                  <span class="run-todo-owner">{{ mainTodoGroup.owner }}</span>
+                  <ol class="run-todo-list">
+                    <li
+                      v-for="item in mainTodoGroup.items"
+                      :key="item.content"
+                      :class="'todo-' + item.status"
+                    >
+                      <span class="todo-mark" aria-hidden="true"></span>
+                      <span>{{ item.content }}</span>
+                    </li>
+                  </ol>
+                </div>
+                <div v-if="otherTodoGroups.length" class="run-todo-others">
+                  <details v-for="group in otherTodoGroups" :key="group.id">
+                    <summary>
+                      <span>{{ group.owner }}</span>
+                      <small>{{ group.done }}/{{ group.total }} 已完成</small>
+                    </summary>
+                    <ol class="run-todo-list">
+                      <li
+                        v-for="item in group.items"
+                        :key="item.content"
+                        :class="'todo-' + item.status"
+                      >
+                        <span class="todo-mark" aria-hidden="true"></span>
+                        <span>{{ item.content }}</span>
+                      </li>
+                    </ol>
+                  </details>
+                </div>
+              </section>
               <div class="overview-columns">
                 <section
                   class="content-card delegation-timeline"
@@ -2390,6 +2752,12 @@ watch(() => creationDraft.value.orchestration, (value) => {
                       </small>
                     </li>
                   </ol>
+                </section>
+                <section class="content-card" v-if="runningModelCalls.length" aria-label="Model call progress">
+                  <h3>{{ "\u6a21\u578b\u56de\u5e94\u8fdb\u5ea6" }}</h3>
+                  <div v-for="call in runningModelCalls" :key="call.id">
+                    <strong>{{ call.model }}</strong><LiveCallPreview :progress="call" compact />
+                  </div>
                 </section>
                 <section class="content-card" v-if="run?.timeline?.length">
                   <h3>执行时间线</h3>
@@ -2439,11 +2807,15 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 <section class="content-card" v-if="run?.telemetry">
                   <h3>运行用量与时间</h3>
                   <p>
-                    已知实际
+                    已确认用量（平台口径）
                     {{ run.telemetry.actual_tokens.toLocaleString() }} Token ·
-                    预算计入
-                    {{ run.telemetry.budget_tokens.toLocaleString() }} ·
+                    预算占用（含预留）
+                    {{ (run.run.data.tokens_charged ?? run.telemetry.budget_tokens ?? 0).toLocaleString() }} ·
                     未确认用量 {{ run.telemetry.unknown_calls }} 次
+                    <br />其中预留 {{ run.telemetry.reserved_tokens.toLocaleString() }} Token。平台统计不能替代供应商账单。
+                    <template v-if="run.telemetry.separate_cache_read_tokens || run.telemetry.cache_write_tokens">
+                      <br />Anthropic 缓存另计，读取 {{ run.telemetry.separate_cache_read_tokens?.toLocaleString() }}，写入 {{ run.telemetry.cache_write_tokens?.toLocaleString() }}，不重复加入合计。
+                    </template>
                   </p>
                   <p>
                     开始：{{ timeLabel(run.telemetry.started_at)
@@ -2632,7 +3004,11 @@ watch(() => creationDraft.value.orchestration, (value) => {
                   <option value="preplanned">预编排 · 领航规划、用户确认后按依赖调度</option>
                   <option value="on_demand">主模型按需调用 · 主智能体全程，遇到难点委派只读专家（仅按任务规划）</option>
                 </select></label>
-                <p class="field-hint">代码与配套文档按任务作为同一交付目标，不是互斥模式。预编排由确认拓扑分工；按需由主节点统一负责并自行决定是否需要只读专家。切换架构会重建拓扑并需重新确认；权限、预算与适用的独立验收门禁不变。</p>
+                <template v-if="draft.orchestration === 'on_demand'">
+              <label class="budget-toggle"><input type="checkbox" v-model="draft.require_delegation" :disabled="editLocked" />必须实际调用子智能体并取得成功回执</label>
+              <label class="budget-toggle"><input type="checkbox" v-model="draft.require_code_tests" :disabled="editLocked" />必须交付独立源码并通过回归测试</label>
+            </template>
+            <p class="field-hint">代码与配套文档按任务作为同一交付目标，不是互斥模式。预编排由确认拓扑分工；按需由主节点统一负责。未勾选强制委派时，主节点可自行判断。仅需报告时无需勾选源码与回归。切换架构会重建拓扑并需重新确认；权限、预算与适用的独立验收门禁不变。</p>
                 <label>交付验收方式<select v-model="draft.delivery_mode" :disabled="editLocked">
                   <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
                 </select></label>
@@ -2992,6 +3368,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 :runtime="runtimeMode ? run?.nodes : undefined"
                 :runtime-round="runtimeMode ? visibleRunRound : undefined"
                 :activity="runtimeMode ? run?.node_activity : undefined"
+                :call-progress="runtimeMode ? topologyCallProgress : undefined"
                 :caption="
                   runtimeMode && visibleRunRound > 1
                     ? '第 ' + visibleRunRound + ' 轮修复流程'
@@ -3005,7 +3382,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
               />
               <div class="graph-bottom">
                 <span v-if="isOnDemand && !runtimeMode">
-                  <Sparkles :size="14" />主模型按需调用：拓扑由平台固定，主智能体运行时按需委派只读专家，无需设计或手动改节点
+                  <Sparkles :size="14" />主模型按需调用 · {{ project.data.require_delegation ? "须有真实专家回执" : "按需委派专家" }}{{ project.data.require_code_tests ? " · 须交源码并通过回归" : "" }} · 实际委派后显示专家节点
                 </span>
                 <span v-else-if="runtimeMode && visibleRunRound > 1">
                   <GitBranch :size="14" />本轮节点按实际执行顺序排列
@@ -3060,6 +3437,50 @@ watch(() => creationDraft.value.orchestration, (value) => {
             storage-key="mas.inspector.width"
           />
           <aside class="inspector">
+            <section
+              v-if="view === 'graph' && todoGroups.length"
+              class="inspector-todo"
+              :class="{ open: inspectorTodoOpen }"
+            >
+              <button
+                type="button"
+                class="inspector-todo-toggle"
+                :aria-expanded="inspectorTodoOpen"
+                aria-controls="inspector-todo-pop"
+                @click="inspectorTodoOpen = !inspectorTodoOpen"
+              >
+                <ChevronDown :size="14" />
+                <h3>任务待办</h3>
+                <div v-if="mainTodoGroup" class="run-todo-progress">
+                  <div class="run-todo-bar">
+                    <i :style="{ width: mainTodoGroup.percent + '%' }"></i>
+                  </div>
+                  <strong>{{ mainTodoGroup.done }}/{{ mainTodoGroup.total }}</strong>
+                </div>
+              </button>
+              <div
+                v-if="inspectorTodoOpen"
+                id="inspector-todo-pop"
+                class="inspector-todo-pop"
+              >
+                <p class="todo-note">
+                  由智能体自行规划并勾选，仅展示进度，不作为验收依据。
+                </p>
+                <div v-if="mainTodoGroup" class="run-todo-main">
+                  <span class="run-todo-owner">{{ mainTodoGroup.owner }}</span>
+                  <TodoList :items="mainTodoGroup.items" />
+                </div>
+                <div v-if="otherTodoGroups.length" class="run-todo-others">
+                  <details v-for="group in otherTodoGroups" :key="group.id">
+                    <summary>
+                      <span>{{ group.owner }}</span>
+                      <small>{{ group.done }}/{{ group.total }} 已完成</small>
+                    </summary>
+                    <TodoList :items="group.items" />
+                  </details>
+                </div>
+              </div>
+            </section>
             <div class="inspector-tabs">
               <button
                 :class="{ active: rightTab === 'assistant' }"
@@ -3076,6 +3497,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
             <template v-if="rightTab === 'assistant'"
               ><AssistantPanel
                 ref="projectAssistant"
+                :key="project.id"
                 :project-id="project.id"
                 :run-id="run?.run.id"
                 :node-id="stageRun?.id"
@@ -3085,6 +3507,9 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 @open-file="openFile"
                 @notice="tell"
                 @delivery-plan="openProjectDeliveryPlan"
+                :auto-reanalysis="autoReanalysis"
+                @recovery-preview="openNavigatorRecovery"
+                @reanalysis-detail="showNavigatorReanalysisDetail"
             /></template>
             <template v-else
               ><div v-if="!node" class="node-empty">
@@ -3100,6 +3525,15 @@ watch(() => creationDraft.value.orchestration, (value) => {
                     statusNames[stageStatus]
                   }}</span>
                 </div>
+                <section v-if="stageTodos.length" class="node-todo-block">
+                  <div class="node-todo-head">
+                    <h4>子任务清单</h4>
+                    <small
+                      >{{ stageTodoDone }}/{{ stageTodos.length }} 已完成</small
+                    >
+                  </div>
+                  <TodoList :items="stageTodos" />
+                </section>
                 <template v-if="!graphReadonly"
                   ><label
                     >阶段名称<input
@@ -3250,6 +3684,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                 <div v-if="stageRun" class="node-runtime">
                   <section
                     v-if="nodeActivity.length || stageStatus === 'running'"
+                    :key="run?.run.id + ':' + stageRun?.id"
                     class="node-activity"
                   >
                     <h4>
@@ -3323,7 +3758,9 @@ watch(() => creationDraft.value.orchestration, (value) => {
                         }}
                         <template v-if="stageRun.data.telemetry.cached_input_tokens">
                           · 缓存输入 {{ stageRun.data.telemetry.cached_input_tokens.toLocaleString() }}
+                          <span v-if="stageRun.data.telemetry.separate_cache_read_tokens">（Anthropic 缓存另列）</span>
                         </template>
+                        <template v-if="stageRun.data.telemetry.cache_write_tokens"> · 缓存写入 {{ stageRun.data.telemetry.cache_write_tokens.toLocaleString() }}</template>
                         <template v-if="stageRun.data.telemetry.reasoning_tokens">
                           · 推理 {{ stageRun.data.telemetry.reasoning_tokens.toLocaleString() }}
                         </template>
@@ -3448,6 +3885,8 @@ watch(() => creationDraft.value.orchestration, (value) => {
                         {{ duration(member.data.telemetry.elapsed_seconds) }}
                       </span>
                     </p>
+                    <LiveCallPreview v-for="progress in progressByNode.get(member.id) || []"
+                      :key="progress.id" :progress="progress" compact />
                     <NodeConversation
                       v-if="member.data.session_id && project && run"
                       :project-id="project.id"
@@ -3486,13 +3925,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
                         可见输出
                       </button>
                     </div>
-                    <LiveCallPreview
-                      v-if="
-                        c.data.status === 'running' && callView?.id !== c.id
-                      "
-                      :call-id="c.id"
-                      compact
-                    />
+                    <LiveCallPreview :progress="progressForCall(c)" compact />
                   </div>
                   <button
                     v-for="p in stageRun.data.artifacts || []"
@@ -3529,6 +3962,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
           'assistant',
           'planning',
           'run-diagnostics',
+          'navigator-reanalysis',
         ].includes(modal),
       }"
     >
@@ -3539,11 +3973,13 @@ watch(() => creationDraft.value.orchestration, (value) => {
             {{
               (
                 {
+                  "navigator-reanalysis": "\u91cd\u65b0\u5206\u6790\u5f53\u524d\u72b6\u6001",
                   "graph-json": "拓扑与工程约定",
                   version: "交付版本与代码变更",
                   project: "创建协作项目",
                   proposal: "领航的拓扑方案",
                   revision: "创建下一开发版本",
+                  "new-run": "从原任务准备新运行",
                   assistant: "领航 · 工作区对话",
                   planning: "领航 · 拓扑规划进度",
                   budget: "追加本次运行预算",
@@ -3705,10 +4141,10 @@ watch(() => creationDraft.value.orchestration, (value) => {
           </div>
           <label>思考强度<ReasoningPicker v-model="runModelDraft.reasoning_effort" :provider-id="runModelDraft.provider_id" :model="runModelDraft.model" :disabled="!!busy" inherit-label="跟随供应商默认" /></label>
           <TokenAmountInput :key="runModelDraft.provider_id" v-model="runModelDraft.context_input_tokens" label="本次运行的上下文窗口" placeholder="留空跟随供应商" :disabled="!!busy" />
-          <TokenAmountInput v-model="runModelDraft.output_tokens" label="单次模型输出上限" :min="512" :max="262144" :placeholder="runModelDraft.output_tokens === 0 ? '由供应商决定' : '留空沿用运行预算'" :disabled="!!busy || runModelDraft.output_tokens === 0" />
+          <TokenAmountInput v-model="runModelDraft.output_tokens" label="单次模型输出上限" :min="512" :max="262144" :placeholder="runModelDraft.output_tokens === 0 ? '自动' : '留空沿用运行预算'" :disabled="!!busy || runModelDraft.output_tokens === 0" />
           <label class="check-row">
             <input type="checkbox" :checked="runModelDraft.output_tokens === 0" :disabled="!!busy" @change="runModelDraft.output_tokens = ($event.target as HTMLInputElement).checked ? 0 : null" />
-            不限单次输出 Token（由供应商决定）
+            自动输出上限（Anthropic 按模型和可用预算设置，其余由供应商决定；压缩等内部任务单独限额）
           </label>
           <label class="check-row"><input type="checkbox" v-model="runModelDraft.allow_fallback" :disabled="!!busy" />允许使用供应商配置的备用模型或备用供应商</label>
           <button type="button" :disabled="!!busy" @click="useProjectModelForRun">采用当前项目设置</button>
@@ -3841,7 +4277,11 @@ watch(() => creationDraft.value.orchestration, (value) => {
             <option value="preplanned">预编排 · 领航规划后按依赖调度</option>
             <option value="on_demand">主模型按需调用 · 主智能体全程，按需委派只读专家（仅按任务规划）</option>
           </select></label>
-          <p class="field-hint">代码与配套文档按任务作为一个交付目标，不再选择互斥的产物模式。预编排按已确认的节点依赖组织责任；按需主节点统一负责并自行判断是否需要只读专家。两种架构都保留权限、预算和适用的独立验收门禁。</p>
+          <template v-if="creationDraft.orchestration === 'on_demand'">
+              <label class="budget-toggle"><input type="checkbox" v-model="creationDraft.require_delegation" />必须实际调用子智能体并取得成功回执</label>
+              <label class="budget-toggle"><input type="checkbox" v-model="creationDraft.require_code_tests" />必须交付独立源码并通过回归测试</label>
+            </template>
+            <p class="field-hint">代码与配套文档按任务作为一个交付目标，不再选择互斥的产物模式。预编排按已确认的节点依赖组织责任；按需主节点统一负责并自行判断是否需要只读专家。两种架构都保留权限、预算和适用的独立验收门禁。</p>
           <label>交付验收方式<select v-model="creationDraft.delivery_mode">
             <option value="auto">自动判断</option><option value="required">必须实跑并校验成果</option><option value="code">仅验收代码</option>
           </select></label>
@@ -4063,7 +4503,7 @@ watch(() => creationDraft.value.orchestration, (value) => {
             <summary>{{ change.status }} · {{ change.path }}</summary>
             <pre>{{ change.diff }}</pre>
           </details></template
-        ><template v-if="modal === 'revision'"
+        >        <template v-if="modal === 'revision'"
           ><p>
             如已有未交付的修改草稿，将把这次意见追加到草稿；否则基于当前交付创建一份。继承资料、模型和预算，可重新设计拓扑，旧交付记录保留。零散意见可先在草稿中累积，再统一运行。
           </p>
@@ -4072,6 +4512,44 @@ watch(() => creationDraft.value.orchestration, (value) => {
             rows="7"
             placeholder="哪些地方不满意？需要新增或调整什么？"
           />
+        </template>
+        <template v-if="modal === 'new-run' && newRunSource"
+          ><p><strong>当前运行不能直接续跑：</strong>{{ newRunSource.blocker }}</p>
+          <p>{{ newRunSource.next_step }}</p>
+          <p>
+            这一步只基于原任务准备一份新的运行草稿：保留原任务与已核验资料，不修改旧运行记录，不会自动启动，也不会消耗模型额度。请填写有限的新预算并在草稿中核对后再手动启动。
+          </p>
+          <label>原任务（可调整）<textarea v-model="newRunTask" rows="5" /></label>
+          <p class="field-hint">
+            将继承的可核验资料：{{ newRunDocuments.map(d => d.data.name).join('、') || '无' }}
+          </p>
+          <label>补充说明（可选）<textarea v-model="newRunNote" rows="3" placeholder="说明这次新运行要调整或注意的地方" /></label>
+          <div class="field-grid">
+            <label>请求总上限<input v-model.number="newRunMaxCalls" type="number" min="1" max="10000" /></label>
+            <label>Token 总上限<input v-model.number="newRunMaxTokens" type="number" min="5000" max="50000000" /></label>
+          </div>
+          <p v-if="!newRunValid" class="risk-note">
+            请填写不少于 5 个字符的任务，以及有效的有限预算（请求 1–10000，Token 5000–50000000）。
+          </p>
+        </template>
+        <template v-if="modal === 'navigator-reanalysis'">
+          <section v-if="currentReanalysis" class="navigator-reanalysis-preview">
+            <p><strong>来源运行 {{ currentReanalysis.run_id.slice(0, 8) }}</strong> · 记录版本 {{ currentReanalysis.run_version }}</p>
+            <p v-if="currentReanalysis.snapshot.state === 'verified_delivery'">
+              已确认的交付快照：{{ currentReanalysis.snapshot.revision || '—' }}。只作为分析参考，不会自动切回。
+            </p>
+            <p v-else class="risk-note">未核实可复用的快照。只以已确认的原任务和平台记录为依据，不复用未核实状态。</p>
+            <p v-if="currentReanalysis.receipts">
+              草稿版本：{{ currentReanalysis.receipts.saved_revision ?? '未知' }} ·
+              编辑回执：{{ currentReanalysis.receipts.edit_receipt.state === 'matches_saved_revision' ? '与保存版本匹配' : '缺失或未核实' }} ·
+              检查回执：{{ currentReanalysis.receipts.check_receipt.state === 'matches_saved_revision' ? '仅适用于所记录版本' : '缺失或未核实' }}
+            </p>
+            <p v-else>没有可确认的编辑或检查回执。</p>
+            <p v-if="currentReanalysis.unknown_effects" class="risk-note">有操作结果未明，先核对记录，不重放旧操作。</p>
+            <p>这一步只预览。不回滚文件、不猜测旧操作、不启动任务。后续要运行新方案，必须单独确认有限次数和 Token 限额。</p>
+            <label>准备给领航的问题<textarea :value="currentReanalysis.prepared_instruction" readonly rows="5" /></label>
+          </section>
+          <p v-else>当前运行或版本已变化。请关闭并重新预览。</p>
         </template>
         <template v-if="modal === 'repair-delivery'">
           <p v-if="run?.run.data.message"><strong>当前运行状态：</strong>{{ run.run.data.message }}</p>
@@ -4527,13 +5005,22 @@ watch(() => creationDraft.value.orchestration, (value) => {
           "
         >
           从此版本继续</button
-        ><button
+        >        <button
           v-if="modal === 'revision'"
           class="primary"
           :disabled="!!busy || feedback.trim().length < 2"
           @click="revise"
         >
           创建修改轮次</button
+        ><button
+          v-if="modal === 'new-run'"
+          class="primary"
+          :disabled="!!busy || !newRunValid"
+          @click="confirmNewRun"
+        >
+          准备新运行草稿</button
+        ><button v-if="modal === 'navigator-reanalysis' && currentReanalysis" class="primary" type="button"
+          @click="prepareNavigatorReanalysisQuestion">填入领航问题（不发送）</button
         ><button v-if="modal === 'repair-delivery'" class="primary" :disabled="!!busy || !instruction.trim()" @click="control('repair_delivery')">确认并继续修复</button><button
           v-if="modal === 'resume' && run?.test_correction_targets?.length"
           class="primary"
@@ -4597,9 +5084,12 @@ watch(() => creationDraft.value.orchestration, (value) => {
             {{ contextPart === "input" ? "真实请求上下文" : "模型可见输出" }}
           </h2>
           <p>
-            {{ callView.model }} · {{ callView.status }} · 思考
-            {{ callView.reasoning_effort || "auto" }} ·
-            {{ callView.total.toLocaleString() }} 字符
+            {{ callView.model }} · {{ inspectionProgress?.label || callView.status }}
+            <template v-if="callView.requested_output_token_limit != null">
+              · {{ callView.requested_output_token_limit === 0 ? '自动' : '指定' }}输出上限 {{ callView.output_token_limit ? callView.output_token_limit.toLocaleString() + ' Token' : '由供应商决定' }}
+            </template> · 思考
+            {{ callView.reasoning_effort || "auto" }}
+            <template v-if="contextPart === 'input'"> · {{ callView.total.toLocaleString() }}</template>
           </p>
         </div>
         <button class="icon-button" @click="callView = undefined">
@@ -4607,23 +5097,16 @@ watch(() => creationDraft.value.orchestration, (value) => {
         </button>
       </header>
       <div class="modal-body">
-        <div v-if="callView.error_category === 'provider_outcome_unknown'" class="risk-note">
-          <p>{{ callView.error }}</p>
-          <p>{{ callView.total ? "已保留部分输出。" : "平台未收到可见输出。" }}
-            <template v-if="callView.usage_known === false">
-              供应商实际用量待确认。<template v-if="callView.reservation_tokens != null">
-                运行预算保留 {{ callView.reservation_tokens.toLocaleString() }} Token 的预留。
-              </template>
-            </template>
+        <div v-if="inspectionRecord?.data.error_category === 'provider_outcome_unknown'" class="risk-note">
+          <p>{{ "供应商请求结果未确认，不展示未经校验的内容。" }}</p>
+          <p v-if="inspectionRecord.data.characters > 0">{{ "已保留部分输出，但不展示未经校验的正文。" }}</p>
+          <p v-if="inspectionRecord.data.usage_known === false && inspectionRecord.data.reservation_tokens != null">
+            {{ "用量尚未确认；运行预算保留" }} {{ inspectionRecord.data.reservation_tokens.toLocaleString() }} Token.
           </p>
         </div>
-        <div class="button-row">
-          <button @click="rawContext = false">可读视图</button
-          ><button @click="rawContext = true">原始记录</button>
-        </div>
         <ModelActivity
-          v-if="contextPart === 'output' && !rawContext"
-          :call-id="callView.id"
+          v-if="contextPart === 'output' && inspectionProgress"
+          :call-id="callView.id" :progress="inspectionProgress" :parsed="inspectionParsed"
           @open-file="
             (path) => {
               callView = undefined;
@@ -4631,12 +5114,9 @@ watch(() => creationDraft.value.orchestration, (value) => {
             }
           "
         />
-        <pre v-else>{{ callView.content }}</pre>
+        <pre v-else-if="contextPart === 'input'">{{ callView.content }}</pre>
         <button
-          v-if="
-            (rawContext || contextPart === 'input') &&
-            callView.content.length < callView.total
-          "
+          v-if="contextPart === 'input' && Array.from(callView.content || '').length < callView.total"
           @click="moreContext"
         >
           加载更多

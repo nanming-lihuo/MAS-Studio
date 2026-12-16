@@ -110,6 +110,45 @@ def test_revision_overflow_rejects_without_truncating_the_original_task(client):
     assert module.store.get(project['id'])['data']['task'] == original
 
 
+def test_revise_keep_task_prepares_new_run_without_appending_feedback(client):
+    p = make_project(client)
+    original = p["data"]["task"]
+    draft = client.post(
+        f"/api/projects/{p['id']}/revise",
+        json={
+            "feedback": "从原任务准备新运行",
+            "keep_task": True,
+            "patch": {"budget": {"max_calls": 12, "max_tokens": 50000}},
+        },
+    )
+    draft.raise_for_status()
+    assert draft.json()["id"] == p["id"]
+    assert draft.json()["data"]["task"] == original
+    assert draft.json()["data"]["budget"]["max_calls"] == 12
+    assert draft.json()["data"]["budget"]["max_tokens"] == 50000
+
+    module.store.patch(p["id"], {"current_version": "fixture", "status": "ready"})
+    child = client.post(
+        f"/api/projects/{p['id']}/revise",
+        json={
+            "feedback": "从原任务准备新运行",
+            "keep_task": True,
+            "patch": {
+                "task": "Prepared new run requirement",
+                "budget": {"max_calls": 15, "max_tokens": 60000},
+            },
+        },
+    )
+    child.raise_for_status()
+    data = child.json()
+    assert data["id"] != p["id"]
+    assert data["data"]["task"] == "Prepared new run requirement"
+    assert data["data"]["budget"]["max_calls"] == 15
+    assert data["data"]["budget"]["max_tokens"] == 60000
+    assert data["data"]["revision_feedback"] == "从原任务准备新运行"
+    assert not module.store.list("run", project_id=data["id"])
+
+
 def test_legacy_required_unread_exposes_local_pdf_recovery(client, monkeypatch):
     from PIL import Image
     import io
@@ -1832,6 +1871,39 @@ def test_resume_only_unlocks_the_explicitly_reviewed_tool_step(client, monkeypat
     )
 
 
+def test_resume_rejects_unrecognized_fields_instead_of_ignoring_them(client, monkeypatch):
+    monkeypatch.setattr(module, "startup_worker", lambda: None)
+    project = module.store.create("project", {"name": "Fixture"})
+    run = module.store.create(
+        "run", {"status": "interrupted"}, project_id=project["id"]
+    )
+    node = module.store.create(
+        "node",
+        {
+            "status": "interrupted",
+            "interrupted_tool_step": {"id": "pending-check", "effects": ["draft:run"]},
+        },
+        parent_id=run["id"],
+    )
+    route = f"/api/runs/{run['id']}/control"
+    response = client.post(
+        route,
+        json={
+            "action": "resume",
+            "instruction": "允许重试",
+            "retry_steps": ["pending-check"],
+        },
+    )
+    assert response.status_code == 400
+    assert "无法识别的字段" in response.json()["detail"]
+    assert "retry_steps" in response.json()["detail"]
+    assert (
+        module.store.get(node["id"])["data"]["interrupted_tool_step"]["id"]
+        == "pending-check"
+    )
+    assert module.store.get(run["id"])["data"]["status"] == "interrupted"
+
+
 def test_reference_pdf_keeps_scanned_original_and_visual_pages(
     client, tmp_path, monkeypatch
 ):
@@ -2145,6 +2217,8 @@ def test_model_presentation_and_node_accounting_distinguish_usage(client):
     ) == (150, 800, 1, 60)
     assert result["telemetry"]["budget_tokens"] == 950
     assert (m["cached_input_tokens"], m["reasoning_tokens"]) == (35, 20)
+    module.store.event(run["id"], "node.session_message",
+                       {"call_id": call["id"], "kind": "response"}, member["id"])
     shown = (
         client.get(f"/api/calls/{call['id']}/presentation").raise_for_status().json()
     )
@@ -2271,3 +2345,23 @@ def test_planning_repair_uses_project_history_and_only_applies_graph_patch(
     )
     assert proposal["value"]["graph"] == template(project["data"]["profile"])
     assert not job_data.get("skill_refs")
+
+
+@pytest.mark.parametrize("status,parsed,terminal_output,shown", [
+    ("running", False, '{"summary":"not-ready"}', ""),
+    ("failed", False, '{"summary":"not-ready"}', ""),
+    ("completed", False, '{"summary":"unparsed"}', ""),
+    ("completed", True, '<tool_call>draft</tool_call>', ""),
+    ("completed", True, '{"draft":{"action":"run","check":"regression"},"summary":"tool"}', ""),
+    ("completed", True, '{"summary":"validated summary"}', "validated summary"),
+])
+def test_call_presentation_never_falls_back_to_partial_or_tool_payload(client, status, parsed, terminal_output, shown):
+    project = make_project(client)
+    run = module.store.create("run", {"status": "running"}, project_id=project["id"])
+    node = module.store.create("node", {"status": "running"}, project_id=project["id"], parent_id=run["id"])
+    call = module.store.create("call", {"status": status, "node_id": node["id"], "output": terminal_output},
+                               project_id=project["id"], parent_id=run["id"])
+    if parsed:
+        module.store.event(run["id"], "node.session_message", {"call_id": call["id"], "kind": "response"}, node["id"])
+    payload = client.get(f"/api/calls/{call['id']}/presentation").raise_for_status().json()
+    assert payload["summary"] == shown and not payload["files"] and "output" not in payload

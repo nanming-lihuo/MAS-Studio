@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import uuid
 import zlib
 from pathlib import Path
@@ -14,6 +15,8 @@ from .security import digest, safe_path
 
 MARKER = ".mas-snapshot.json"
 OBJECT_STORE = ".mas-git-objects"
+COMMIT_IDENTITY = "MAS Studio <studio@mas.local>"
+OID_PATTERN = r"[0-9a-f]{40}"
 
 
 def _write_atomic(path, content):
@@ -133,6 +136,116 @@ def manifest(folder):
         return repository, entries
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise DomainError("项目快照的 Git 对象清单无效或缺失", 409) from error
+
+
+def _ref_path(repository, ref):
+    if not isinstance(ref, str):
+        raise DomainError("Git 引用名称无效", 409)
+    parts = ref.split("/")
+    if (
+        len(parts) < 3
+        or parts[0] != "refs"
+        or parts[1] not in {"heads", "tags"}
+        or any(part in {"", ".", ".."} for part in parts)
+        or not all(re.fullmatch(r"[A-Za-z0-9._+-]+", part) for part in parts[2:])
+    ):
+        raise DomainError("Git 引用名称无效", 409)
+    return repository.joinpath(*parts)
+
+
+def _commit_payload(tree, parent, message, timestamp):
+    author = f"{COMMIT_IDENTITY} {timestamp} +0000"
+    lines = [f"tree {tree}"]
+    if parent:
+        lines.append(f"parent {parent}")
+    lines.append(f"author {author}")
+    lines.append(f"committer {author}")
+    lines.append("")
+    lines.append(message)
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def commit(repository, folder, message, *, parent=None, ref=None, timestamp=None):
+    """Record a virtual snapshot manifest as a Git commit, optionally on a branch.
+
+    The commit chain turns immutable snapshots into real version history that
+    `git log` can read, without copying any file content again.
+    """
+    folder = Path(folder).resolve()
+    marker = folder / MARKER
+    if not marker.is_file():
+        raise DomainError("目录不是虚拟快照，无法提交", 409)
+    try:
+        raw = json.loads(marker.read_bytes())
+        tree = raw["tree"]
+        stored = (folder / raw["repository"]).resolve()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise DomainError("快照清单无效，无法提交", 409) from error
+    repository = Path(repository).resolve()
+    if stored != repository or not re.fullmatch(OID_PATTERN, str(tree)):
+        raise DomainError("快照不属于该对象库，无法提交", 409)
+    if parent is not None and not re.fullmatch(OID_PATTERN, str(parent)):
+        raise DomainError("父提交标识无效", 409)
+    message = str(message).strip() or "MAS Studio snapshot"
+    if len(message) > 500:
+        raise DomainError("提交说明过长", 409)
+    timestamp = int(timestamp if timestamp is not None else time.time())
+    oid = _write_object(
+        repository, "commit", _commit_payload(tree, parent, message, timestamp)
+    )
+    if ref:
+        path = _ref_path(repository, ref)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(path, (oid + "\n").encode("ascii"))
+    return oid
+
+
+def read_ref(repository, ref):
+    path = _ref_path(Path(repository), ref)
+    if not path.is_file():
+        return None
+    value = path.read_text(encoding="ascii").strip()
+    if not re.fullmatch(OID_PATTERN, value):
+        raise DomainError("Git 引用内容无效", 409)
+    return value
+
+
+def _read_commit(repository, oid):
+    path = _object_path(repository, oid)
+    if not path.is_file():
+        return None
+    framed = zlib.decompress(path.read_bytes())
+    header, _, content = framed.partition(b"\0")
+    expected = f"commit {len(content)}".encode("ascii")
+    if header != expected:
+        return None
+    text = content.decode("utf-8", errors="strict")
+    meta, _, message = text.partition("\n\n")
+    tree = re.search(rf"^tree ({OID_PATTERN})$", meta, re.MULTILINE)
+    parent = re.search(rf"^parent ({OID_PATTERN})$", meta, re.MULTILINE)
+    if not tree:
+        return None
+    return {
+        "oid": oid,
+        "tree": tree.group(1),
+        "parent": parent.group(1) if parent else None,
+        "message": message.strip(),
+    }
+
+
+def history(repository, ref, limit=100):
+    """Walk the commit chain behind a branch ref, newest first."""
+    repository = Path(repository)
+    oid = read_ref(repository, ref)
+    commits, seen = [], set()
+    while oid and oid not in seen and len(commits) < limit:
+        seen.add(oid)
+        info = _read_commit(repository, oid)
+        if info is None:
+            raise DomainError("Git 提交对象缺失或损坏", 409)
+        commits.append(info)
+        oid = info["parent"]
+    return commits
 
 
 def read_blob(repository, entry):

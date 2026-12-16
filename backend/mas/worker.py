@@ -24,7 +24,7 @@ def poll_active_tasks(store, active, owner, on_run_finished=None):
             try:
                 task.result()
                 successful = True
-            except (Exception, asyncio.CancelledError):
+            except (Exception, asyncio.CancelledError, SystemExit):
                 pass
             store.finish(id, owner)
             active.pop(id)

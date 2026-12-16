@@ -1,6 +1,7 @@
 """Durable, bounded upstream questions and read-only answers; no user authorization."""
 
 import json
+from . import prompt_examples as examples
 import unicodedata
 
 from .config import DomainError
@@ -230,6 +231,7 @@ async def dispatch(runner, record, resources, arguments):
                     '片段不完整时承认未知，不把推断当事实。只返回 JSON '
                     '{"status":"answered|unknown|upstream_error","answer":"具体答复",'
                     '"source_refs":["实际提供的片段引用"]}。发现原成果错误用 upstream_error，不能口头覆盖原验收。'
+                    + examples.example("clarification without enough source evidence", examples.CLARIFICATION)
                     + correction,
                     json.dumps(payload, ensure_ascii=False),
                     runner.project['id'], runner.id, record['id'],

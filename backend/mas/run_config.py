@@ -157,6 +157,8 @@ class ProjectInput(BaseModel):
         default="preplanned", pattern="^(preplanned|on_demand)$"
     )
     delivery_mode: Literal["auto", "required", "code"] = "auto"
+    require_delegation: bool = False
+    require_code_tests: bool = False
     auto_correct_added_tests: bool = False
     delivery_entry: str = Field(default="", max_length=500)
     allow_public_search: bool = False

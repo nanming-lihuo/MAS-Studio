@@ -82,6 +82,252 @@ def test_delegate_creates_readonly_expert_and_returns_advice(tmp_path, monkeypat
     _assert_event(runner, "orchestration.delegated")
 
 
+def test_delegate_resolves_refs_from_the_owner_draft_overlay(tmp_path, monkeypatch):
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    from mas.node_draft import NodeDraft
+    from mas.resources import Resources
+
+    draft = NodeDraft(runner, chief, Resources())
+    saved = asyncio.run(draft.tool({
+        "action": "edit",
+        "files": {"solution.py": "value = 1\n"},
+    }))
+    assert saved["revision"] == 1
+    content = "value = 1\n"
+    runner.store.patch(chief["id"], {
+        "context_documents": [{
+            "ref": "file:solution.py", "offset": 0,
+            "characters": len(content), "content_sha256": digest(content),
+        }],
+    })
+    captured = {}
+
+    async def model(record, system, prompt, **kwargs):
+        captured["prompt"] = prompt
+        return {"summary": "draft evidence is readable"}
+
+    monkeypatch.setattr(runner, "model", model)
+    result = asyncio.run(coordination.delegate(
+        runner, chief, _request(refs=["file:solution.py"]),
+    ))
+    assert result.get("summary") == "draft evidence is readable"
+    assert "不在本运行的授权资料范围内" not in json.dumps(result, ensure_ascii=False)
+    assert "solution.py" in captured["prompt"] or "value = 1" in captured["prompt"]
+
+
+def test_delegate_expert_reads_owner_draft_with_readonly_tools(tmp_path, monkeypatch):
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    from mas.node_draft import NodeDraft
+    from mas.resources import Resources
+
+    draft = NodeDraft(runner, chief, Resources())
+    asyncio.run(draft.tool({
+        "action": "edit",
+        "files": {"solution.py": "VALUE = 42\n"},
+    }))
+    content = "VALUE = 42\n"
+    runner.store.patch(chief["id"], {
+        "context_documents": [{
+            "ref": "file:solution.py", "offset": 0,
+            "characters": len(content), "content_sha256": digest(content),
+        }],
+    })
+    runner.update(
+        budget={**runner.data()["budget"], "output_tokens": 32768},
+        context_input_tokens=128000,
+    )
+    prompts, limits, histories = [], [], []
+
+    async def generate(*args, **kwargs):
+        prompts.append(args[3])
+        limits.append(kwargs.get("max_output"))
+        histories.append(json.dumps(kwargs.get("history"), ensure_ascii=False))
+        if len(prompts) == 1:
+            return {
+                "text": json.dumps({"read": [{"ref": "file:solution.py"}]}),
+                "call_id": "expert-read",
+            }
+        return {
+            "text": json.dumps({"summary": "草稿当前值为 VALUE = 42"}),
+            "call_id": "expert-final",
+        }
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    result = asyncio.run(coordination.delegate(
+        runner, chief, _request(refs=["file:solution.py"]),
+    ))
+    assert result.get("summary") == "草稿当前值为 VALUE = 42"
+    # The expert read the delegator's draft overlay through the read tool and
+    # received the tool result in its session history.
+    assert len(prompts) == 2
+    assert "VALUE = 42" in histories[1]
+    expert = runner.store.get(result["expert_id"])["data"]
+    assert any(
+        item.get("ref") == "file:solution.py"
+        for item in expert.get("context_documents", [])
+    )
+    # Expert output budget follows the run budget instead of a fixed cap.
+    assert limits[0] == 32768
+
+
+def test_expert_read_rounds_follow_node_step_budget(tmp_path, monkeypatch):
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    from mas.node_draft import NodeDraft
+    from mas.resources import Resources
+
+    draft = NodeDraft(runner, chief, Resources())
+    asyncio.run(draft.tool({
+        "action": "edit",
+        "files": {"solution.py": "VALUE = 42\n"},
+    }))
+    content = "VALUE = 42\n"
+    runner.store.patch(chief["id"], {
+        "context_documents": [{
+            "ref": "file:solution.py", "offset": 0,
+            "characters": len(content), "content_sha256": digest(content),
+        }],
+    })
+    # Resource-request rounds are for draft nodes taking detours; reading is an
+    # expert's actual work, so it follows the node step budget.
+    runner.update(budget={
+        **runner.data()["budget"], "max_resource_rounds": 1, "max_node_steps": 4,
+    })
+    prompts = []
+
+    async def generate(*args, **kwargs):
+        prompts.append(args[3])
+        if len(prompts) <= 3:
+            return {
+                "text": json.dumps({"read": [{"ref": "file:solution.py"}]}),
+                "call_id": f"expert-read-{len(prompts)}",
+            }
+        return {
+            "text": json.dumps({"summary": "草稿当前值为 VALUE = 42"}),
+            "call_id": "expert-final",
+        }
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    result = asyncio.run(coordination.delegate(
+        runner, chief, _request(refs=["file:solution.py"]),
+    ))
+    assert result.get("summary") == "草稿当前值为 VALUE = 42"
+    assert len(prompts) == 4
+
+
+def test_exhausted_expert_step_budget_is_not_recoverable(tmp_path, monkeypatch):
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    from mas.node_draft import NodeDraft
+    from mas.resources import Resources
+
+    draft = NodeDraft(runner, chief, Resources())
+    asyncio.run(draft.tool({
+        "action": "edit",
+        "files": {"solution.py": "VALUE = 42\n"},
+    }))
+    content = "VALUE = 42\n"
+    runner.store.patch(chief["id"], {
+        "context_documents": [{
+            "ref": "file:solution.py", "offset": 0,
+            "characters": len(content), "content_sha256": digest(content),
+        }],
+    })
+    runner.update(budget={**runner.data()["budget"], "max_node_steps": 2})
+    prompts = []
+
+    async def generate(*args, **kwargs):
+        prompts.append(args[3])
+        return {
+            "text": json.dumps({"read": [{"ref": "file:solution.py"}]}),
+            "call_id": f"expert-read-{len(prompts)}",
+        }
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    failed = asyncio.run(coordination.delegate(
+        runner, chief, _request(refs=["file:solution.py"]),
+    ))
+    assert failed["status"] == "failed"
+    assert "max_node_steps" in failed["error"]
+    assert failed["recoverable"] is False
+    assert "recovery" not in failed
+    expert_id = failed["expert_id"]
+    node = runner.store.get(expert_id)["data"]
+    assert node["delegation_failure_class"] == "limit"
+    assert node["delegation_recoverable"] is False
+
+    # Recovering the same node cannot create allowance; the platform says so
+    # instead of burning attempts that fail identically.
+    denied = asyncio.run(coordination.delegate(runner, chief, {"recover": expert_id}))
+    assert "无法原地恢复" in denied["error"]
+    assert len(prompts) == 3
+
+    # Repeating the same fingerprint also reports the expert as not recoverable.
+    duplicate = asyncio.run(coordination.delegate(
+        runner, chief, _request(refs=["file:solution.py"]),
+    ))
+    assert duplicate["duplicate"] is True
+    assert duplicate["recoverable"] is False
+    assert "recovery" not in duplicate
+
+
+def test_expert_read_inside_delegate_does_not_deadlock_tool_lock(tmp_path, monkeypatch):
+    """The delegating node holds its tool lock while awaiting the expert.
+
+    A single run-wide lock deadlocked the expert's own read tool; locks must be
+    per node so the expert can read the owner's draft while the delegate tool
+    is still executing.
+    """
+    runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
+    from mas.node_draft import NodeDraft
+    from mas.resources import Resources
+    from mas.tool_runtime import ToolRuntime
+
+    draft = NodeDraft(runner, chief, Resources())
+    asyncio.run(draft.tool({
+        "action": "edit",
+        "files": {"solution.py": "VALUE = 42\n"},
+    }))
+    content = "VALUE = 42\n"
+    runner.store.patch(chief["id"], {
+        "context_documents": [{
+            "ref": "file:solution.py", "offset": 0,
+            "characters": len(content), "content_sha256": digest(content),
+        }],
+    })
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(args[3])
+        if len(calls) == 1:
+            return {
+                "text": json.dumps({"read": [{"ref": "file:solution.py"}]}),
+                "call_id": "expert-read",
+            }
+        return {
+            "text": json.dumps({"summary": "草稿当前值为 VALUE = 42"}),
+            "call_id": "expert-final",
+        }
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+
+    async def delegate_with_lock():
+        observations = []
+        runtime = ToolRuntime(runner, chief, Resources())
+        async with runtime.execute(
+            {"delegate": {"requests": [_request(refs=["file:solution.py"])]}},
+            observations,
+        ) as allowed:
+            assert allowed
+            result = await coordination.delegate(
+                runner, chief, _request(refs=["file:solution.py"]),
+            )
+            observations.append({"delegate": result})
+        return observations
+
+    observations = asyncio.run(asyncio.wait_for(delegate_with_lock(), timeout=5))
+    assert observations[0]["delegate"]["summary"] == "草稿当前值为 VALUE = 42"
+    assert len(calls) == 2
+
+
 def test_delegate_redacts_and_rejects_changed_or_stale_evidence(tmp_path, monkeypatch):
     runner, chief = _on_demand_runner(Store(tmp_path / "db.sqlite3"), tmp_path)
     original = runner.resources(chief, runner.data()).items[REF][1]()
@@ -577,11 +823,12 @@ def test_delegate_is_readonly_and_experts_are_external_to_pool(tmp_path, monkeyp
     asyncio.run(coordination.delegate(runner, chief, _request()))
 
     assert "只读专家" in seen["system"]
-    # The expert has no tools; evidence is inlined. Telling it so prevents the
-    # model from emitting read/search tool requests instead of a summary.
-    assert "没有工具" in seen["system"]
+    # Experts get a read-only resource environment over the run's files and
+    # the owner's draft overlay; they still only return a summary.
+    assert "read" in seen["system"] and "search" in seen["system"]
+    assert "没有工具" not in seen["system"]
     assert "不要输出工具调用" in seen["system"]
-    assert "不要输出工具调用" in seen["prompt"]
+    assert "不要包含工具请求" in seen["prompt"]
     assert seen["opinion_only"] is True
     assert seen["kind"] == "report"
     member_agents = {n["agent_id"] for n in runner.data()["graph"]["nodes"]}

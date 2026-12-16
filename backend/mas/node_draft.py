@@ -4,8 +4,9 @@ import json
 import re
 from pathlib import Path
 from .config import DomainError
-from .files import root_for
+from .files import normalize_newlines, root_for
 from .security import digest, safe_path
+from .store import now
 
 
 class NodeDraft:
@@ -110,7 +111,7 @@ class NodeDraft:
     def save(self, state):
         self.path.parent.mkdir(exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        temporary.write_bytes(json.dumps(state, ensure_ascii=False).encode("utf-8"))
         temporary.replace(self.path)
         self.state = state
         for name in self.files:
@@ -128,6 +129,18 @@ class NodeDraft:
             "revision": self.state["revision"],
             "paths": sorted(self.files),
             "last_check": self.state["last_check"],
+            "last_edit_receipt": self.state.get("last_edit_receipt"),
+            "last_check_receipt": self.state.get("last_check_receipt"),
+        }
+
+    def receipt(self, revision, files):
+        return {
+            "node_id": self.record["id"],
+            "role": self.record["data"]["definition"].get("kind"),
+            "at": now(),
+            "revision": revision,
+            "draft_sha256": digest(json.dumps(files, ensure_ascii=False, sort_keys=True,
+                                               separators=(",", ":"))),
         }
 
     def edit(self, request):
@@ -142,6 +155,9 @@ class NodeDraft:
             or not (files or replacements)
         ):
             raise DomainError("每次草稿操作须包含 1 至 20 项文件修改")
+        # Canonical LF inside drafts: never let a CRLF model response create a
+        # second byte representation of the same text.
+        files = {path: normalize_newlines(content) for path, content in files.items()}
         updated = {**self.files, **files}
         for patch in replacements:
             if not isinstance(patch, dict):
@@ -178,15 +194,17 @@ class NodeDraft:
                 return True
             return target.read_text(encoding="utf-8") != text
 
-        if not any(changed(path, text) for path, text in updated.items()):
+        changed_paths = sorted(path for path, text in updated.items() if changed(path, text))
+        if not changed_paths:
             raise DomainError("草稿修改没有内容变化，未保存新版本")
-        self.save(
-            {
-                "revision": self.state["revision"] + 1,
-                "files": updated,
-                "last_check": None,
-            }
-        )
+        revision = self.state["revision"] + 1
+        receipt = {**self.receipt(revision, updated), "changed_paths": changed_paths}
+        self.save({
+            "revision": revision, "files": updated, "last_check": None,
+            "last_edit_receipt": receipt,
+        })
+        self.runner.store.event(self.record["parent_id"], "draft.edit_receipt", receipt,
+                                self.record["id"])
         return self.status()
 
     def record_check(self, result):
@@ -199,26 +217,89 @@ class NodeDraft:
             "exit_codes",
             "log_truncated",
         }
+        workspace_sha256 = result.get("checked_workspace_hash")
+        receipt = None
+        if workspace_sha256 and type(result.get("passed")) is bool:
+            receipt = {
+                **self.receipt(self.state["revision"], self.files),
+                "workspace_sha256": workspace_sha256,
+                "check": result.get("action"), "passed": result["passed"],
+            }
         self.save(
             {
                 **self.state,
+                "last_check_receipt": receipt,
                 "last_check": {
                     key: value for key, value in result.items() if key in fields
                 },
             }
         )
 
+        if receipt is not None:
+            self.runner.store.event(self.record["parent_id"], "draft.check_receipt", receipt,
+                                    self.record["id"])
+
+    def _current_text(self, path):
+        """Text the next draft run would actually stage for ``path``."""
+        if path in self.files:
+            return self.files[path]
+        try:
+            target = safe_path(self.runner.work, path)
+        except DomainError:
+            return None
+        if not target.is_file():
+            return None
+        try:
+            return target.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None
+
+    def _inline_mismatches(self, files):
+        """Paths whose inline text differs from the saved draft or workspace.
+
+        ``draft.run`` only reads the current draft. Inline ``files`` copied from
+        a resource-level check are tolerated when they already equal the draft,
+        but they are never applied here: a differing entry means the caller
+        meant to edit first, and the edit must go through ``draft.edit`` so it
+        keeps its revision and receipt.
+        """
+        mismatched = []
+        for path, text in files.items():
+            if not isinstance(path, str) or not isinstance(text, str):
+                mismatched.append(str(path))
+                continue
+            current = self._current_text(path)
+            if current is None or normalize_newlines(text) != normalize_newlines(current):
+                mismatched.append(path)
+        return sorted(set(mismatched))
+
     async def tool(self, request):
         try:
             if isinstance(request, dict) and request.get("action") == "edit":
                 return self.edit(request)
             if isinstance(request, dict) and request.get("action") == "run":
-                if set(request) - {"action", "check", "target"}:
+                if set(request) - {"action", "check", "target", "files"}:
                     raise DomainError(
                         '草稿 run 不接受 command 或其他额外参数，未执行检查。'
                         '请用 {"action":"run","check":"short"} 运行已配置短测，'
                         '或指定 check=syntax/regression；不会执行任意命令。'
                     )
+                inline = request.get("files")
+                if inline is not None:
+                    if not isinstance(inline, dict):
+                        raise DomainError(
+                            "草稿 run 的 files 须为路径到正文的对象；未执行检查。"
+                        )
+                    mismatched = self._inline_mismatches(inline)
+                    if mismatched:
+                        shown = "、".join(mismatched[:8])
+                        more = f" 等 {len(mismatched)} 个路径" if len(mismatched) > 8 else ""
+                        raise DomainError(
+                            "草稿 run 只检查已保存的草稿，不会应用内联 files 修改，未执行检查。"
+                            f"以下路径的内联正文与当前草稿或工作区不一致：{shown}{more}。"
+                            '请先用 {"action":"edit","files":{...}} 或 replace 保存这些修改，'
+                            "再运行 draft run 检查。"
+                        )
                 return await self.runner.check_development_draft(
                     self.record,
                     {

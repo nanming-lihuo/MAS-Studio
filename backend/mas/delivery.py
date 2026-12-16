@@ -11,7 +11,6 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from . import database, execution_inputs, experiment_jobs
 from .executors import (
@@ -892,6 +891,6 @@ def write_overview(runner, data, evidence, status):
         lines.append(
             "此运行记录了代码测试。生成数据或报表的任务可配置交付入口及必交产物。"
         )
-    (runner.root / "delivery.md").write_text(
-        "\n\n".join(lines) + "\n", encoding="utf-8"
+    (runner.root / "delivery.md").write_bytes(
+        ("\n\n".join(lines) + "\n").encode("utf-8")
     )

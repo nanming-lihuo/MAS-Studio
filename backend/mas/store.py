@@ -588,70 +588,94 @@ class Store:
                     "UPDATE jobs SET state='interrupted',owner=NULL WHERE run_id=?",
                     (row[0],),
                 )
-        for row in rows:
-            run = self.get(row[0])
-            jobs = run["data"].get("experiment_jobs", {})
-            recovered_jobs = {
-                key: (
-                    {
-                        **job,
-                        "status": (
-                            "unknown" if job["status"] == "running" else "cancelled"
-                        ),
-                        "ended_at": now(),
-                    }
-                    if job["status"] in {"running", "prepared"}
-                    else job
+            # A worker killed outside the task lifecycle (for example by a host
+            # guard raising SystemExit) finishes its job row but leaves the run
+            # marked running; without this sweep such a run could never resume.
+            orphaned = db.execute(
+                "SELECT o.id FROM objects o LEFT JOIN jobs j ON j.run_id=o.id "
+                "WHERE o.kind='run' AND json_extract(o.data,'$.status') IN ('running','queued') "
+                "AND (j.run_id IS NULL OR j.state='done')"
+            ).fetchall()
+            for row in orphaned:
+                db.execute(
+                    "UPDATE jobs SET state='interrupted',owner=NULL WHERE run_id=?",
+                    (row[0],),
                 )
-                for key, job in jobs.items()
-            }
-            if recovered_jobs != jobs:
-                self.patch(row[0], {"experiment_jobs": recovered_jobs})
-            checkpoint = run["data"].get("delivery_batches", {})
-            if checkpoint.get("pending"):
-                from .batch_recovery import reconcile
+        seen = set()
+        for row in [*rows, *orphaned]:
+            if row[0] in seen:
+                continue
+            seen.add(row[0])
+            self._interrupt_orphan(row[0])
 
-                recovered = reconcile(checkpoint)
-                if recovered != checkpoint:
-                    self.patch(row[0], {"delivery_batches": recovered})
-            for node in self.iter_all("node", parent_id=row[0]):
-                if node["data"].get("pending_context_compaction"):
-                    from . import compaction
-
-                    compaction.recover(self, node)
-                if node["data"].get("pending_tool_step"):
-                    from .tool_runtime import recover
-
-                    recover(self, node)
-                if node["data"].get("status") == "running":
-                    self.patch(
-                        node["id"],
-                        {
-                            "status": "interrupted",
-                            "error": "工作进程租约到期，节点未提交完成",
-                            "ended_at": now(),
-                        },
-                    )
-            for call in self.iter_all("call", parent_id=row[0]):
-                if call["data"].get("status") == "running":
-                    self.patch(
-                        call["id"],
-                        {
-                            "status": "interrupted",
-                            "error": "工作进程中断，供应商用量未知",
-                            "usage_known": False,
-                            "ended_at": now(),
-                        },
-                    )
-            self.patch(
-                row[0],
+    def _interrupt_orphan(self, run_id):
+        run = self.get(run_id)
+        jobs = run["data"].get("experiment_jobs", {})
+        recovered_jobs = {
+            key: (
                 {
-                    "status": "interrupted",
-                    "message": "工作进程中断，已提交产物保留；请检查后继续。",
+                    **job,
+                    "status": (
+                        "unknown" if job["status"] == "running" else "cancelled"
+                    ),
                     "ended_at": now(),
-                },
+                }
+                if job["status"] in {"running", "prepared"}
+                else job
             )
-            self.event(row[0], "interrupted", {"message": "租约已过期，等待用户恢复"})
+            for key, job in jobs.items()
+        }
+        if recovered_jobs != jobs:
+            self.patch(run_id, {"experiment_jobs": recovered_jobs})
+        checkpoint = run["data"].get("delivery_batches", {})
+        if checkpoint.get("pending"):
+            from .batch_recovery import reconcile
+
+            recovered = reconcile(checkpoint)
+            if recovered != checkpoint:
+                self.patch(run_id, {"delivery_batches": recovered})
+        for node in self.iter_all("node", parent_id=run_id):
+            if node["data"].get("pending_context_compaction"):
+                from . import compaction
+
+                compaction.recover(self, node)
+            if node["data"].get("pending_tool_step"):
+                from .tool_runtime import recover
+
+                recover(self, node)
+            if node["data"].get("status") == "running":
+                self.patch(
+                    node["id"],
+                    {
+                        "status": "interrupted",
+                        "error": "工作进程中断，节点未提交完成",
+                        "ended_at": now(),
+                    },
+                )
+        for call in self.iter_all("call", parent_id=run_id):
+            if call["data"].get("status") == "running":
+                self.patch(
+                    call["id"],
+                    {
+                        "status": "interrupted",
+                        "error": "工作进程中断，供应商用量未知",
+                        "usage_known": False,
+                        "ended_at": now(),
+                    },
+                )
+        self.patch(
+            run_id,
+            {
+                "status": "interrupted",
+                "message": "工作进程中断，已提交产物保留；请检查后继续。",
+                "ended_at": now(),
+            },
+        )
+        self.event(
+            run_id,
+            "interrupted",
+            {"message": "工作进程退出，运行已标记为中断，等待用户恢复"},
+        )
 
     def reserve_call(self, run_id, estimated_tokens, node_id=None):
         with self.connect(transaction=True) as db:

@@ -1,44 +1,53 @@
 <script setup lang="ts">
-import { ref, watch, onBeforeUnmount } from "vue";
+import { computed, ref, watch, onBeforeUnmount } from "vue";
 import { api } from "../api";
 import { renderMarkdown } from "../markdown";
+import type { CallProgress } from "../liveCallProgress";
 import LiveCallPreview from "./LiveCallPreview.vue";
-const props = defineProps<{ callId: string }>();
+const props = defineProps<{ callId: string; progress: CallProgress; parsed?: boolean }>();
 const emit = defineEmits<{ (e: "open-file", path: string): void }>();
-const data = ref<any>(),
-  error = ref("");
-let timer: any,
-  version = 0;
+const data = ref<any>(), error = ref("");
+let generation = 0;
+let loadedFor = "";
+// Only reload when the identity or completion state changes; elapsed-second
+// ticks recreate `progress` every second and must not wipe the parsed view.
+const loadKey = computed(
+  () => `${props.callId}\u0000${props.progress.active ? 1 : 0}\u0000${props.parsed ? 1 : 0}`,
+);
 watch(
-  () => props.callId,
-  (id) => {
-    clearInterval(timer);
-    const token = ++version;
-    async function refresh() {
-      try {
-        const d = await api("/calls/" + id + "/presentation");
-        if (token === version) data.value = d;
-      } catch (e: any) {
-        error.value = e.message;
-      }
+  loadKey,
+  async () => {
+    const id = props.callId;
+    const request = ++generation;
+    error.value = "";
+    if (props.progress.active) {
+      data.value = undefined;
+      loadedFor = "";
+      return;
     }
-    refresh();
-    timer = setInterval(() => {
-      if (data.value?.status === "running") refresh();
-    }, 2000);
+    if (loadedFor !== id) {
+      data.value = undefined;
+      loadedFor = "";
+    }
+    try {
+      const result = await api("/calls/" + encodeURIComponent(id) + "/presentation");
+      if (request === generation) {
+        data.value = result;
+        loadedFor = id;
+      }
+    } catch (exception: any) {
+      if (request === generation) error.value = exception.message;
+    }
   },
   { immediate: true },
 );
-onBeforeUnmount(() => {
-  version++;
-  clearInterval(timer);
-});
+onBeforeUnmount(() => { generation++; });
 </script>
 <template>
   <div class="model-activity">
     <p v-if="error" class="error-text">{{ error }}</p>
-    <LiveCallPreview v-if="data?.status === 'running'" :call-id="callId" />
-    <div v-else-if="data">
+    <LiveCallPreview :progress="progress" />
+    <div v-if="data && !progress.active">
       <div
         class="assistant-markdown"
         v-if="data.summary"
@@ -49,7 +58,7 @@ onBeforeUnmount(() => {
           data.error ||
           (data.status === "running"
             ? "等待可读总结…"
-            : "本次调用没有生成结构化总结，可查看原始输出。")
+            : "本次调用没有可展示的已解析正文。")
         }}
       </p>
       <p class="field-hint">

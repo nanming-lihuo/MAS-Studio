@@ -44,6 +44,25 @@ def _failure_class(error):
     return "other"
 
 
+def _recoverable(error, failure_class):
+    """Budget exhaustion cannot be fixed by re-running the same expert node.
+
+    A single call hitting its output cap may succeed on retry, but a node or
+    run whose steps/tokens are already spent starts the recovery with zero
+    remaining allowance and fails identically, so it must not be advertised
+    as recoverable.
+    """
+    if failure_class != "limit":
+        return True
+    return type(error).__name__ == "OutputLimitReached"
+
+
+EXHAUSTED_EXPERT = (
+    "该专家已达到本次运行的步骤或额度上限，无法原地恢复；"
+    "请调整运行预算后恢复运行，或调整问题重新委派"
+)
+
+
 def validate_on_demand(graph, profile="adaptive"):
     """Validate the optional main-agent delegation pool in a confirmed graph."""
     config = graph.get("on_demand")
@@ -110,6 +129,12 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
     if missing:
         return {"error": "只能委派本节点已读取的证据，未读引用：" + "、".join(missing[:4])}
     resources = runner.resources(owner, run)
+    # Edit-capable owners read their current files through the draft overlay;
+    # delegation must resolve the same references the owner just read instead
+    # of only the files physically present in the workspace.
+    if owner["data"]["definition"].get("kind") in {"implementation", "tests"}:
+        from .node_draft import NodeDraft
+        NodeDraft(runner, owner, resources)
     resource_refs = list(dict.fromkeys(refs))
     if any(ref not in resources.items for ref in resource_refs):
         return {"error": "委派引用不在本运行的授权资料范围内"}
@@ -148,17 +173,22 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
             or RECOVERY_LIMITS.get(failure_class, 1)
         )
         recovered = int(node_data.get("delegation_recoveries") or 0)
+        recoverable = (
+            previous_status in {"failed", "unknown"}
+            and node_data.get("delegation_recoverable") is not False
+        )
         return {
             **common,
             "error": f"相同指纹的委派已以 {previous_status} 结束；平台未自动重放。"
-                     "如需保留已读取的上下文，可恢复同一专家节点，或调整问题后重新委派。",
-            "recoverable": previous_status in {"failed", "unknown"},
+                     + ("如需保留已读取的上下文，可恢复同一专家节点，或调整问题后重新委派。"
+                        if recoverable else EXHAUSTED_EXPERT + "。"),
+            "recoverable": recoverable,
             **({"recovery": {
                 "expert_id": expert_node["id"],
                 "failure_class": failure_class,
                 "limit": recovery_limit,
                 "used": recovered,
-            }} if previous_status in {"failed", "unknown"} and expert_node else {}),
+            }} if recoverable and expert_node else {}),
         }
     max_delegates = config.get("max_delegates", 6)
     used = sum(1 for d in decisions.values()
@@ -236,8 +266,11 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
     record = runner.store.get(created["id"])
     system = (
         "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
-        + "。你没有工具，无法读取文件、目录或运行命令；证据已按授权范围内联在消息中，"
-        "只依据这些证据作答，不要请求 read、search 等工具，也不要输出工具调用标签。"
+        + "。你可以用 read、find、search 只读查看本运行资料和主智能体当前草稿文件，"
+        "需要核对原文时自行读取；不要请求编辑草稿、提交文件或运行命令。"
+        "消息内已内联主智能体读取过的证据摘录，可作为起点。"
+        "最终只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}（可选 todos），"
+        "不要在最终 JSON 中附带工具请求，也不要输出工具调用标签。"
     )
     prior = []
     for node in runner.records():
@@ -248,8 +281,11 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
             prior.append(data["summary"][:600])
     prompt = (
         "依据以下已授权证据回答限定问题，保留原权限、预算和验收契约。"
-        "证据原文已完整附在下方，你无需也无法再读取其他资料。"
-        '只返回一个 JSON 对象 {"summary":"建议和依据"}，不要输出工具调用。\n'
+        "证据摘录已附在下方；需要完整文件或更多上下文时，可用 read、find、search 只读读取本运行资料"
+        "（含主智能体当前草稿）。"
+        '最终只返回一个 JSON 对象 {"summary":"建议和依据"}（若核查包含 2 个以上独立步骤，可附加 '
+        '"todos":[{"content":"可验证的子任务","status":"pending|in_progress|completed"}]，最多一项 in_progress；'
+        '简单核查 todos 返回空数组或省略），最终 JSON 中不要包含工具请求。\n'
         + json.dumps({"question": question, "evidence": prompt_evidence}, ensure_ascii=False)
     )
     if prior:
@@ -282,11 +318,21 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
                 expert_agent_id=expert["agent_id"], fingerprint=fingerprint,
                 status="retrying",
             )
+            correction = (
+                "上次输出" + (reason or "没有提供有效结论")
+                + "。请只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}（todos 可省略），"
+                "不要包含其他字段、工具请求或任何额外文字。"
+            )
+            # Record the correction as a user turn so the expert session does
+            # not replay the rejected assistant response as a pending reply.
+            NodeSession(
+                runner.store, record, runner.providers.secrets()
+            ).append(
+                "user", "平台格式校验未通过：" + correction,
+                kind="validation_error",
+            )
             value = await runner.model(
-                record, system,
-                prompt + "\n上次输出" + (reason or "没有提供有效结论")
-                + "。请只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}，"
-                "不要包含其他字段、工具请求或任何额外文字。",
+                record, system, prompt + "\n" + correction,
                 opinion_only=True,
             )
             summary = value.get("summary") if isinstance(value, dict) else None
@@ -310,6 +356,7 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
         failure_class = _failure_class(error)
         recovery_limit = RECOVERY_LIMITS[failure_class]
         message = redact(str(error), runner.providers.secrets())[:800]
+        recoverable = _recoverable(error, failure_class)
         node_status = "interrupted" if unknown else "failed"
         outcome_status = "unknown" if unknown else "failed"
         runner.store.patch(record["id"], {
@@ -318,6 +365,7 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
             "ended_at": now(),
             "delegation_failure_class": failure_class,
             "delegation_recovery_limit": recovery_limit,
+            "delegation_recoverable": recoverable,
         })
         _record_delegate_outcome(runner, owner["id"], fingerprint, outcome_status)
         runner.event(
@@ -328,26 +376,31 @@ async def delegate(runner, owner, request, *, batch_id=None, batch_index=1, batc
             version=version, batch_id=batch_id, batch_index=batch_index,
             batch_size=batch_size, status="unknown" if unknown else "failed",
             failure_class=failure_class,
+            recoverable=recoverable,
         )
-        return {
+        result = {
             "status": "unknown" if unknown else "failed",
             "error": "只读专家调用结果未知；未自动重放。请核对本节点建议并自行决定如何继续。"
                     if unknown else message or "只读专家调用失败",
             "expert": role, "expert_id": record["id"], "fingerprint": fingerprint,
-            "recoverable": True,
-            "recovery": {
+            "recoverable": recoverable,
+        }
+        if recoverable:
+            result["recovery"] = {
                 "expert_id": record["id"], "failure_class": failure_class,
                 "limit": recovery_limit, "used": 0,
-            },
-            "note": (
+            }
+            result["note"] = (
                 "该专家已读取本会话证据，可调用 {\"delegate\":{\"recover\":\""
                 + record["id"] + "\"}} 恢复同一节点与会话（"
                 + FAILURE_LABELS[failure_class] + "，最多 "
                 + str(recovery_limit) + " 次）。"
                 + ("上次结果未知，恢复可能产生重复计费。" if unknown
                    else "也可调整问题后重新委派。")
-            ),
-        }
+            )
+        else:
+            result["note"] = EXHAUSTED_EXPERT + "。"
+        return result
     runner.store.patch(record["id"], {
         "status": "completed", "summary": summary, "ended_at": now(),
     })
@@ -390,6 +443,8 @@ async def recover(runner, owner, expert_id):
         or RECOVERY_LIMITS.get(failure_class, 1)
     )
     recovered_count = int(data.get("delegation_recoveries") or 0)
+    if data.get("delegation_recoverable") is False:
+        return {"error": EXHAUSTED_EXPERT}
     if recovered_count >= recovery_limit:
         return {"error": "该专家按「" + FAILURE_LABELS.get(failure_class, "错误")
                          + "」最多恢复 " + str(recovery_limit)
@@ -432,13 +487,16 @@ async def recover(runner, owner, expert_id):
     record = runner.store.get(node["id"])
     system = (
         "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
-        + "。你没有工具，无法读取文件、目录或运行命令；证据已内联在上文，"
-        "只依据这些证据作答，不要请求 read、search 等工具，也不要输出工具调用标签。"
+        + "。你可以用 read、find、search 只读查看本运行资料和主智能体当前草稿文件，"
+        "需要核对原文时自行读取；不要请求编辑草稿、提交文件或运行命令。"
+        "证据摘录已内联在上文。"
+        "最终只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}（可选 todos），"
+        "不要在最终 JSON 中附带工具请求，也不要输出工具调用标签。"
     )
     note = (
         "平台按主智能体的请求恢复上一次未完成的调用；请沿用本会话中已经读取的证据和上文，"
-        "不要重新索取资料或重复已有内容。证据原文已在上文，你无法再读取其他资料；"
-        "只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}，不要输出工具调用。"
+        "如仍缺原文可用 read、find、search 只读核对，不必重复已有内容；"
+        "只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}（可选 todos 子任务清单），最终 JSON 中不要包含工具请求。"
     )
     if previous_error:
         note += " 上次失败原因：" + previous_error
@@ -464,6 +522,7 @@ async def recover(runner, owner, expert_id):
         failure_class = _failure_class(error)
         recovery_limit = RECOVERY_LIMITS[failure_class]
         message = redact(str(error), runner.providers.secrets())[:800]
+        recoverable = _recoverable(error, failure_class)
         node_status = "interrupted" if unknown else "failed"
         outcome_status = "unknown" if unknown else "failed"
         runner.store.patch(record["id"], {
@@ -472,6 +531,7 @@ async def recover(runner, owner, expert_id):
             "ended_at": now(),
             "delegation_failure_class": failure_class,
             "delegation_recovery_limit": recovery_limit,
+            "delegation_recoverable": recoverable,
         })
         _record_delegate_outcome(runner, owner["id"], fingerprint, outcome_status)
         runner.event(
@@ -481,21 +541,29 @@ async def recover(runner, owner, expert_id):
             expert_agent_id=expert["agent_id"], fingerprint=fingerprint,
             version=decision.get("version"), status=outcome_status, recovered=True,
             failure_class=failure_class,
+            recoverable=recoverable,
         )
-        return {
+        result = {
             "status": outcome_status,
             "error": "只读专家恢复结果未知；未自动重放。" if unknown
                     else message or "只读专家恢复失败",
             "expert": role, "expert_id": record["id"], "fingerprint": fingerprint,
             "recovered": True,
-            "recoverable": True,
-            "recovery": {
-                "expert_id": record["id"], "failure_class": failure_class,
-                "limit": recovery_limit, "used": int(record["data"].get("delegation_recoveries") or 0),
-            },
-            "note": "该专家按「" + FAILURE_LABELS[failure_class] + "」最多恢复 "
-                    + str(recovery_limit) + " 次；可继续恢复或调整问题重新委派。",
+            "recoverable": recoverable,
         }
+        if recoverable:
+            result["recovery"] = {
+                "expert_id": record["id"], "failure_class": failure_class,
+                "limit": recovery_limit,
+                "used": int(record["data"].get("delegation_recoveries") or 0),
+            }
+            result["note"] = (
+                "该专家按「" + FAILURE_LABELS[failure_class] + "」最多恢复 "
+                + str(recovery_limit) + " 次；可继续恢复或调整问题重新委派。"
+            )
+        else:
+            result["note"] = EXHAUSTED_EXPERT + "。"
+        return result
     runner.store.patch(record["id"], {
         "status": "completed", "summary": summary, "ended_at": now(),
     })
@@ -604,11 +672,14 @@ async def consult(runner, owner, trigger, instruction):
         value = await runner.model(
             record,
             "你是只读专家，只能提出建议，不能提交或修改文件。职责为 " + expert["role"]
-            + "。你没有工具，无法读取文件、目录或运行命令；证据已内联在下一条消息中，"
-            "只依据这些证据作答，不要请求 read、search 等工具，也不要输出工具调用标签。",
+            + "。你可以用 read、find、search 只读查看本运行资料和当前草稿，需要核对原文时自行读取；"
+            "不要请求编辑草稿、提交文件或运行命令。证据摘录已内联在下一条消息中。"
+            "最终只返回一个 JSON 对象 {\"summary\":\"建议和依据\"}（可选 todos），"
+            "不要在最终 JSON 中附带工具请求，也不要输出工具调用标签。",
             "依据以下运行证据给原负责人一项可检验建议。保留原权限、预算和提交契约。"
-            "证据已完整附在下方，你无法再读取其他资料。"
-            '只返回一个 JSON 对象 {"summary":"建议和依据"}，不要输出工具调用。\n'
+            "证据摘录已附在下方；需要更多上下文时可用 read、find、search 只读读取本运行资料。"
+            '只返回一个 JSON 对象 {"summary":"建议和依据"}（核查步骤较多时可附加 todos 子任务清单，格式同上），'
+            '最终 JSON 中不要包含工具请求。\n'
             + json.dumps(decision, ensure_ascii=False), opinion_only=True)
         summary = value.get("summary")
         if not isinstance(summary, str) or not summary.strip():

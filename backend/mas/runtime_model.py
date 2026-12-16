@@ -69,7 +69,10 @@ def amend(
         context_limit = (
             context_input_tokens or provider.get("context_input_tokens") or 16000
         )
-        reserved_output = output_tokens or data.get("budget", {}).get("output_tokens", 0)
+        # An explicit zero selects automatic sizing. Only an omitted override
+        # inherits the frozen project limit, which may exceed the new window.
+        reserved_output = (data.get("budget", {}).get("output_tokens", 0)
+                           if output_tokens is None else output_tokens)
         if context_limit <= reserved_output:
             raise DomainError(
                 f"上下文窗口须大于该运行预留的 {reserved_output:,} Token 输出"

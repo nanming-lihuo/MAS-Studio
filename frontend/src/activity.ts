@@ -13,14 +13,32 @@ function clip(text: string, limit = 260): string {
   return value.length > limit ? value.slice(0, limit) + "…" : value;
 }
 
+function reservationText(data: any): string {
+  return data.reservation_tokens > 0
+    ? `预留 ${data.reservation_tokens.toLocaleString()} Token`
+    : "";
+}
+
 function usageText(data: any): string {
+  if (data.usage_known === false)
+    return ["用量未知", reservationText(data)].filter(Boolean).join(" · ");
   const usage = data?.usage;
   if (!usage || typeof usage !== "object") return "";
-  const input = Number(usage.input_tokens) || 0;
-  const output = Number(usage.output_tokens) || 0;
-  if (!input && !output) return "";
-  const cache = Number(usage.cache_read_input_tokens) || 0;
-  return `输入 ${input.toLocaleString()} / 输出 ${output.toLocaleString()}` + (cache ? ` / 缓存 ${cache.toLocaleString()}` : "");
+  const input = usage.input_tokens ?? usage.prompt_tokens ?? usage.promptTokenCount;
+  const output = usage.output_tokens ?? usage.completion_tokens ?? usage.candidatesTokenCount;
+  const separate = data.protocol === "anthropic" || usage.cache_read_input_tokens != null;
+  const cache = usage.cache_read_input_tokens ?? usage.input_tokens_details?.cached_tokens
+    ?? usage.prompt_tokens_details?.cached_tokens ?? usage.cachedContentTokenCount;
+  const write = usage.cache_creation_input_tokens;
+  const sum = input != null && output != null ? Number(input) + Number(output) : null;
+  const total = separate && sum != null ? sum : usage.total_tokens ?? usage.totalTokenCount ?? sum;
+  return [
+    total != null && `计入 ${total.toLocaleString()} Token`,
+    input != null && `输入 ${input.toLocaleString()}`,
+    output != null && `输出 ${output.toLocaleString()}`,
+    cache > 0 && `${separate ? "另列缓存读取" : "输入中含缓存"} ${cache.toLocaleString()}`,
+    write > 0 && `另列缓存写入 ${write.toLocaleString()}`,
+  ].filter(Boolean).join(" / ");
 }
 
 function operationDetail(operation: string, value: any): string {
@@ -103,20 +121,36 @@ export function describeActivity(event?: { type: string; data?: any } | null): A
     ? data.changes.map((change: any) => change?.path).filter(Boolean).join("、")
     : "";
   switch (event?.type) {
-    case "call.started":
-      return { title: "调用模型", detail: [data.provider_id, data.model].filter(Boolean).join(" / "), tone: "running" };
+    case "call.started": {
+      const limit = data.output_token_limit;
+      const output = limit > 0
+        ? `请求输出上限 ${limit.toLocaleString()} Token` +
+          (data.requested_output_token_limit === 0 ? "（自动设置）" : "")
+        : limit === 0 ? "输出上限由供应商决定" : "";
+      return {
+        title: "调用模型",
+        detail: [data.provider_id, data.model, output, reservationText(data)].filter(Boolean).join(" / "),
+        tone: "running",
+      };
+    }
     case "call.completed":
       return {
         title: "模型已返回",
-        detail: usageText(data) || (data.usage_known === false ? "用量未知" : ""),
+        detail: usageText(data),
         tone: "success",
       };
-    case "call.failed":
+    case "call.failed": {
+      const detail = [clip(data.error || message), usageText(data)].filter(Boolean).join(" · ");
       return data.status === "interrupted"
-        ? { title: "模型调用已中断", detail: clip(data.error || message), tone: "warn" }
-        : { title: "模型调用失败", detail: clip(data.error || message), tone: "failed" };
+        ? { title: "模型调用已中断", detail, tone: "warn" }
+        : { title: "模型调用失败", detail, tone: "failed" };
+    }
     case "call.budget_released":
-      return { title: "释放调用预留用量", detail: clip(data.reason || message), tone: "warn" };
+      return {
+        title: "释放调用预留用量",
+        detail: [data.released_tokens > 0 && `已释放 ${data.released_tokens.toLocaleString()} Token`, clip(data.reason || message)].filter(Boolean).join(" · "),
+        tone: "warn",
+      };
     case "node.started":
       return { title: "开始执行", detail: clip(message), tone: "running" };
     case "node.completed":

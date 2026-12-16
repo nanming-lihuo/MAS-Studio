@@ -42,6 +42,24 @@ def _expert_node(state):
     )
 
 
+def budget_exhausted(data):
+    """A run whose finite call or token allowance is fully used cannot make
+    progress; resuming it would only fail again without a budget amendment.
+    Unlimited (None) or missing limits are not blocked."""
+    budget = data.get('budget')
+    if not isinstance(budget, dict):
+        return False
+    for limit_key, used_key in (('max_calls', 'calls_reserved'),
+                                ('max_tokens', 'tokens_charged')):
+        limit = budget.get(limit_key)
+        if type(limit) is int and limit >= 0:
+            used = data.get(used_key, 0)
+            used = used if type(used) is int and used >= 0 else 0
+            if used >= limit:
+                return True
+    return False
+
+
 def resume_run(store, original, updates, instruction, retry_steps, *, retry_only=False,
                scope_instruction=False, retry_artifact_review=None):
     run_id = original['id']
@@ -52,6 +70,8 @@ def resume_run(store, original, updates, instruction, retry_steps, *, retry_only
         data = json.loads(row['data'])
         if data.get('archived_at') or data.get('status') == 'passed':
             raise DomainError('当前运行不能原地恢复，请刷新后检查', 409)
+        if budget_exhausted(data):
+            raise DomainError('预算已无余量，请先追加预算，或从原任务准备新运行', 409)
         if db.execute(
             "SELECT 1 FROM objects WHERE kind='run' AND project_id=? AND id<>? "
             "AND json_extract(data,'$.status') IN ('queued','running','paused') LIMIT 1",

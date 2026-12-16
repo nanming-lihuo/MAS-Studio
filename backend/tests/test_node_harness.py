@@ -54,6 +54,44 @@ def test_unavailable_tool_is_not_treated_as_final():
     with pytest.raises(ModelOutputError, match="当前节点不可用") as error:
         asyncio.run(resources.complete(call, "task", lambda *_: None))
     assert error.value.ambiguous_tool_request is True
+    assert "已授权工具（" in str(error.value)
+
+
+def test_check_request_on_draft_backed_role_routes_to_draft_run():
+    resources = Resources()
+    resources.add("file:a", "a", lambda: "content")
+    draft_calls = []
+    check_calls = []
+
+    async def draft_tool(request):
+        draft_calls.append(request)
+        return {"passed": True, "action": "regression"}
+
+    async def check_tool(request):
+        check_calls.append(request)
+        return {"passed": True}
+
+    responses = iter([
+        {"check": {"action": "regression", "files": {"a.py": "x = 1\n"}}},
+        {"summary": "done"},
+    ])
+
+    async def call(_):
+        return next(responses)
+
+    result = asyncio.run(resources.complete(
+        call,
+        "task",
+        lambda *_: None,
+        on_draft=draft_tool,
+        rounds=4,
+    ))
+    assert result == {"summary": "done"}
+    assert draft_calls == [
+        {"action": "run", "check": "regression", "files": {"a.py": "x = 1\n"}}
+    ]
+    assert check_calls == []
+
 
 
 def test_ambiguous_reissue_is_rejected_before_reserved_step():
@@ -200,7 +238,8 @@ def test_mixed_draft_through_engine_retries_safely(tmp_path, monkeypatch, outcom
     monkeypatch.setattr(Providers, "generate", generate)
     asyncio.run(runner.run_job())
     node = runner.latest()["implementation"]["data"]
-    assert len([e for e in store.events(runner.id) if e["type"] == "output.retry"]) == 1
+    expected_retries = 2 if outcome == "old_checkpoint" else 1
+    assert len([e for e in store.events(runner.id) if e["type"] == "output.retry"]) == expected_retries
     assert node["draft_checkpoint"]["revision"] == (2 if outcome == "corrected" else 1)
     if outcome == "corrected":
         assert runner.data()["status"] == "passed"
@@ -208,7 +247,7 @@ def test_mixed_draft_through_engine_retries_safely(tmp_path, monkeypatch, outcom
         assert len(calls) == 4
     else:
         assert b"a-b" in file_bytes(runner.work, "service.py")
-        assert len(calls) == 3
+        assert len(calls) == (4 if outcome == "old_checkpoint" else 3)
         if outcome == "decision":
             assert node["status"] == "needs_input"
             assert node["decision_request"]["question"] == "Confirm?"
@@ -474,3 +513,108 @@ def test_search_only_sends_public_terms_and_keeps_external_evidence(monkeypatch)
     assert result["sources"][0]["id"].startswith("source:")
     assert result["sources"][0]["excerpt"] == "Definition"
     assert "fake-search-key" not in str(result)
+
+
+def test_readonly_check_hint_uses_empty_file_map():
+    resources = Resources()
+    prompts = []
+
+    async def call(prompt):
+        prompts.append(prompt)
+        return {"summary": "done"}
+
+    asyncio.run(resources.complete(
+        call, "task", lambda *_: None, on_check=lambda _: None,
+    ))
+    assert '"check":{"action":"regression","files":{}}' in prompts[0]
+    assert "草稿文件全文" not in prompts[0]
+
+
+def test_todo_write_is_forwarded_and_acknowledged():
+    resources = Resources()
+    prompts, seen = [], []
+
+    async def on_todo(value):
+        seen.append(value)
+        return {"counts": {"pending": 1, "in_progress": 0, "completed": 0}}
+
+    async def call(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return {"todo_write": [{"content": "核对数据", "status": "pending"}]}
+        return {"summary": "done"}
+
+    result = asyncio.run(
+        resources.complete(call, "task", lambda *_: None, on_todo=on_todo)
+    )
+    assert result == {"summary": "done"}
+    assert seen == [[{"content": "核对数据", "status": "pending"}]]
+    assert '"todo_write"' in prompts[0]
+
+
+def test_todo_write_may_accompany_a_final_submission():
+    resources = Resources()
+    seen = []
+
+    async def on_todo(value):
+        seen.append(value)
+        return {"counts": {"pending": 0, "in_progress": 0, "completed": 1}}
+
+    async def call(_):
+        return {
+            "todo_write": [{"content": "核对数据", "status": "completed"}],
+            "summary": "done",
+        }
+
+    result = asyncio.run(
+        resources.complete(call, "task", lambda *_: None, on_todo=on_todo)
+    )
+    assert result == {"summary": "done"}
+    assert seen == [[{"content": "核对数据", "status": "completed"}]]
+
+
+def test_todo_write_may_accompany_another_tool_action():
+    resources = Resources()
+    resources.add("file:a", "a", lambda: "content")
+    prompts, seen = [], []
+
+    async def on_todo(value):
+        seen.append(value)
+        return {"counts": {"pending": 1, "in_progress": 0, "completed": 0}}
+
+    async def call(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return {
+                "todo_write": [{"content": "读取资料", "status": "in_progress"}],
+                "read": [{"ref": "file:a"}],
+            }
+        return {"summary": "done"}
+
+    result = asyncio.run(
+        resources.complete(call, "task", lambda *_: None, on_todo=on_todo)
+    )
+    assert result == {"summary": "done"}
+    assert seen == [[{"content": "读取资料", "status": "in_progress"}]]
+    assert '"todo_write"' in prompts[1]
+    assert '"text": "content"' in prompts[1]
+
+
+def test_todo_write_does_not_excuse_mixed_tool_and_final_fields():
+    resources = Resources()
+    resources.add("file:a", "a", lambda: "content")
+
+    async def on_todo(_):
+        return {"counts": {}}
+
+    async def call(_):
+        return {
+            "todo_write": [{"content": "核对数据", "status": "pending"}],
+            "read": [{"ref": "file:a"}],
+            "summary": "done",
+        }
+
+    with pytest.raises(ModelOutputError, match="多个工具动作或同时包含工具动作"):
+        asyncio.run(
+            resources.complete(call, "task", lambda *_: None, on_todo=on_todo)
+        )

@@ -1,3 +1,6 @@
+from .prompt_examples import stage_example
+
+
 BASE = """你是 MAS Studio 的任务执行角色。以用户需求和版本化规范为依据，只返回一个合法 JSON 对象，不加 Markdown 围栏。
 交付要可运行、可读、有必要注释。提交文件全文时，files 为 {工作区相对路径:完整 UTF-8 文本}。如果当前角色可以保存草稿，优先提交已保存的检查点。summary 为阶段交接摘要。
 不生成凭证、隐藏配置、依赖缓存、下载脚本或工作区外操作。通过环境读取凭证，SQL 使用参数化传值。
@@ -8,7 +11,7 @@ BASE = """你是 MAS Studio 的任务执行角色。以用户需求和版本化�
 生成代码从当前工作区根目录开始，不额外套 project/ 目录。当前角色的只读/写入范围由平台校验。
 任何阶段发现会影响必交范围、验收或可复现性的决断时，先检索项目资料。仍无法核实时，返回 {"status":"needs_input","decision_request":{"question":"请用户作出的具体选择","reason":"缺失的依据及影响","options":["可选方案及代价"]}}。举例包括课程公式缺项、接口口径冲突、需要采用外部来源或缩减必交范围。不得交付跳过、占位或仅在摘要中反复搁置的实现。普通技术取舍可依据已有约束自行决定。外部来源只有实际可核查时才能声明已查证，平台没有提供联网结果时不得声称已搜索。
 """
-DRAFT_EDITING = """当前节点可增量编辑。先搜索并读取目标行，再用 draft.action=edit 的 replace 精确替换旧片段。只有新文件或确需整体重构时才提交文件全文。改动分批保存，每批等平台确认后再继续。输出触顶后，从一个文件的一处短修改开始，先保存再处理下一处。编辑参数 files 或 replace 必须放在 draft 内。恢复时先核对草稿版本、当前文件和最近自检记录，沿用已有代码与已写入的改动。模型输出中尚未成功写入的文本只作为参考。自检后用 {"use_checkpoint":true,"files":{},"summary":"交接"} 提交已保存的草稿，files 只补尚未保存的产物。草稿自检用 {"draft":{"action":"run","check":"syntax","target":"run.py"}}，check 也可为 regression 或已配置的 short。短测用 {"draft":{"action":"run","check":"short"}}，不要传 command，不支持任意命令；不要把 syntax 直接用作 draft.action。"""
+DRAFT_EDITING = """当前节点可增量编辑。先搜索并读取目标行，再用 draft.action=edit 的 replace 精确替换旧片段。只有新文件或确需整体重构时才提交文件全文。改动分批保存，每批等平台确认后再继续。输出触顶后，从一个文件的一处短修改开始，先保存再处理下一处。编辑参数 files 或 replace 必须放在 draft 内。恢复时先核对草稿版本、当前文件和最近自检记录，沿用已有代码与已写入的改动。模型输出中尚未成功写入的文本只作为参考。自检须使用已授权的检查，不能传 command 或执行任意命令。只有平台已确认保存的草稿才能提交检查点。"""
 PLAN = """你是领航（主控协调者），依据任务特色、风险、产物依赖、共享资源和预算设计通信拓扑。
 工程文档和小修复预设需要一个 kind=tests 的最终测试节点。adaptive 模式可以只安排一个节点、只交付资料，或结合实现、独立评审、测试和正式实跑。配置实跑时，平台执行入口并归档通过校验的成果。需根据实跑结果生成的统计和报告由入口产出。资料研究、验收设计和证据核查可以使用 kind=document 或 kind=report。不要用未知 kind 表示执行。
 自定义 document 节点可位于实现前或实现后：实现前的设计/契约文档应为实现上游；依赖实现、评审或测试的文档属于后置记录（如冻结说明、执行证据），不可反向要求实现等待它。所有依赖必须保持无环。
@@ -26,6 +29,11 @@ adaptive 先识别成果、验证方法和不确定点，再决定哪些步骤�
 
 
 def stage_instruction(node, executor, profile):
+    stage = node.get("logical_stage_id") or node["id"]
+    return _stage_instruction(node, executor, profile) + stage_example(node["kind"], stage, executor, profile)
+
+
+def _stage_instruction(node, executor, profile):
     kind = node["kind"]
     stage = node.get("logical_stage_id") or node["id"]
     if kind == "artifact_review":

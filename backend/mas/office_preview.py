@@ -11,8 +11,9 @@ import time
 import zipfile
 from functools import lru_cache
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
+
+from .files import safe_temporary
 
 
 def presentation_environment():
@@ -120,8 +121,7 @@ def as_pdf(path, stat_key):
     if len(blob) > 10_000_000:
         raise ValueError("单份资料最多 10 MB")
     check_package(blob, for_render=True)
-    with TemporaryDirectory(prefix="mas-office-") as temporary:
-        folder = Path(temporary)
+    with safe_temporary(prefix="mas-office-") as folder:
         source = folder / ("source" + Path(path).suffix.lower())
         output = folder / "source.pdf"
         identity = folder / "office-instance.json"

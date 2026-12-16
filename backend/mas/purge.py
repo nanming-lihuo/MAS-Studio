@@ -112,7 +112,7 @@ def delete_confirmed_files(info):
                 shutil.rmtree(directory)
         for path in attachments:
             path.unlink(missing_ok=True)
-    except OSError:
+    except (OSError, SystemExit):
         raise DomainError(
             "部分文件未能删除，平台记录仍保留。请关闭占用文件的程序后重试", 409
         ) from None

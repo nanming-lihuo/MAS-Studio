@@ -9,11 +9,39 @@ import stat
 import uuid
 import zipfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from contextlib import contextmanager
+from tempfile import mkdtemp
 
 from .config import DATA, DomainError
 from .security import safe_path, digest
 from . import git_objects
+
+def discard_tree(path):
+    """Best-effort cleanup of a superseded directory.
+
+    Leftovers stay under the gitignored data tree; a cleanup failure must never
+    abort the run (or, when raised as SystemExit by a host delete guard, kill
+    the worker process while other runs are still active).
+    """
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except (OSError, SystemExit):
+        pass
+
+
+@contextmanager
+def safe_temporary(prefix="tmp", directory=None):
+    """Temporary directory whose cleanup can never terminate the process.
+
+    TemporaryDirectory's cleanup calls shutil.rmtree directly; a host delete
+    guard raising SystemExit (or OSError) would escape the context manager.
+    """
+    path = Path(mkdtemp(prefix=prefix, dir=directory))
+    try:
+        yield path
+    finally:
+        discard_tree(path)
+
 
 TEXT_EXTS = {
     ".py",
@@ -41,6 +69,7 @@ TEXT_EXTS = {
     ".gradle",
 }
 IMAGE_EXTS = {".png"}
+SCRATCH_DIR = "scratch"
 IGNORE = {
     "node_modules",
     "__pycache__",
@@ -50,6 +79,7 @@ IGNORE = {
     "target",
     "dist",
     ".pytest_cache",
+    SCRATCH_DIR,
 }
 
 
@@ -191,8 +221,8 @@ def materialize_workspace(folder, source=None):
         if source is not None:
             copy_text(source, folder)
         return
-    with TemporaryDirectory(prefix=".checkout-", dir=folder.parent) as temporary:
-        staging = Path(temporary) / "workspace"
+    with safe_temporary(prefix=".checkout-", directory=folder.parent) as temporary:
+        staging = temporary / "workspace"
         copy_text(source if source is not None else folder, staging)
         if {path.name for path in folder.iterdir()} != {git_objects.MARKER}:
             raise DomainError("虚拟工作区含有额外本地文件，请先将其移出再检出", 409)
@@ -256,18 +286,73 @@ def archive_workspace(folder, frozen, repository):
                 backup.rename(folder)
             raise
         if backup.resolve().parent == folder.parent and not backup.is_symlink():
-            try:
-                shutil.rmtree(backup)
-            except OSError:
-                # The swap already succeeded and the frozen folder is verified;
-                # failing the run over a leftover backup would discard a real
-                # delivery. The backup stays under .archive-backup-* inside the
-                # gitignored data tree for manual removal.
-                pass
+            # The swap already succeeded and the frozen folder is verified;
+            # failing the run over a leftover backup would discard a real
+            # delivery. The backup stays under .archive-backup-* inside the
+            # gitignored data tree for manual removal.
+            discard_tree(backup)
     finally:
         if staging.is_dir() and (staging / git_objects.MARKER).is_file():
             (staging / git_objects.MARKER).unlink()
             staging.rmdir()
+    return True
+
+
+def virtualize_workspace(folder, repository):
+    """Freeze a physical checkout into Git objects and keep only the manifest.
+
+    Unlike archive_workspace no frozen twin is required, but the freeze refuses
+    to lose anything the snapshot format cannot represent, so directories with
+    binaries, oversized files or links keep their files untouched.
+    """
+    folder = Path(folder).resolve()
+    if git_objects.manifest(folder):
+        return False
+    if not folder.is_dir():
+        raise DomainError("工作区目录不存在，无法封存", 409)
+    inventory = {}
+    for base, directories, names in os.walk(folder):
+        directories[:] = [
+            name for name in directories if name not in IGNORE and not name.startswith(".")
+        ]
+        for name in names:
+            if name.startswith("."):
+                continue
+            path = Path(base) / name
+            details = path.lstat()
+            if stat.S_ISLNK(details.st_mode) or (
+                getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise DomainError("工作区包含链接，不能封存", 409)
+            if path.is_file():
+                inventory[path.relative_to(folder).as_posix()] = details.st_size
+    storable = {
+        name
+        for name, size in file_entries(folder).items()
+        if size <= 500_000
+    }
+    if set(inventory) - storable:
+        raise DomainError("工作区含二进制或超过 500KB 的文件，快照无法无损封存", 409)
+    staging = folder.with_name(".virtualize-" + uuid.uuid4().hex)
+    snapshot(folder, staging, repository)
+    fingerprint = workspace_hash(folder)
+    backup = folder.with_name(".virtualize-backup-" + uuid.uuid4().hex)
+    try:
+        if backup.exists() or staging == folder:
+            raise DomainError("无法核验工作区封存位置", 409)
+        folder.rename(backup)
+        try:
+            staging.rename(folder)
+            if workspace_hash(folder) != fingerprint:
+                raise DomainError("封存后的快照与原工作区校验不一致")
+        except BaseException:
+            if backup.exists() and not folder.exists():
+                backup.rename(folder)
+            raise
+        discard_tree(backup)
+    finally:
+        if staging.is_dir() and (staging / git_objects.MARKER).is_file():
+            discard_tree(staging)
     return True
 
 
@@ -336,6 +421,29 @@ def diff_files(before, after):
     ]
 
 
+def written_size(content):
+    """UTF-8 bytes write_batch stores for this text; newlines are never converted."""
+    return len(content.encode("utf-8"))
+
+
+def normalize_newlines(content):
+    """Canonical platform text newline is LF; CRLF output is folded on entry."""
+    return content.replace("\r\n", "\n") if isinstance(content, str) else content
+
+
+def normalize_file_texts(value):
+    """Fold CRLF in a model response's files mapping to the canonical LF form."""
+    if not isinstance(value, dict) or not isinstance(value.get("files"), dict):
+        return value
+    return {
+        **value,
+        "files": {
+            path: normalize_newlines(content)
+            for path, content in value["files"].items()
+        },
+    }
+
+
 def validate_files(files):
     if not isinstance(files, dict) or not files or len(files) > 100:
         raise DomainError("角色必须返回非空 files 映射，单次最多 100 个文件")
@@ -347,9 +455,18 @@ def validate_files(files):
             )
         if not isinstance(content, str):
             raise DomainError(f"`{name}` 的内容须为字符串")
-        if len(content) > 500000:
-            raise DomainError(f"`{name}` 超过单文件 500000 字符上限")
-        if any(segment in IGNORE for segment in Path(name).parts):
+        if written_size(content) > 500_000:
+            raise DomainError(
+                f"`{name}` 超过单文件 500KB（500000 字节）上限；"
+                "快照无法保存，请精简内容后重试"
+            )
+        parts = Path(name).parts
+        if SCRATCH_DIR in parts:
+            raise DomainError(
+                "scratch/ 仅用于运行期中间产物，不进入候选快照，也不得提交；"
+                "最终交付产物由交付入口按固定路径生成"
+            )
+        if any(segment in IGNORE for segment in parts):
             raise DomainError("不允许提交依赖缓存或构建目录")
 
 
@@ -360,7 +477,9 @@ def write_batch(root, files):
         path = safe_path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".stage")
-        tmp.write_text(content, encoding="utf-8")
+        # Binary write keeps the stored bytes identical to the validated UTF-8
+        # text, so Windows never expands LF to CRLF behind the size checks.
+        tmp.write_bytes(content.encode("utf-8"))
         tmp.replace(path)
 
 

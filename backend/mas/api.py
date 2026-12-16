@@ -37,8 +37,10 @@ from .run_config import (
 from .store import Store, uid, now
 from .security import safe_path, digest, redact
 from .providers import Providers, public, image_context, json_output, ModelOutputError
+from . import execution_requirements
 from .graph import template, inspect, patch_plan, signature, validate, on_demand_template, template_for
 from .prompts import BASE, PLAN
+from . import prompt_examples as examples
 from .files import (
     TEXT_EXTS, IMAGE_EXTS,
     root_for,
@@ -54,8 +56,9 @@ from .files import (
     file_entries,
     materialize_workspace,
     snapshot,
+    written_size,
 )
-from .git_objects import MARKER, OBJECT_STORE, manifest
+from .git_objects import MARKER, OBJECT_STORE, commit as git_commit, manifest
 from .executors import capabilities, preflight
 from . import database, delivery_references, execution_inputs
 from . import workspaces
@@ -784,6 +787,7 @@ async def approve_graph(id: str, body: dict):
                 or current.get("nodes", [{}])[0].get("kind") != "implementation"):
             raise DomainError("此项目仍使用旧的代码/文档单选契约；请保存项目设置迁移到统一混合交付后再确认拓扑", 409)
     old = graph_for(p)
+    execution_requirements.validate_plan(p["data"], old["data"]["graph"])
     check = inspect(old["data"]["graph"], p["data"]["profile"])
     if not check["valid"]:
         raise DomainError("；".join(check["errors"]))
@@ -814,6 +818,10 @@ async def plan(id: str, body: dict):
             "主模型按需调用采用平台固定拓扑：一个主智能体节点全程负责，"
             "遇到局部难点才按需委派只读专家核实；该架构无需领航重新设计节点。"
         )
+        if data.get("require_delegation"):
+            summary = "主智能体必须实际委派只读专家并取得成功回执，委派节点将在运行时显示。"
+        if data.get("require_code_tests"):
+            summary += "须交付独立源码，并在本次提交通过回归测试。"
         if action == "advise":
             return {"assessment": summary, "issues": [], "suggested_graph": None}
         return store.create(
@@ -855,6 +863,9 @@ async def plan(id: str, body: dict):
         instruction = "只审查当前图，不更改它。返回 assessment、issues=[{node_id,severity,problem,evidence,suggestion}]、suggested_graph（完整建议图或null）。"
     else:
         instruction = "设计完整图，返回 graph、summary；要补齐具体工程约定，遵守所选文档模式和语言执行器。"
+    instruction += (examples.advice_example() if action == "advise"
+                    else examples.graph_example(data["profile"]) if data["profile"] == "adaptive"
+                    else "\nUse the actual JSON reference topology already supplied; place its adapted object in the graph field.")
     response = await providers.generate(
         data["provider_id"],
         data["model"],
@@ -970,7 +981,10 @@ async def start_run(id: str, body: RunInput):
     if not g.get("approved") or g.get("signature") != signature(d, g["graph"]):
         raise DomainError("需求、资料、预算或拓扑已变化，请重新确认执行版本", 409)
     validate(g["graph"], d["profile"])
+    execution_requirements.validate_plan(d, g["graph"])
     root = root_for(p)
+    if execution_requirements.needs_existing_data(d):
+        execution_requirements.validate_inputs(d, file_entries(root / "workspace"), documents(id))
     validate_delivery(
         root, d.get("delivery_entry", ""), d.get("delivery_outputs", []), d["executor"]
     )
@@ -1028,6 +1042,18 @@ async def start_run(id: str, body: RunInput):
     return run
 
 
+@app.get("/api/projects/{project_id}/runs/{run_id}/navigator-recovery")
+async def navigator_recovery(project_id: str, run_id: str):
+    from .navigator_failures import recovery_card
+
+    selected_project = project(project_id)
+    run = store.get(run_id, "run")
+    if run["project_id"] != project_id:
+        raise HTTPException(404)
+    nodes = list(reversed(list(store.iter_all("node", parent_id=run_id))))
+    return recovery_card(store, selected_project, run, nodes)
+
+
 @app.get("/api/runs/{id}")
 async def run_detail(id: str):
     run = store.get(id, "run")
@@ -1054,6 +1080,7 @@ async def run_detail(id: str):
                 local_pages[node["id"]] = request["pages"]
     return {
         "run": run,
+        "project_status": telemetry.project_status(store, p) if p else None,
         "nodes": nodes,
         "telemetry": totals,
         "can_switch_model": not run["data"].get("archived_at")
@@ -1340,6 +1367,17 @@ async def control(id: str, body: dict):
     if action == "resume":
         if run["data"]["status"] == "delivery_pending" or run["data"].get("delivery_supplement"):
             raise DomainError("请在运行记录中确认交付实跑配置并从冻结候选继续", 409)
+        unknown_fields = set(body) - {
+            "action", "instruction", "retry_unknown_tools", "answers",
+            "attachment_ids", "retry_artifact_review", "retry_nodes_only",
+            "node_id", "confirm", "use_confirmed_fix_scope", "confirm_restart",
+        }
+        if unknown_fields:
+            # A misspelled confirmation (for example retry_steps instead of
+            # retry_unknown_tools) must not silently degrade into a plain resume.
+            raise DomainError(
+                "恢复请求包含无法识别的字段：" + "、".join(sorted(unknown_fields)), 400
+            )
         retry_steps = body.get("retry_unknown_tools", [])
         if (
             not isinstance(retry_steps, list)
@@ -1527,6 +1565,10 @@ async def events(id: str, request: Request, after: int = 0):
             rows = store.events(id, cursor)
             for row in rows:
                 cursor = row["seq"]
+                if row["type"] == "call.delta":
+                    # Old databases may still contain unvalidated text previews.
+                    row = {**row, "data": {key: row["data"][key] for key in
+                           ("call_id", "response_chunks", "first_response_at") if key in row["data"]}}
                 yield f"id: {cursor}\ndata: {json.dumps(row,ensure_ascii=False)}\n\n"
             if not rows:
                 yield ": keepalive\n\n"
@@ -1563,8 +1605,11 @@ def run_call_summary(record):
         **record,
         "data": {key: data.get(key) for key in (
             "node_id", "model", "status", "provider_id", "reasoning_effort", "error",
-            "node_attempt", "error_category",
-        ) if key in data},
+            "node_attempt", "error_category", "output_token_limit", "requested_output_token_limit",
+            "started_at", "ended_at", "stream_requested", "response_chunks", "first_response_at",
+            "usage_known", "reservation_tokens", "characters",
+        ) if key in data} | ({"characters": len(data.get("output") or "")}
+                            if "characters" not in data and data.get("status") != "running" else {}),
     }
 
 
@@ -1696,6 +1741,8 @@ async def call_content(
         "usage": d.get("usage", {}),
         "usage_known": d.get("usage_known"),
         "reservation_tokens": d.get("reservation_tokens"),
+        "output_token_limit": d.get("output_token_limit"),
+        "requested_output_token_limit": d.get("requested_output_token_limit"),
         "error": d.get("error"),
         "error_category": d.get("error_category"),
         "model": d["model"],
@@ -1709,15 +1756,30 @@ async def call_content(
 async def call_presentation(id: str):
     r = store.get(id, "call")
     d = r["data"]
-    raw = d.get("output", "")
     value = {}
-    try:
-        value = json_output(raw)
-    except DomainError:
-        pass
-    if not isinstance(value, dict):
-        value = {}
-    node = store.get(d["node_id"], "node") if d.get("node_id") else None
+    node_id = d.get("node_id")
+    # Only completed responses and validated structured fields belong in the readable view.
+    # Raw diagnostics are intentionally not a fallback for this endpoint.
+    parsed_response = not node_id
+    if node_id and d["status"] == "completed" and r.get("parent_id"):
+        with store.connect() as db:
+            parsed_response = db.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND node_id=? AND type='node.session_message' "
+                "AND json_extract(data,'$.call_id')=? AND json_extract(data,'$.kind')='response' LIMIT 1",
+                (r["parent_id"], node_id, id),
+            ).fetchone() is not None
+    if d["status"] == "completed" and parsed_response:
+        try:
+            from .providers import normalize_model_envelope
+            candidate = json_output(normalize_model_envelope(d.get("output", "")), strict_node_envelope=True)
+            if not set(candidate) & {
+                "draft", "check", "read", "search", "find", "web_search", "clarify", "delegate",
+                "view_document", "view_pdf", "read_document_pages", "job_log", "actions", "graph_patch",
+            }:
+                value = candidate
+        except DomainError:
+            pass
+    node = store.get(node_id, "node") if node_id and d["status"] not in {"running", "queued"} else None
     if (
         node
         and d.get("node_attempt") is not None
@@ -1725,12 +1787,8 @@ async def call_presentation(id: str):
     ):
         node = None
     return {
-        "summary": readable_value(
-            value.get("summary")
-            or value.get("answer")
-            or value.get("assessment")
-            or visible_text(raw)
-        ),
+        "summary": next((value[key] for key in ("summary", "answer", "assessment")
+                         if isinstance(value.get(key), str)), ""),
         "files": (
             [
                 {"path": p, "content": t[:40000], "total": len(t)}
@@ -1763,6 +1821,8 @@ async def call_presentation(id: str):
         "error": d.get("error", ""),
         "usage": d.get("usage", {}),
         "usage_known": d.get("usage_known", False),
+        "output_token_limit": d.get("output_token_limit"),
+        "requested_output_token_limit": d.get("requested_output_token_limit"),
     }
 
 
@@ -1851,7 +1911,8 @@ async def chat(id: str, body: dict):
         p["data"]["provider_id"],
         p["data"]["model"],
         BASE,
-        json.dumps(context, ensure_ascii=False) + instruction,
+        json.dumps(context, ensure_ascii=False) + instruction
+        + examples.example("project answer without a follow-up inspection", examples.PROJECT_CHAT),
         project_id=id,
         reasoning_effort=p["data"].get("reasoning_effort") or None,
     )
@@ -1887,7 +1948,8 @@ async def chat(id: str, body: dict):
             BASE,
             json.dumps(context, ensure_ascii=False)
             + instruction
-            + "\n已经读取所请求的上下文，本次必须给出最终回答，inspect_node_ids置空。",
+            + "\n已经读取所请求的上下文，本次必须给出最终回答，inspect_node_ids置空。"
+            + examples.example("final project answer after inspection", examples.PROJECT_CHAT),
             project_id=id,
             reasoning_effort=p["data"].get("reasoning_effort") or None,
         )
@@ -1934,7 +1996,11 @@ async def revise(id: str, body: dict):
                 raise DomainError("预算格式错误")
             allowed["budget"] = {**p["data"]["budget"], **allowed["budget"]}
         data.update(allowed)
-        data["task"] = append_feedback(data["task"], feedback)
+        data["task"] = (
+            data["task"]
+            if body.get("keep_task") is True
+            else append_feedback(data["task"], feedback)
+        )
         return await update_project(
             id, ProjectInput(**{**data, "version": p["version"]})
         )
@@ -1986,7 +2052,13 @@ async def revise(id: str, body: dict):
         raise DomainError("当前交付快照已缺失，无法从该版本创建修改", 409)
     data.update(
         name=f["name"],
-        task=append_feedback(p["data"]["task"], feedback, "本轮修改（优先于旧需求冲突描述）"),
+        task=(
+            p["data"]["task"]
+            if body.get("keep_task") is True
+            else append_feedback(
+                p["data"]["task"], feedback, "本轮修改（优先于旧需求冲突描述）"
+            )
+        ),
         source_directory=str(
             delivery_dir if delivery_dir.is_dir() else root_for(p) / "workspace"
         ),
@@ -1994,6 +2066,19 @@ async def revise(id: str, body: dict):
     )
     repository = root_for(store.get(f["id"])) / OBJECT_STORE
     child = create_project_record(ProjectInput(**data), repository=repository)
+    parent_commit = p["data"].get("git_head")
+    revision_branch = f"refs/heads/revisions/{child['id']}"
+    try:
+        revision_commit = git_commit(
+            repository,
+            root_for(store.get(child["id"])) / "workspace",
+            f"新开发版本（继承 {p['id']} 的交付 {p['data'].get('current_version', '')}）",
+            parent=parent_commit,
+            ref=revision_branch,
+        )
+    except (DomainError, OSError):
+        revision_commit = None
+        revision_branch = ""
     store.patch(
         child["id"],
         {
@@ -2003,6 +2088,8 @@ async def revise(id: str, body: dict):
             "revision_feedback": feedback,
             **replacement,
             "documents_version": p["data"].get("documents_version", 0),
+            **({"git_head": revision_commit} if revision_commit else {}),
+            "git_branch": revision_branch,
         },
     )
     inherited = graph_for(p)["data"]["graph"]
@@ -2139,8 +2226,27 @@ async def version_branch(id: str, version_id: str):
         output_directory=str(repository.parent / "iterations" / uid()),
     )
     child = create_project_record(ProjectInput(**data), repository=repository)
+    parent_commit = version["data"].get("git_commit") or p["data"].get("git_head")
+    revision_branch = f"refs/heads/revisions/{child['id']}"
+    try:
+        revision_commit = git_commit(
+            repository,
+            root_for(store.get(child["id"])) / "workspace",
+            f"版本分支（基于 {version_id} 的交付 {version['data'].get('hash', '')}）",
+            parent=parent_commit,
+            ref=revision_branch,
+        )
+    except (DomainError, OSError):
+        revision_commit = None
+        revision_branch = ""
     store.patch(
-        child["id"], {"parent_project_id": id, "base_version": version["data"]["hash"]}
+        child["id"],
+        {
+            "parent_project_id": id,
+            "base_version": version["data"]["hash"],
+            **({"git_head": revision_commit} if revision_commit else {}),
+            "git_branch": revision_branch,
+        },
     )
     for d in documents(id):
         store.create("document", d["data"], project_id=child["id"])
@@ -2410,7 +2516,8 @@ async def transcribe_document_page(id: str, document_id: str, page: int):
             p["data"]["provider_id"],
             p["data"].get("model"),
             guide["content"]
-            + "\n本次仅作原页转写或图片描述。只返回 JSON，字段 markdown 为 Markdown 文本。",
+            + "\n本次仅作原页转写或图片描述。只返回 JSON，字段 markdown 为 Markdown 文本。"
+            + examples.example("transcription output shape", examples.TRANSCRIPT),
             (
                 "描述这张原图。若为图表，说明标题、坐标、图例、趋势和可读数值；"
                 "保留文字与公式，无法辨认的部分明确标注，不要臆造数据。"
@@ -2613,7 +2720,7 @@ async def edit_file(id: str, body: dict):
     content = str(body.get("content", ""))
     if digest(text) != body.get("hash"):
         raise DomainError("文件已变化，请刷新后合并", 409)
-    if len(content) > 500000:
+    if written_size(content) > 500_000:
         raise DomainError("文件过大")
     materialize_workspace(root / "workspace")
     store.create(
@@ -2721,6 +2828,20 @@ def project_delivery_outputs(id):
         item
         for run in store.list("run", project_id=id, limit=1000)
         for item in run["data"].get("delivery_check", {}).get("outputs", [])
+    )
+
+
+@app.get("/api/projects/{project_id}/runs/{run_id}/reanalysis-preview")
+async def get_reanalysis_preview(project_id: str, run_id: str, expected_run_version: int | None = None):
+    from .navigator_failures import reanalysis_preview
+
+    current_project = project(project_id)
+    run = store.get(run_id, "run")
+    if run["project_id"] != project_id:
+        raise DomainError("此运行不属于选中的项目。", 404)
+    nodes = list(reversed(store.list("node", parent_id=run_id, limit=1000)))
+    return await asyncio.to_thread(
+        reanalysis_preview, store, current_project, run, nodes, expected_run_version
     )
 
 

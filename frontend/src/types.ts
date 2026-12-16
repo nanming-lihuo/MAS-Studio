@@ -76,6 +76,8 @@ export interface Project {
   executor: string;
   profile: string;
   orchestration?: "preplanned" | "on_demand";
+  require_delegation?: boolean;
+  require_code_tests?: boolean;
   delivery_mode?: "auto" | "required" | "code";
   auto_correct_added_tests?: boolean;
   delivery_entry?: string;
@@ -194,6 +196,7 @@ export interface ActivityEvent {
 }
 
 export interface RunDetail {
+  project_status?: string | null;
   delivery?: {
     required: boolean;
     code_accepted: boolean;

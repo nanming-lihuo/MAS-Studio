@@ -14,6 +14,7 @@ from mas.providers import ModelOutputError, OutputLimitReached, ProviderFailure,
 from mas.runtime_model import amend as switch_model
 from mas.resources import Resources, ResourceLimitExceeded
 from mas.budgets import amend as amend_budget
+from mas.security import digest
 from mas.resume import instruction_for_node, resume_run
 from mas.store import Store
 from mas.tool_runtime import ToolRuntime
@@ -891,7 +892,7 @@ def test_truncated_draft_edit_cannot_close_old_checkpoint(tmp_path, monkeypatch)
 
     async def generate(*args, **kwargs):
         requests.append((args[3], kwargs.get("history")))
-        return {"text": raw[len(requests) - 1], "call_id": f"handoff-{len(requests)}"}
+        return {"text": raw[min(len(requests) - 1, len(raw) - 1)], "call_id": f"handoff-{len(requests)}"}
 
     monkeypatch.setattr(runner.providers, "generate", generate)
     asyncio.run(runner.stage(record))
@@ -899,7 +900,7 @@ def test_truncated_draft_edit_cannot_close_old_checkpoint(tmp_path, monkeypatch)
     assert result["status"] == "failed"
     assert "草稿未产生新修改" in result["error"]
     assert len(result["tool_steps"]) == 1
-    assert len(requests) == 3
+    assert len(requests) == 4
     assert result["draft_checkpoint"]["revision"] == 1
     assert result.get("checkpoint_handoff") is None
     assert not (runner.work / "invented.py").exists()
@@ -1576,6 +1577,137 @@ def test_interrupted_edit_guard_allows_edit_after_stage_reentry(tmp_path, monkey
     assert state["status"] == "completed", state.get("error")
     assert state["draft_checkpoint"]["revision"] == 2
     assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+
+def _guard_for(draft, trigger_call_id="invalid-call", revision=1):
+    return {
+        "revision": revision,
+        "files_hash": digest(json.dumps(
+            draft.files, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )),
+        "tool_steps": 0,
+        "trigger_call_id": trigger_call_id,
+    }
+
+
+def test_guard_review_clears_guard_when_model_confirms_no_pending_edit(tmp_path, monkeypatch):
+    store = Store(tmp_path / "guard-review.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": _guard_for(draft)})
+    prompts = []
+
+    async def generate(*args, **kwargs):
+        prompts.append(args[3])
+        return {"text": json.dumps({
+            "use_checkpoint": True,
+            "files": {},
+            "summary": "reviewed the invalid call, nothing pending",
+            "guard_review": {"call_id": "invalid-call", "outcome": "no_pending_edit"},
+        }), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert state["interrupted_edit_guard"] is None
+    assert state["draft_checkpoint"]["revision"] == 1
+    assert (runner.work / "service.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert "guard_review" in prompts[0] and "invalid-call" in prompts[0]
+    events = [e for e in store.events(runner.id) if e["type"] == "output.recovery_guard_cleared"]
+    assert events[-1]["data"].get("trigger_call_id") == "invalid-call"
+    assert events[-1]["data"].get("review") == "no_pending_edit"
+
+
+def test_guard_rejection_guides_model_within_same_stage(tmp_path, monkeypatch):
+    store = Store(tmp_path / "guard-review-retry.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": _guard_for(draft)})
+    prompts = []
+    replies = iter([
+        {"use_checkpoint": True, "files": {}, "summary": "saved"},
+        {"use_checkpoint": True, "files": {}, "summary": "saved",
+         "guard_review": {"call_id": "invalid-call", "outcome": "no_pending_edit"}},
+    ])
+
+    async def generate(*args, **kwargs):
+        prompts.append(args[3])
+        return {"text": json.dumps(next(replies)), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "completed", state.get("error")
+    assert state["interrupted_edit_guard"] is None
+    assert len(prompts) == 2
+    assert "草稿变更保护仍在" in prompts[1] and "guard_review" in prompts[1]
+    assert len([e for e in store.events(runner.id) if e["type"] == "output.retry"]) == 1
+
+
+@pytest.mark.parametrize("review", [
+    {"call_id": "another-call", "outcome": "no_pending_edit"},
+    {"call_id": "invalid-call", "outcome": "pending_edit"},
+    {"call_id": "invalid-call"},
+    "invalid-call",
+])
+def test_guard_review_requires_matching_trigger_call_and_outcome(tmp_path, monkeypatch, review):
+    store = Store(tmp_path / "guard-review-invalid.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": _guard_for(draft)})
+    calls = 0
+
+    async def generate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {"text": json.dumps({
+            "use_checkpoint": True, "files": {}, "summary": "saved", "guard_review": review,
+        }), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "failed"
+    assert "草稿未产生新修改" in state["error"]
+    assert state["interrupted_edit_guard"]["revision"] == 1
+    assert calls == 2
+    assert not (runner.work / "service.py").exists()
+
+
+def test_guard_review_cannot_drop_saved_draft_files(tmp_path, monkeypatch):
+    store = Store(tmp_path / "guard-review-drop.sqlite3")
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation")
+    record = runner.new_node(definition)
+    draft = NodeDraft(runner, record, Resources())
+    draft.edit({"files": {"service.py": "VALUE = 1\n"}})
+    store.patch(record["id"], {"interrupted_edit_guard": _guard_for(draft)})
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps({
+            "files": {"other.py": "OTHER = 1\n"},
+            "summary": "replaced",
+            "guard_review": {"call_id": "invalid-call", "outcome": "no_pending_edit"},
+        }), "call_id": "fixture"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    asyncio.run(runner.stage(record))
+    state = store.get(record["id"])["data"]
+    assert state["status"] == "failed"
+    assert "草稿未产生新修改" in state["error"]
+    assert state["interrupted_edit_guard"]["revision"] == 1
+    assert not (runner.work / "service.py").exists()
+    assert not (runner.work / "other.py").exists()
 
 
 def test_node_conversation_survives_question_restart_and_real_debugging(
@@ -2405,3 +2537,36 @@ def test_bounded_feedback_loop_graph_specification():
     g_bad2["feedback_loop"]["target"] = "nonexistent"
     with pytest.raises(DomainError, match="目标节点不存在"):
         validate(g_bad2, "standard")
+
+
+def test_draft_roles_check_through_draft_not_resending_file_text(tmp_path, monkeypatch):
+    """Roles that own a draft run checks through draft.run against that draft;
+    they are not offered the resource-level check that wants full file text."""
+    store = Store(tmp_path / "prompt-scope.sqlite3")
+
+    class ImplementationRunner(FixtureRunner):
+        async def model(self, record, system, prompt):
+            if record["data"]["definition"]["kind"] == "implementation":
+                return await Runner.model(self, record, system, prompt)
+            return await super().model(record, system, prompt)
+
+    captured = []
+
+    async def generate(self, *args, **kwargs):
+        captured.append((args[2], args[3]))
+        return {
+            "text": json.dumps({
+                "status": "needs_input",
+                "decision_request": {"question": "Which label?", "options": ["A"]},
+            }),
+            "call_id": "fixture-1",
+        }
+
+    monkeypatch.setattr(Providers, "generate", generate)
+    runner = build_runner(store, tmp_path, ImplementationRunner)
+    asyncio.run(runner.run_job())
+    assert captured
+    system, prompt = captured[0]
+    assert '"draft":{"action":"run","check":"syntax"' in system
+    assert '"draft":{"action":"run","check":"regression"' in system
+    assert '"check":{"action":"regression","files"' not in prompt

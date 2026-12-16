@@ -2,7 +2,8 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+
+from .files import safe_temporary
 
 
 @contextmanager
@@ -10,7 +11,7 @@ def tracked_temporary(store, run_id, project_id, run_root, prefix):
     record = None
     path = None
     try:
-        with TemporaryDirectory(prefix=prefix, dir=run_root) as temporary:
+        with safe_temporary(prefix=prefix, directory=run_root) as temporary:
             path = Path(temporary).resolve()
             record = store.create(
                 "temporary_directory",

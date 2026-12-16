@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, nextTick, onBeforeUnmount } from "vue";
+import { computed, ref, watch, nextTick, onBeforeUnmount } from "vue";
 import {
   Send,
   Compass,
@@ -9,6 +9,7 @@ import {
   Play,
   Sparkles,
   Paperclip,
+  ChevronDown,
 } from "lucide-vue-next";
 import { renderMarkdown } from "../markdown";
 import { api, post } from "../api";
@@ -20,11 +21,25 @@ const props = withDefaults(
     nodeId?: string;
     conversationId?: string;
     deliveryPlanAvailable?: boolean;
+    autoReanalysis?: AutoReanalysisState;
   }>(),
   { projectId: "", runId: "", nodeId: "", conversationId: "" },
 );
-const emit = defineEmits<{
-  (e: "applied", result: any): void;
+import { matchesNavigatorRecovery, canOpenNavigatorRecovery } from "../navigatorRecovery";
+import type { NavigatorRecoveryCard, NavigatorRecoveryOption, AutoReanalysisState } from "../navigatorRecovery";
+
+const recoveryLabels: Record<NavigatorRecoveryOption, string> = {
+  resume_preview: "\u6253\u5f00\u6062\u590d\u786e\u8ba4",
+  budget_preview: "\u67e5\u770b\u9650\u989d\u8bbe\u7f6e",
+  revision_preview: "\u51c6\u5907\u65b0\u5f00\u53d1\u7248\u672c",
+  versions_review: "\u67e5\u770b\u5386\u53f2\u7248\u672c",
+  reanalysis_preview: "\u91cd\u65b0\u5206\u6790\u5f53\u524d\u72b6\u6001",
+  task_review: "\u6838\u5bf9\u539f\u4efb\u52a1",
+};
+
+const emit = defineEmits<{  (e: "applied", result: any): void;
+  (e: "reanalysis-detail"): void;
+  (e: "recovery-preview", card: NavigatorRecoveryCard, option: NavigatorRecoveryOption): void;
   (e: "proposal", proposal: any): void;
   (e: "open-file", path: string): void;
   (e: "notice", message: string): void;
@@ -41,6 +56,7 @@ const messages = ref<any[]>([]),
   applying = ref(false),
   list = ref<HTMLElement>();
 const continueAnalysis = ref(true);
+const reanalysisOpen = ref(false);
 const attached = ref<any[]>([]),
   uploading = ref(false);
 async function addFiles(files: File[]) {
@@ -203,12 +219,23 @@ watch(
   },
   { immediate: true },
 );
+const reanalysisRun = ref("");
+const recoveryDraftStale = computed(() =>
+  Boolean(reanalysisRun.value && text.value.trim() && reanalysisRun.value !== props.runId));
+function prefillReanalysis(instruction: string, runId: string) {
+  if (!instruction.trim() || runId !== props.runId || text.value.trim() || attached.value.length || busy.value || uploading.value || jobId.value) return false;
+  reanalysisRun.value = runId;
+  text.value = instruction;
+  return true;
+}
+
 async function send(input?: string | Event) {
   const preset = typeof input === "string" ? input : "";
   if (
     busy.value ||
     uploading.value ||
     jobId.value ||
+    (!preset && recoveryDraftStale.value) ||
     (!preset && !text.value.trim() && !attached.value.length)
   )
     return;
@@ -219,6 +246,7 @@ async function send(input?: string | Event) {
   try {
     const job = await post("/assistant/jobs", {
       kind: "chat",
+      ...(!preset && reanalysisRun.value && text.value.trim() ? { max_calls: 1, allow_fallback: false } : {}),
       project_id: props.projectId || null,
       payload: {
         conversation_id: props.conversationId,
@@ -230,6 +258,7 @@ async function send(input?: string | Event) {
     });
     if (!preset) {
       text.value = "";
+      reanalysisRun.value = "";
       attached.value = [];
     }
     jobId.value = job.id;
@@ -241,6 +270,7 @@ async function send(input?: string | Event) {
   }
 }
 defineExpose({
+  prefillReanalysis,
   reviewConfiguration: () => send("请根据当前需求、资料、源码和拓扑，检查所有项目运行设置，说明有效值、建议调整和需要我决定的事项。把能确定的调整汇总成一张项目配置确认卡。"),
   draftDeliveryConfiguration: () => send("请根据已保存的需求、资料和源码，生成启动前的交付配置确认卡。明确是否需要实跑，并拟定入口、正式和短测参数、预算、必交文件与验收规则。若脚本尚待实现，把它和输出契约写进方案。只提配置供我确认。"),
 });
@@ -371,6 +401,25 @@ onBeforeUnmount(() => ++generation);
             }}</span></a
           >
         </div>
+        <section
+          v-if="m.data.role === 'assistant' && matchesNavigatorRecovery(m.data.recovery_card, projectId, runId)"
+          class="assistant-action-card navigator-recovery-card"
+          aria-label="运行恢复建议"
+        >
+          <strong>{{ m.data.recovery_card.blocker }}</strong>
+          <p>{{ m.data.recovery_card.next_step }}</p>
+          <div class="button-row">
+            <template v-for="option in (m.data.recovery_card.options as NavigatorRecoveryOption[])" :key="option">
+              <button
+                v-if="option !== 'reanalysis_preview' && recoveryLabels[option] && canOpenNavigatorRecovery(m.data.recovery_card, projectId, runId, option)"
+                type="button"
+                class="small"
+                :class="{ primary: option === 'resume_preview' }"
+                @click="emit('recovery-preview', m.data.recovery_card, option)"
+              >{{ recoveryLabels[option] }}</button>
+            </template>
+          </div>
+        </section>
         <div
           v-for="action in m.actions"
           :key="action.id"
@@ -424,6 +473,38 @@ onBeforeUnmount(() => ++generation);
       />
       <p v-if="error" class="error-text">{{ error }}</p>
     </div>
+    <section v-if="autoReanalysis" class="assistant-action-card navigator-auto-reanalysis" :class="{ collapsed: !reanalysisOpen }" aria-label="当前运行自动分析">
+      <button
+        type="button"
+        class="reanalysis-head"
+        :aria-expanded="reanalysisOpen"
+        @click="reanalysisOpen = !reanalysisOpen"
+      >
+        <strong>当前运行自动分析</strong>
+        <small v-if="autoReanalysis.status === 'loading'">核对中…</small>
+        <small v-else-if="autoReanalysis.status === 'unavailable'">不可用或已过期</small>
+        <small v-else-if="autoReanalysis.preview.snapshot.state === 'verified_delivery'">已核对参考快照</small>
+        <small v-else>未核实快照，仅按记录分析</small>
+        <ChevronDown :size="14" />
+      </button>
+      <template v-if="reanalysisOpen">
+        <p v-if="autoReanalysis.status === 'loading'">正在核对选中运行的版本和回执。</p>
+        <p v-else-if="autoReanalysis.status === 'unavailable'">当前版本的分析不可用或已过期。没有恢复或重试任务。</p>
+        <template v-else>
+          <p>运行 {{ autoReanalysis.preview.run_id.slice(0, 8) }} · 记录版本 {{ autoReanalysis.preview.run_version }}</p>
+          <p v-if="autoReanalysis.preview.snapshot.state === 'verified_delivery'">已核对可供参考的交付快照，但它不代表当前草稿。</p>
+          <p v-else>未核实可复用快照，只能从已确认的原任务和可核对记录分析。</p>
+          <p v-if="autoReanalysis.preview.receipts">
+            草稿版本 {{ autoReanalysis.preview.receipts.saved_revision ?? '未知' }} ·
+            编辑回执 {{ autoReanalysis.preview.receipts.edit_receipt.state === 'matches_saved_revision' ? '已匹配' : '缺失或未核实' }} ·
+            检查回执 {{ autoReanalysis.preview.receipts.check_receipt.state === 'matches_saved_revision' ? '仅适用于记录版本' : '缺失或未核实' }}
+          </p>
+          <p v-if="autoReanalysis.preview.unknown_effects">有操作结果未知，先核对平台记录，不重放。</p>
+          <p v-else>先对照原任务、草稿和检查回执找出缺口，不猜测旧操作。不会自动执行。</p>
+          <button type="button" class="small" @click="emit('reanalysis-detail')">查看分析详情</button>
+        </template>
+      </template>
+    </section>
     <div class="chat-composer" @dragover.prevent @drop="drop">
       <div v-if="attached.length" class="chat-attachments">
         <span v-for="a in attached" :key="a.id"
@@ -439,6 +520,9 @@ onBeforeUnmount(() => ++generation);
       </div>
       <p v-if="uploading" class="field-hint">正在上传并解析附件…</p>
       <button v-if="deliveryPlanAvailable" class="quiet small" :disabled="busy || uploading || !!jobId" @click="emit('delivery-plan')">生成交付方案</button>
+      <small v-if="recoveryDraftStale" class="field-hint">
+        这条草稿与另一条运行绑定。请切回原运行或清空文字后再发送。
+      </small>
       <small v-if="nodeId">附带当前选中节点的真实上下文</small
       ><textarea
         v-model="text"
@@ -446,6 +530,7 @@ onBeforeUnmount(() => ++generation);
         placeholder="例如：导入 E:\资料，帮我设置参数并设计拓扑…"
         @keydown.ctrl.enter="send"
         @paste="paste"
+        @input="!text.trim() && (reanalysisRun = '')"
       />
       <div>
         <label
@@ -466,7 +551,7 @@ onBeforeUnmount(() => ++generation);
         ><button
           class="primary icon-button"
           :disabled="
-            busy || uploading || !!jobId || (!text.trim() && !attached.length)
+            busy || uploading || !!jobId || recoveryDraftStale || (!text.trim() && !attached.length)
           "
           @click="send"
           aria-label="发送给领航"

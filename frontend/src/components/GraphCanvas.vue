@@ -16,10 +16,12 @@ import {
 import type { Graph, Stage, RecordData } from "../types";
 import { stageNames, statusNames, nodeRunStatus } from "../types";
 import { delegationViews } from "../delegationViews";
+import type { CallProgress } from "../liveCallProgress";
 const props = defineProps<{
   graph: Graph;
   runtime?: RecordData[];
   activity?: Record<string, { type: string; at: string; data: any }>;
+  callProgress?: Map<string, CallProgress[]>;
   readonly?: boolean;
   selected?: string;
   caption?: string;
@@ -44,7 +46,7 @@ const edges = ref<any[]>([]);
 const statuses = computed(() => {
   const result: any = {};
   for (const r of props.runtime || [])
-    if (!r.data.member_of) result[r.data.stage_id] = r.data;
+    if (!r.data.member_of) result[r.data.stage_id] = { ...r.data, runtimeId: r.id };
   return result;
 });
 // Activity events are keyed by node record id; the canvas uses stage ids.
@@ -118,6 +120,7 @@ function refresh() {
         status: nodeRunStatus(statuses.value[n.id]),
         telemetry: statuses.value[n.id]?.telemetry,
         activity: activities.value[n.id],
+        runtimeId: statuses.value[n.id]?.runtimeId,
       },
       draggable: !props.readonly,
       connectable: !props.readonly,
@@ -161,6 +164,7 @@ function refresh() {
         status: item.status,
         telemetry: item.data.telemetry,
         activity: activities.value[stageId],
+        runtimeId: props.runtime?.find(record => record.data === item.data)?.id,
       },
       draggable: false,
       connectable: false,
@@ -245,8 +249,13 @@ function removeEdge() {
             ><span class="node-dot" :class="data.status"></span>
           </div>
           <strong>{{ data.title }}</strong>
+          <small v-if="data.status === 'running' && callProgress?.get(data.runtimeId)?.length" class="stage-activity" aria-label="Model call progress">
+            {{ callProgress.get(data.runtimeId)?.[0]?.retry ? '格式重试 · ' : '' }}{{ callProgress.get(data.runtimeId)?.[0]?.label }}
+            <template v-if="callProgress.get(data.runtimeId)?.[0]?.elapsed !== undefined"> · {{ callProgress.get(data.runtimeId)?.[0]?.elapsed }} {{ '秒' }}</template>
+            <template v-if="(callProgress.get(data.runtimeId)?.length || 0) > 1"> · {{ callProgress.get(data.runtimeId)?.length }} {{ '个调用' }}</template>
+          </small>
           <small
-            v-if="data.activity && ['running', 'needs_input', 'waiting_provider'].includes(data.status)"
+            v-else-if="data.activity && ['running', 'needs_input', 'waiting_provider'].includes(data.status)"
             class="stage-activity"
             >{{ activityLabel(data.activity) }}</small
           >

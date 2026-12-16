@@ -130,7 +130,7 @@ class ToolRuntime:
         status = "cancelled"
         artifact = None
         try:
-            async with runner.tool_lock:
+            async with runner.tool_lock_for(record["id"]):
                 interrupted = (
                     runner.store.get(record["id"])["data"].get("interrupted_tool_step")
                     or {}

@@ -26,12 +26,27 @@ def seconds(start, end=None):
         return None
 
 
+def settled_tokens(protocol, usage):
+    """Return the platform's settlement count, or None for an unknown call.
+
+    Anthropic cache reads/writes are separate counters. Keep them separate from
+    the existing input + output budget, including for historical TeleAI calls
+    that mirror cache reads in prompt_tokens_details.
+    """
+    incoming, outgoing = usage.get("input_tokens"), usage.get("output_tokens")
+    if protocol == "anthropic" and type(incoming) is int and type(outgoing) is int:
+        return incoming + outgoing
+    return usage.get("total_tokens", usage.get("totalTokenCount"))
+
+
 def usage(calls):
     result = {
         "calls": len(calls),
         "input_tokens": 0,
         "output_tokens": 0,
         "cached_input_tokens": 0,
+        "separate_cache_read_tokens": 0,
+        "cache_write_tokens": 0,
         "reasoning_tokens": 0,
         "actual_tokens": 0,
         "reserved_tokens": 0,
@@ -40,7 +55,7 @@ def usage(calls):
     }
     for r in calls:
         d = r["data"]
-        u = d.get("usage", {})
+        u = d.get("usage") or {}
         if d.get("usage_known"):
             result["input_tokens"] += int(
                 u.get(
@@ -55,12 +70,20 @@ def usage(calls):
                 )
                 or 0
             )
-            result["actual_tokens"] += int(
-                u.get("total_tokens", u.get("totalTokenCount", 0)) or 0
-            )
+            total = settled_tokens(d.get("protocol"), u)
+            # Older known calls may lack a protocol or a supplier total.
+            if total is None:
+                total = int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
+            result["actual_tokens"] += int(total)
             input_details = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
             output_details = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
-            result["cached_input_tokens"] += int(input_details.get("cached_tokens", u.get("cachedContentTokenCount", 0)) or 0)
+            cached = int(u.get("cache_read_input_tokens", input_details.get(
+                "cached_tokens", u.get("cachedContentTokenCount", 0)
+            )) or 0)
+            result["cached_input_tokens"] += cached
+            if d.get("protocol") == "anthropic" or "cache_read_input_tokens" in u:
+                result["separate_cache_read_tokens"] += cached
+            result["cache_write_tokens"] += int(u.get("cache_creation_input_tokens") or 0)
             result["reasoning_tokens"] += int(output_details.get("reasoning_tokens", u.get("thoughtsTokenCount", 0)) or 0)
         else:
             result["unknown_calls"] += 1

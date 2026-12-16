@@ -199,6 +199,315 @@ def check_node_conversation(page, store, project_ids, graph, budget):
     expect(conversation.locator("li")).to_have_count(50)
 
 
+def check_model_progress(page, store, project_id, graph, budget):
+    """Drive provider metadata through the actual SSE, canvas, call card and output dialog."""
+    from mas.store import now
+    run = store.create("run", {"status": "running", "budget": budget, "graph": graph}, project_id=project_id)
+    nodes = [store.create("node", {"stage_id": stage["id"], "definition": stage, "status": "running", "attempt": 1},
+             project_id=project_id, parent_id=run["id"]) for stage in graph["nodes"][:2]]
+    calls = [store.create("call", {"node_id": n["id"], "node_attempt": 1, "status": "running",
+             "started_at": now(), "model": "fixture-" + str(i), "provider_id": "fixture",
+             "stream_requested": i == 0, "response_chunks": 0,
+             "output": '{"summary":"MUST_NOT_APPEAR_WHILE_RUNNING"}'},
+             project_id=project_id, parent_id=run["id"]) for i, n in enumerate(nodes)]
+    page.reload()
+    page.get_by_label("\u9009\u62e9\u8fd0\u884c\u8bb0\u5f55").select_option(run["id"])
+    overview = page.locator('.overview-page [data-phase="waiting"]')
+    expect(overview).to_be_visible()
+    page.get_by_title("\u901a\u4fe1\u62d3\u6251", exact=True).click()
+    canvas_nodes = [page.locator(f'.vue-flow__node[data-id="{s["id"]}"]') for s in graph["nodes"][:2]]
+    expect(canvas_nodes[0].get_by_label("Model call progress")).to_contain_text("\u9996\u4e2a")
+    expect(canvas_nodes[1].get_by_label("Model call progress")).to_contain_text("\u975e\u6d41\u5f0f")
+    canvas_nodes[0].click()
+    card = page.locator(".call-item").filter(has_text="fixture-0")
+    expect(card.locator('[data-phase="waiting"]')).to_be_visible()
+    card.get_by_role("button", name="\u53ef\u89c1\u8f93\u51fa", exact=True).click()
+    output = page.locator(".context-modal")
+    expect(output.locator('[data-phase="waiting"]')).to_be_visible()
+    expect(output.get_by_text("MUST_NOT_APPEAR_WHILE_RUNNING")).to_have_count(0)
+    first = now()
+    store.patch(calls[0]["id"], {"response_chunks": 7, "first_response_at": first})
+    store.event(run["id"], "call.delta", {"call_id": calls[0]["id"], "response_chunks": 7, "first_response_at": first}, nodes[0]["id"])
+    expect(output.locator('[data-phase="receiving"]')).to_be_visible()
+    expect(card.locator('[data-phase="receiving"]')).to_be_visible()
+    expect(canvas_nodes[1].get_by_label("Model call progress")).to_contain_text("\u975e\u6d41\u5f0f")
+    store.patch(calls[0]["id"], {"status": "completed", "ended_at": now(), "output": '{"summary":"Fixture validated final summary","files":{"notes.md":"# Note"}}'})
+    store.event(run["id"], "node.session_message", {"call_id": calls[0]["id"], "kind": "response"}, nodes[0]["id"])
+    store.event(run["id"], "call.completed", {"call_id": calls[0]["id"]}, nodes[0]["id"])
+    expect(output.locator('[data-phase="completed"]')).to_be_visible()
+    expect(output.get_by_text("Fixture validated final summary", exact=True)).to_be_visible()
+    expect(output.get_by_text("MUST_NOT_APPEAR_WHILE_RUNNING")).to_have_count(0)
+    # Elapsed-second ticks must not rebuild the parsed output or collapse opened details.
+    details = output.locator(".model-activity details").filter(has_text="文件输出")
+    expect(details).to_have_count(1)
+    details.locator("summary").click()
+    assert details.evaluate("el => el.open") is True
+    output.evaluate("""() => {
+      window.__modalRebuilds = 0;
+      const target = document.querySelector('.context-modal .model-activity');
+      window.__modalObserver = new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of [...record.addedNodes, ...record.removedNodes]) {
+            if (node.nodeType === 1 && node.classList.contains('assistant-markdown')) window.__modalRebuilds += 1;
+          }
+        }
+      });
+      window.__modalObserver.observe(target, {childList: true, subtree: true});
+    }""")
+    page.wait_for_timeout(1300)
+    assert output.evaluate("() => { window.__modalObserver.disconnect(); return window.__modalRebuilds; }") == 0
+    assert details.evaluate("el => el.open") is True
+    store.patch(calls[1]["id"], {"status": "interrupted", "ended_at": now()})
+    for n in nodes:
+        store.patch(n["id"], {"status": "completed"})
+    store.patch(run["id"], {"status": "failed"})
+    page.reload()
+
+
+def check_navigator_recovery(page, url, store, headers):
+    project_name = "Navigator recovery fixture"
+    response = page.request.post(url + "/api/projects", headers=headers,
+                                 data={"name": project_name, "task": "Synthetic read-only fixture", "profile": "patch"})
+    assert response.ok, response.text()
+    project_id = response.json()["id"]
+    graph = store.get(store.get(project_id)["data"]["graph_id"])["data"]["graph"]
+    run = store.create("run", {"status": "failed", "graph": graph, "budget": {"max_calls": 8, "max_tokens": 5000},
+                                "calls_reserved": 2, "tokens_charged": 400},
+                       project_id=project_id)
+    node = store.create("node", {"status": "failed", "stage_id": "chief", "attempt": 1,
+                                 "definition": {"kind": "implementation"}},
+                        project_id=project_id, parent_id=run["id"])
+    from mas.navigator_failures import recovery_card
+    card = recovery_card(store, store.get(project_id), run, [node])
+    assert card["state"] == "ready"
+    store.create("chat", {"role": "assistant", "content": "Fixture failure summary.",
+                          "actions": [], "recovery_card": card}, project_id=project_id)
+    page.reload()
+    page.get_by_role("button", name=project_name, exact=False).click()
+    page.get_by_label("\u9009\u62e9\u8fd0\u884c\u8bb0\u5f55").select_option(run["id"])
+    page.get_by_title("\u901a\u4fe1\u62d3\u6251", exact=True).click()
+    page.locator(".inspector-tabs button").first.click(timeout=6000)
+    panel = page.get_by_label("\u8fd0\u884c\u6062\u590d\u5efa\u8bae", exact=True)
+    pill = panel.get_by_role("button", name="\u6253\u5f00\u6062\u590d\u786e\u8ba4")
+    expect(pill).to_be_visible()
+    expect(page.get_by_text("\u6b63\u5728\u6253\u5f00\u9879\u76ee\uff0c\u8bf7\u7a0d\u5019", exact=True)).to_have_count(0, timeout=8000)
+    effects = []
+    def never_dispatch(route):
+        effects.append(route.request.url)
+        route.abort()
+    page.route("**/control", never_dispatch)
+    page.route("**/budget", never_dispatch)
+    try:
+        with page.expect_response(lambda result: result.url.endswith("/navigator-recovery")
+                                  and result.request.method == "GET") as preview:
+            pill.click()
+        assert preview.value.ok and preview.value.json()["state"] == "ready"
+        restore = page.get_by_role("button", name="\u7ee7\u7eed\u8fd0\u884c", exact=True)
+        expect(restore).to_be_visible()
+        assert effects == []
+        assert store.get(run["id"])["data"]["status"] == "failed"
+        store.patch(run["id"], {"archived_at": "2026-01-01"})
+        with page.expect_response(lambda result: result.url.endswith("/navigator-recovery")
+                                  and result.request.method == "GET") as stale:
+            restore.click()
+        assert stale.value.ok and stale.value.json()["state"] == "archived"
+        expect(restore).to_have_count(0)
+        assert effects == []
+    finally:
+        page.unroute("**/control", never_dispatch)
+        page.unroute("**/budget", never_dispatch)
+
+
+def check_navigator_reanalysis(page, url, store, headers):
+    project_name = "Navigator reanalysis fixture"
+    response = page.request.post(url + "/api/projects", headers=headers,
+                                 data={"name": project_name, "task": "Confirmed synthetic task", "profile": "patch"})
+    assert response.ok, response.text()
+    p = store.get(response.json()["id"])
+    graph = store.get(p["data"]["graph_id"])["data"]["graph"]
+    run = store.create("run", {"status": "failed", "graph": graph, "budget": {"max_calls": None, "max_tokens": None},
+                                "calls_reserved": 2, "tokens_charged": 400},
+                       project_id=p["id"])
+    node = store.create("node", {"status": "failed", "stage_id": "chief", "attempt": 1,
+                                 "definition": {"kind": "implementation"},
+                                 "interrupted_edit_guard": {"revision": 2, "files_hash": "a" * 64}},
+                        project_id=p["id"], parent_id=run["id"])
+    from mas.navigator_failures import recovery_card
+    card = recovery_card(store, p, run, [node])
+    assert card["state"] == "unknown_edit" and "reanalysis_preview" in card["options"]
+    store.create("chat", {"role": "assistant", "content": "Fixture uncertain state.",
+                          "actions": [], "recovery_card": card}, project_id=p["id"])
+    writes, reads = [], []
+    def guard(route):
+        if route.request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+            writes.append(route.request.url)
+            route.abort()
+        else:
+            if "/reanalysis-preview?" in route.request.url and run["id"] in route.request.url:
+                reads.append(route.request.url)
+            route.continue_()
+    page.route("**/api/**", guard)
+    try:
+        before = store.get(run["id"]), store.get(node["id"])
+        with page.expect_response(lambda r: "/reanalysis-preview?" in r.url and run["id"] in r.url
+                                  and r.request.method == "GET") as fetched:
+            page.reload()
+            page.get_by_role("button", name=project_name, exact=False).click()
+            page.get_by_label("\u9009\u62e9\u8fd0\u884c\u8bb0\u5f55").select_option(run["id"])
+        assert fetched.value.ok and fetched.value.json()["execution_allowed"] is False, fetched.value.text()
+        page.get_by_title("\u901a\u4fe1\u62d3\u6251", exact=True).click()
+        page.locator(".inspector-tabs button").first.click()
+        automatic = page.locator(".navigator-auto-reanalysis")
+        expect(automatic.get_by_text("\u672a\u6838\u5b9e\u53ef\u590d\u7528\u5feb\u7167", exact=False)).to_be_visible()
+        expect(page.locator(".navigator-recovery-card").get_by_role("button", name="\u6253\u5f00\u6062\u590d\u786e\u8ba4")).to_have_count(0)
+        assert len(reads) == 1 and writes == []
+        automatic.get_by_role("button", name="\u67e5\u770b\u5206\u6790\u8be6\u60c5", exact=True).click()
+        detail = page.locator(".navigator-reanalysis-preview")
+        expect(detail).to_be_visible()
+        page.get_by_role("button", name="\u586b\u5165\u9886\u822a\u95ee\u9898\uff08\u4e0d\u53d1\u9001\uff09", exact=True).click()
+        expect(detail).to_have_count(0)
+        expect(page.locator(".chat-composer textarea")).to_have_value(fetched.value.json()["prepared_instruction"])
+        assert len(reads) == 1 and writes == [] and (store.get(run["id"]), store.get(node["id"])) == before
+    finally:
+        page.unroute("**/api/**", guard)
+
+
+def check_compact_layout(page, url, store, headers):
+    project_name = "Compact layout fixture"
+    response = page.request.post(url + "/api/projects", headers=headers,
+                                 data={"name": project_name, "task": "Synthetic compact layout fixture",
+                                       "profile": "patch"})
+    assert response.ok, response.text()
+    p = store.get(response.json()["id"])
+    graph = store.get(p["data"]["graph_id"])["data"]["graph"]
+    run = store.create("run", {"status": "failed", "graph": graph,
+                               "budget": {"max_calls": 8, "max_tokens": 5000},
+                               "calls_reserved": 2, "tokens_charged": 400}, project_id=p["id"])
+    node = store.create("node", {"status": "failed", "stage_id": "chief", "attempt": 1,
+                                 "definition": {"kind": "implementation"},
+                                 "interrupted_edit_guard": {"revision": 2, "files_hash": "a" * 64}},
+                        project_id=p["id"], parent_id=run["id"])
+    from mas.navigator_failures import recovery_card
+    card = recovery_card(store, store.get(p["id"]), run, [node])
+    assert card["state"] == "unknown_edit" and "reanalysis_preview" in card["options"]
+    store.create("chat", {"role": "assistant", "content": "Fixture compact layout.",
+                          "actions": [], "recovery_card": card}, project_id=p["id"])
+    viewports = ((1920, 1020), (1440, 800), (1280, 720))
+    try:
+        page.reload()
+        page.get_by_role("button", name=project_name, exact=False).click()
+        page.get_by_label("\u9009\u62e9\u8fd0\u884c\u8bb0\u5f55").select_option(run["id"])
+        expect(page.get_by_text("\u6b63\u5728\u6253\u5f00\u9879\u76ee\uff0c\u8bf7\u7a0d\u5019", exact=True)).to_have_count(0, timeout=8000)
+        for width, height in viewports:
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_timeout(200)
+            metrics = page.evaluate("""() => {
+              const rect = (el) => { const r = el.getBoundingClientRect();
+                return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; };
+              const top = document.querySelector('.project-top');
+              return {
+                width: innerWidth, height: innerHeight,
+                top: top ? rect(top) : null,
+                controls: top ? [...top.querySelectorAll('button, select')].map(rect) : [],
+                topScrollWidth: top ? top.scrollWidth : 0,
+                topClientWidth: top ? top.clientWidth : 0,
+              };
+            }""")
+            assert metrics["top"] and metrics["top"]["top"] >= 0, (width, height, metrics)
+            assert metrics["topScrollWidth"] <= metrics["topClientWidth"] + 1, (width, height, metrics)
+            for control in metrics["controls"]:
+                assert control["top"] >= -0.5 and control["bottom"] <= metrics["height"] + 0.5, (width, height, control)
+                assert control["left"] >= -0.5 and control["right"] <= metrics["width"] + 0.5, (width, height, control)
+        page.set_viewport_size({"width": 1280, "height": 720})
+        page.get_by_title("\u901a\u4fe1\u62d3\u6251", exact=True).click()
+        page.locator(".inspector-tabs button").first.click()
+        expect(page.locator(".navigator-auto-reanalysis")).to_be_visible()
+        expect(page.locator(".navigator-recovery-card")).to_be_visible()
+        for width, height in viewports:
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_timeout(200)
+            metrics = page.evaluate("""() => {
+              const rect = (sel) => { const el = document.querySelector(sel); if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; };
+              const messages = document.querySelector('.chat-messages');
+              const auto = document.querySelector('.navigator-auto-reanalysis');
+              return {
+                width: innerWidth, height: innerHeight,
+                messages: rect('.chat-messages'), composer: rect('.chat-composer'),
+                send: rect('.chat-composer button[aria-label="\u53d1\u9001\u7ed9\u9886\u822a"]'),
+                auto: rect('.navigator-auto-reanalysis'),
+                recoveryButton: rect('.navigator-recovery-card button'),
+                messagesOverflow: messages ? getComputedStyle(messages).overflowY : null,
+                autoOverflow: auto ? getComputedStyle(auto).overflowY : null,
+              };
+            }""")
+            assert metrics["messages"] and metrics["composer"] and metrics["send"], (width, height, metrics)
+            assert metrics["messagesOverflow"] in ("auto", "scroll"), (width, height, metrics)
+            assert metrics["messages"]["bottom"] <= metrics["composer"]["top"] + 0.5, (width, height, metrics)
+            assert metrics["composer"]["top"] >= 0 and metrics["composer"]["bottom"] <= metrics["height"] + 0.5, (width, height, metrics)
+            assert metrics["send"]["top"] >= 0 and metrics["send"]["bottom"] <= metrics["height"] + 0.5, (width, height, metrics)
+            if metrics["auto"]:
+                assert metrics["autoOverflow"] in ("auto", "scroll"), (width, height, metrics)
+                assert metrics["auto"]["bottom"] <= metrics["composer"]["top"] + 0.5, (width, height, metrics)
+            assert metrics["recoveryButton"], (width, height, metrics)
+    finally:
+        page.set_viewport_size({"width": 1440, "height": 950})
+
+
+def check_navigator_new_run(page, url, store, headers):
+    project_name = "Navigator exhausted budget fixture"
+    response = page.request.post(url + "/api/projects", headers=headers,
+                                 data={"name": project_name, "task": "Synthetic original task requirement",
+                                       "profile": "patch"})
+    assert response.ok, response.text()
+    project_id = response.json()["id"]
+    store.patch(project_id, {"current_version": "fixture", "status": "ready"})
+    p = store.get(project_id)
+    graph = store.get(p["data"]["graph_id"])["data"]["graph"]
+    run = store.create("run", {"status": "failed", "graph": graph,
+                               "budget": {"max_calls": 2, "max_tokens": 5000},
+                               "calls_reserved": 2, "tokens_charged": 5000}, project_id=project_id)
+    node = store.create("node", {"status": "failed", "stage_id": "chief", "attempt": 1,
+                                 "definition": {"kind": "implementation"}},
+                        project_id=project_id, parent_id=run["id"])
+    from mas.navigator_failures import recovery_card
+    card = recovery_card(store, store.get(project_id), run, [node])
+    assert card["state"] == "budget" and "revision_preview" in card["options"]
+    store.create("chat", {"role": "assistant", "content": "Fixture exhausted budget.",
+                          "actions": [], "recovery_card": card}, project_id=project_id)
+    page.reload()
+    page.get_by_role("button", name=project_name, exact=False).click()
+    page.get_by_label("\u9009\u62e9\u8fd0\u884c\u8bb0\u5f55").select_option(run["id"])
+    page.get_by_title("\u901a\u4fe1\u62d3\u6251", exact=True).click()
+    page.locator(".inspector-tabs button").first.click()
+    trigger = page.locator(".navigator-recovery-card").get_by_role(
+        "button", name="\u51c6\u5907\u65b0\u5f00\u53d1\u7248\u672c", exact=True)
+    expect(trigger).to_be_visible()
+    trigger.click()
+    modal = page.locator(".modal")
+    expect(modal).to_be_visible()
+    expect(modal.locator("textarea").first).to_have_value("Synthetic original task requirement")
+    expect(modal.get_by_text("\u4e0d\u4f1a\u81ea\u52a8\u542f\u52a8", exact=False)).to_be_visible()
+    confirm = modal.get_by_role("button", name="\u51c6\u5907\u65b0\u8fd0\u884c\u8349\u7a3f", exact=True)
+    expect(confirm).to_be_enabled()
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/revise")) as saved:
+        confirm.click()
+    assert saved.value.ok, saved.value.text()
+    body = saved.value.request.post_data_json
+    assert body["keep_task"] is True
+    assert body["patch"]["task"] == "Synthetic original task requirement"
+    project_budget = p["data"]["budget"]
+    assert body["patch"]["budget"] == {
+        "max_calls": project_budget["max_calls"],
+        "max_tokens": project_budget["max_tokens"],
+    }
+    assert body["patch"]["budget"]["max_calls"] > 0 and body["patch"]["budget"]["max_tokens"] > 0
+    assert body["feedback"]
+    expect(modal).to_have_count(0, timeout=8000)
+    assert store.get(run["id"])["data"]["status"] == "failed"
+
+
 def run_browser(url, storage):
     from mas.store import Store
 
@@ -905,10 +1214,15 @@ def run_browser(url, storage):
         assert len(store.get(runs[0])["data"]["confirmed_decisions"]) == 1
         assert store.get(runs[0])["data"]["status"] == "queued"
         check_node_conversation(page, store, ids, graph, data["budget"])
+        check_model_progress(page, store, ids[0], graph, data["budget"])
         from feedback_loops_browser import check_feedback_loops
         check_feedback_loops(page, url, store, headers)
         from file_scopes_browser import check_file_scopes
         check_file_scopes(page, url, headers)
+        check_navigator_recovery(page, url, store, headers)
+        check_navigator_reanalysis(page, url, store, headers)
+        check_navigator_new_run(page, url, store, headers)
+        check_compact_layout(page, url, store, headers)
         assert not errors, errors
         browser.close()
 

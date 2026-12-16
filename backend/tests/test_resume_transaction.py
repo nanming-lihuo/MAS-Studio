@@ -209,6 +209,70 @@ def test_concurrent_resume_only_commits_one_queue_transition(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize(
+    'budget,usage',
+    [
+        ({'max_calls': 2, 'max_tokens': 5000}, {'calls_reserved': 2, 'tokens_charged': 100}),
+        ({'max_calls': 2, 'max_tokens': 5000}, {'calls_reserved': 1, 'tokens_charged': 5000}),
+        ({'max_calls': 2, 'max_tokens': None}, {'calls_reserved': 2, 'tokens_charged': 9000}),
+        ({'max_calls': None, 'max_tokens': 5000}, {'calls_reserved': 0, 'tokens_charged': 5000}),
+    ],
+)
+def test_resume_refuses_exhausted_finite_allowance_without_writes(tmp_path, budget, usage):
+    store = Store(tmp_path / 'exhausted.sqlite3')
+    run, node = stopped(store)
+    run = store.patch(run['id'], {'status': 'budget_exhausted', 'budget': budget, **usage})
+    with pytest.raises(DomainError, match='预算已无余量'):
+        resume_run(store, run, {}, '', [])
+    assert store.get(run['id']) == run
+    assert store.get(node['id'])['data']['status'] == 'interrupted'
+    assert store.events(run['id']) == []
+
+
+@pytest.mark.parametrize(
+    'budget,usage',
+    [
+        ({'max_calls': None, 'max_tokens': None}, {'calls_reserved': 500, 'tokens_charged': 900000}),
+        ({'max_calls': 3, 'max_tokens': 5000}, {'calls_reserved': 2, 'tokens_charged': 4999}),
+        (None, {'calls_reserved': 5, 'tokens_charged': 99999}),
+    ],
+)
+def test_resume_allows_runs_with_remaining_or_unlimited_allowance(tmp_path, budget, usage):
+    store = Store(tmp_path / 'remaining.sqlite3')
+    run, node = stopped(store)
+    updates = {'status': 'failed', **usage}
+    if budget is not None:
+        updates['budget'] = budget
+    run = store.patch(run['id'], updates)
+    assert resume_run(store, run, {}, '', [])['data']['status'] == 'queued'
+
+
+def test_resume_route_requires_budget_amendment_when_allowance_used(client, monkeypatch):
+    monkeypatch.setattr(module, 'startup_worker', lambda: None)
+    project = client.post('/api/projects', json={
+        'name': 'exhausted allowance', 'task': 'report', 'provider_id': 'fixture',
+    }).json()
+    run = module.store.create('run', {
+        'status': 'budget_exhausted',
+        'budget': {'max_calls': 2, 'max_tokens': 5000, 'max_rounds': 2},
+        'calls_reserved': 2,
+        'tokens_charged': 5000,
+    }, project_id=project['id'])
+    node = module.store.create('node', {'status': 'budget_exhausted'}, parent_id=run['id'])
+    blocked = client.post(f'/api/runs/{run["id"]}/control', json={'action': 'resume'})
+    assert blocked.status_code == 409
+    assert '预算已无余量' in blocked.text
+    assert module.store.get(run['id']) == run
+    assert module.store.get(node['id'])['data']['status'] == 'budget_exhausted'
+    assert module.store.events(run['id']) == []
+    amended = client.post(f'/api/runs/{run["id"]}/budget', json={
+        'confirm': True, 'max_calls': 4, 'max_tokens': 10000, 'resume': True,
+    })
+    amended.raise_for_status()
+    assert amended.json()['data']['status'] == 'queued'
+    assert module.store.get(node['id'])['data']['status'] == 'pending'
+
+
 def test_resume_route_rolls_back_injected_queue_write_and_can_retry(client, monkeypatch):
     monkeypatch.setattr(module, 'startup_worker', lambda: None)
     project = client.post('/api/projects', json={'name': 'atomic resume', 'task': 'report', 'provider_id': 'fixture'}).json()

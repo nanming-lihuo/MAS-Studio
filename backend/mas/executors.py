@@ -524,7 +524,10 @@ async def execute(
                 report_errors += 1
                 log += f"\n无法解析本次测试报告 {p.name}"
     if integrity_changes:
-        log += "\n验收期间工作区内容发生变化：" + "、".join(integrity_changes[:30])
+        log += (
+            "\n验收期间工作区内容发生变化：" + "、".join(integrity_changes[:30])
+            + "。测试或脚本产生的中间文件请写入 scratch/ 目录，不要改写候选或交付文件。"
+        )
     return {
         "passed": bool(codes)
         and all(c == 0 for c in codes)

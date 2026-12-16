@@ -10,9 +10,9 @@ from contextvars import ContextVar
 from urllib.parse import urlparse
 
 import aiohttp
-from .config import DomainError
+from .config import CallTokenBudgetExceeded, DomainError
 from .security import protect, reveal, redact
-from .store import now
+from .store import budget_loop, now
 from .model_options import validate_effort, request_parameters
 from .generation_guard import repeated_closing_tail
 
@@ -78,6 +78,104 @@ def supported_models_for_protocol(protocol, base_url, models):
         available = {name.casefold() for name in models}
         return [name for name in supported if name.casefold() in available]
     return models
+
+
+def anthropic_auto_output(provider, window, estimated_input):
+    """Messages requires a positive max_tokens even in automatic mode.
+
+    TeleAI's recommended output allocations are model-specific, not hard limits:
+    https://www.teleai.com.cn/doc/FD63Q0sSZRzcyCPAYA4Y/7CiYfvFWBGOlRC9M3eti
+    For other gateways use the existing 32K automatic reservation policy.
+    """
+    target = 32768
+    if urlparse(provider["base_url"]).hostname == "api-maas.teleai.com.cn":
+        target = {
+            "xing4.1-preview": 128000,
+            "xing4.0-29b-a4b": 64000,
+            "telechat3-438b-a24b": 64000,
+        }.get(provider["model"].casefold(), target)
+    available = window - estimated_input - 256
+    if available < 512:
+        raise DomainError("上下文不足以预留自动输出，未发送请求；请压缩输入或增大上下文窗口", 409)
+    return min(target, available)
+
+
+def native_response_format(contract, provider, endpoint):
+    """Use native structured output only for a verified route and contract."""
+    chat = (provider.get("protocol") == "chat"
+            and provider.get("model") in {"Xing4.1-Preview", "TeleChat3-438B-A24B"}
+            and endpoint == "https://api-maas.teleai.com.cn/v1/chat/completions")
+    responses = (provider.get("protocol") == "responses"
+                 and provider.get("model") == "gpt-6.2-sol"
+                 and endpoint == "https://api.sharesai.xyz/v1/responses")
+    if contract not in {"expert_summary", "node_json_object"} or not (chat or responses):
+        return None
+    if contract == "node_json_object":
+        return {"type": "json_object"}
+    schema = {
+        "name": "expert_summary", "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "todos": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"],
+                            },
+                        },
+                        "required": ["content", "status"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["summary", "todos"],
+            "additionalProperties": False,
+        },
+    }
+    if responses:
+        return {"type": "json_schema", **schema}
+    return {"type": "json_schema", "json_schema": schema}
+
+
+def check_native_response(contract, text):
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate keys")
+        return value
+    def invalid_constant(_):
+        raise ValueError("invalid JSON constant")
+
+    try:
+        value = json.loads(text, object_pairs_hook=unique, parse_constant=invalid_constant)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise ModelOutputError("Native schema response is not a JSON object") from error
+    if not isinstance(value, dict):
+        raise ModelOutputError("Native schema response is not a JSON object")
+    if contract == "node_json_object":
+        return
+    summary = value.get("summary")
+    todos = value.get("todos")
+    if (not isinstance(value, dict) or set(value) - {"summary", "todos"}
+            or not isinstance(summary, str) or not summary.strip() or len(summary) > 2000
+            or (todos is not None and (
+                not isinstance(todos, list) or len(todos) > 50
+                or any(
+                    not isinstance(item, dict)
+                    or set(item) != {"content", "status"}
+                    or not isinstance(item["content"], str)
+                    or item["status"] not in {"pending", "in_progress", "completed"}
+                    for item in todos
+                )
+            ))):
+        raise ModelOutputError("Native schema response does not match expert_summary")
 
 
 class Providers:
@@ -281,6 +379,7 @@ class Providers:
         *,
         history=None,
         allow_fallback=True,
+        structured_contract=None,
     ):
         """Generate with optional normalized turns preceding the current user prompt."""
         visited = set()
@@ -297,9 +396,44 @@ class Providers:
                 p["model"] = model or p.get("model", "")
                 if not p["model"]:
                     raise ProviderFailure("请先选择模型", 422)
+                endpoint = self.endpoint(p)
+                teleai = (
+                    p["model"] in {"Xing4.1-Preview", "TeleChat3-438B-A24B"}
+                    and (p["protocol"], endpoint) in {
+                        ("anthropic", "https://api-maas.teleai.com.cn/v1/messages"),
+                        ("chat", "https://api-maas.teleai.com.cn/v1/chat/completions"),
+                    }
+                )
+                contract = structured_contract
+                if teleai and contract in {"expert_summary", "node_json_object"}:
+                    pure_text = (
+                        isinstance(system, str) and isinstance(prompt, str) and not image_context.get()
+                        and all(isinstance(turn, dict) and isinstance(turn.get("content"), str)
+                                and not turn.get("images") for turn in (history or []))
+                    )
+                    automatic = max_output is None or (
+                        type(max_output) is int and max_output == 0
+                    )
+                    capped = type(max_output) is int and max_output > 0
+                    if (pure_text and (capped or automatic)
+                            and p["reasoning_effort"] in {"auto", "low", "medium", "high"}):
+                        # Chat has no equivalent for explicit Anthropic effort budgets.
+                        # Use provider default only on this text route, and preserve
+                        # what was requested in the call audit. Automatic output keeps
+                        # the native JSON contract by sizing a concrete cap in _call.
+                        p["_requested_reasoning_effort"] = p["reasoning_effort"]
+                        p["reasoning_effort"] = "auto"
+                        p["protocol"] = "chat"
+                        if automatic:
+                            p["_automatic_output"] = True
+                    else:
+                        contract = None
+                native_format = native_response_format(contract, p, self.endpoint(p))
+                if native_format:
+                    p["_native_response_format"] = native_format
                 for attempt in range(2):
                     try:
-                        return await self._call(
+                        response = await self._call(
                             provider_id,
                             p,
                             system,
@@ -310,7 +444,14 @@ class Providers:
                             max_output,
                             history=history,
                         )
+                        if native_format and structured_contract == "expert_summary":
+                            check_native_response(structured_contract, response.get("text"))
+                        # Action replies use the existing parser and guard, including
+                        # recording noncompliant replies before the bounded correction.
+                        return response
                     except ProviderFailure as e:
+                        if native_format:
+                            raise
                         if isinstance(e, ProviderOutcomeUnknown):
                             raise
                         last_error = e
@@ -377,29 +518,55 @@ class Providers:
             {"role": "user", "content": prompt, "images": image_context.get() or []},
         ]
         images = [image for turn in turns for image in turn.get("images", [])]
-        node_attempt = (
-            self.store.get(node_id, "node")["data"].get("attempt", 0)
-            if node_id
-            else None
-        )
+        node = self.store.get(node_id, "node")["data"] if node_id else {}
+        node_attempt = node.get("attempt", 0) if node_id else None
         key = reveal(p["secret"])
         protocol = p["protocol"]
         stream = p.get("stream", True)
         parameters = request_parameters(
             protocol, p["model"], p.get("reasoning_effort", "auto")
         )
-        if (protocol == "anthropic" and parameters.get("thinking", {}).get("budget_tokens", 0)
-                > (max_output or 8192)):
-            raise DomainError("Anthropic 思考预算须不大于本次输出 Token 上限")
         # UTF-8 bytes bound ordinary byte-level tokenization more conservatively than chars/3,
         # especially for Chinese requirements. Actual supplier usage replaces the reservation.
-        reservation = (
-            (max_output or 32768)
-            + len(system.encode("utf-8"))
+        input_reservation = (
+            len(system.encode("utf-8"))
             + sum(len(turn["content"].encode("utf-8")) for turn in turns)
             + 128
             + 16000 * len(images)
         )
+        requested_output = max_output
+        if not max_output and (protocol == "anthropic" or p.get("_automatic_output")):
+            from .compaction import request_tokens
+
+            run = self.store.get(run_id)["data"] if run_id else {}
+            binding = run.get("runtime_model_override") or node.get("definition") or {}
+            window = (binding.get("context_input_tokens") or run.get("context_input_tokens")
+                      or p.get("context_input_tokens") or 16000)
+            if binding.get("provider_id") not in (None, id) and p.get("context_input_tokens"):
+                window = min(window, p["context_input_tokens"])
+            max_output = anthropic_auto_output(
+                p, window, request_tokens(system, history, prompt, turns[-1]["images"])
+            )
+            # Size the request first. reserve_call rechecks all limits atomically
+            # if another node has reserved tokens in the meantime.
+            remaining = run.get("budget", {}).get("max_tokens")
+            if remaining is not None:
+                max_output = min(max_output, remaining - run.get("tokens_charged", 0) - input_reservation)
+            if node_id and run_id and run.get("graph", {}).get("loops"):
+                with self.store.connect() as db:
+                    loop = budget_loop(db, run, run_id, node_id)
+                if loop and loop.get("max_tokens") is not None:
+                    charged = run.get("loop_tokens", {}).get(loop["id"], 0)
+                    loop_remaining = loop["max_tokens"] - charged - input_reservation
+                    if loop_remaining < 512:
+                        from .loops import LoopBudgetExceeded
+                        raise LoopBudgetExceeded("循环 " + loop["id"] + " 的 token 预算不足以预留本次自动输出")
+                    max_output = min(max_output, loop_remaining)
+            if max_output < 512:
+                raise CallTokenBudgetExceeded("剩余 token 预算不足以预留本次输入及自动输出")
+        if protocol == "anthropic" and parameters.get("thinking", {}).get("budget_tokens", 0) > max_output:
+            raise DomainError("Anthropic 思考预算须不大于本次输出 Token 上限")
+        reservation = input_reservation + (max_output or 32768)
         if run_id:
             self.store.reserve_call(run_id, reservation, node_id=node_id)
         secrets = self.secrets()
@@ -436,6 +603,10 @@ class Providers:
                 "protocol": protocol,
                 "messages": messages,
                 "status": "running",
+                "stream_requested": stream,
+                **({"native_output_mode": p["_native_response_format"]["type"]}
+                   if p.get("_native_response_format") else {}),
+                "response_chunks": 0,
                 "output": "",
                 "usage": {},
                 "usage_known": False,
@@ -444,8 +615,12 @@ class Providers:
                 "node_id": node_id,
                 "node_attempt": node_attempt,
                 "reasoning_effort": p.get("reasoning_effort", "auto"),
+                **({"reasoning_effort_requested": p["_requested_reasoning_effort"],
+                    "reasoning_effort_effective": "provider_default"}
+                   if "_requested_reasoning_effort" in p else {}),
                 "request_parameters": parameters,
                 "output_token_limit": max_output,
+                "requested_output_token_limit": requested_output,
                 "image_attachments": [
                     {"id": redact(i["id"], secrets), "mime": redact(i["mime"], secrets)}
                     for i in images
@@ -461,11 +636,17 @@ class Providers:
         finished = False
         anthropic_stop_reason = None
         last_flush = 0
+        response_chunks = 0
+        reported_chunks = 0
+        response_streaming = False
+        first_response_at = None
         if run_id:
             self.store.event(
                 run_id,
                 "call.started",
-                {"call_id": call_id, "provider_id": id, "model": p["model"]},
+                {"call_id": call_id, "provider_id": id, "model": p["model"],
+                 "output_token_limit": max_output, "requested_output_token_limit": requested_output,
+                 "reservation_tokens": reservation},
                 node_id,
             )
         if protocol == "responses":
@@ -521,7 +702,7 @@ class Providers:
                     )}
                     for turn in turns
                 ],
-                "max_tokens": max_output or 8192,
+                "max_tokens": max_output,
                 "stream": stream,
             }
         elif protocol == "gemini":
@@ -541,6 +722,7 @@ class Providers:
                 "generationConfig": {"maxOutputTokens": max_output} if max_output else {},
             }
             stream = True
+            self.store.patch(call_id, {"stream_requested": True})
         else:
             body = {
                 "model": p["model"],
@@ -578,6 +760,14 @@ class Providers:
             body["generationConfig"].update(parameters)
         else:
             body.update(parameters)
+        if native_format := p.get("_native_response_format"):
+            if protocol == "responses":
+                body["text"] = {"format": native_format}
+            else:
+                body["response_format"] = native_format
+                if max_output:
+                    body.pop("max_tokens", None)
+                    body["max_completion_tokens"] = max_output
         headers = (
             {"x-goog-api-key": key}
             if protocol == "gemini"
@@ -587,21 +777,20 @@ class Providers:
         )
 
         def flush(force=False):
-            nonlocal last_flush
-            if force or time.monotonic() - last_flush > 0.4:
-                clean = redact(text, self.secrets())
-                self.store.patch(call_id, {"output": clean, "characters": len(text)})
+            nonlocal last_flush, reported_chunks
+            changed = response_chunks != reported_chunks
+            if force:
+                # Keep the existing completed-call audit record, not a live raw preview.
+                self.store.patch(call_id, {"output": redact(text, self.secrets()),
+                                           "characters": len(text)})
+            if changed and (force or time.monotonic() - last_flush > 0.4):
+                self.store.patch(call_id, {"response_chunks": response_chunks, "first_response_at": first_response_at})
                 if run_id:
-                    self.store.event(
-                        run_id,
-                        "call.delta",
-                        {
-                            "call_id": call_id,
-                            "characters": len(text),
-                            "preview": clean[-400:],
-                        },
-                        node_id,
-                    )
+                    self.store.event(run_id, "call.delta", {
+                        "call_id": call_id, "response_chunks": response_chunks,
+                        "first_response_at": first_response_at,
+                    }, node_id)
+                reported_chunks = response_chunks
                 last_flush = time.monotonic()
 
         def limit_message():
@@ -619,7 +808,14 @@ class Providers:
             return f"模型报告达到输出上限（请求上限 {max_output:,} Token）"
 
         def consume(value):
-            nonlocal text, usage, finished, anthropic_stop_reason
+            nonlocal text, usage, finished, anthropic_stop_reason, response_chunks, first_response_at
+            # Count received response frames only; they may contain metadata rather than text.
+            if isinstance(value, dict) and first_response_at is None:
+                first_response_at = now()
+                if not response_streaming:
+                    self.store.patch(call_id, {"first_response_at": first_response_at})
+            if response_streaming and isinstance(value, dict):
+                response_chunks += 1
             if protocol == "responses":
                 kind = value.get("type", "")
                 response = value.get("response") or value
@@ -761,7 +957,13 @@ class Providers:
                         if response.status < 500:
                             failure.unbilled = True
                         raise failure
-                    if "text/event-stream" in response.headers.get("Content-Type", ""):
+                    response_streaming = "text/event-stream" in response.headers.get("Content-Type", "")
+                    if response_streaming != stream:
+                        self.store.patch(call_id, {"stream_requested": response_streaming})
+                        if run_id:
+                            self.store.event(run_id, "call.delta", {"call_id": call_id,
+                                             "response_chunks": response_chunks}, node_id)
+                    if response_streaming:
                         event = []
                         event_name = ""
                         async for raw in response.content:
@@ -793,10 +995,8 @@ class Providers:
             if not text.strip():
                 raise ProviderFailure("模型未返回可见正文", 502)
             flush(True)
-            actual = usage.get("total_tokens", usage.get("totalTokenCount"))
-            if protocol == "anthropic" and (type(usage.get("input_tokens")) is int
-                                            and type(usage.get("output_tokens")) is int):
-                actual = usage["input_tokens"] + usage["output_tokens"]
+            from .telemetry import settled_tokens
+            actual = settled_tokens(protocol, usage)
             self.store.patch(
                 call_id,
                 {
@@ -819,8 +1019,10 @@ class Providers:
                     "call.completed",
                     {
                         "call_id": call_id,
+                        "protocol": protocol,
                         "usage": usage,
                         "usage_known": actual is not None,
+                        "reservation_tokens": reservation,
                     },
                     node_id,
                 )
@@ -911,6 +1113,8 @@ class Providers:
                     {
                         "call_id": call_id,
                         "error": message,
+                        "reservation_tokens": reservation,
+                        "usage_known": unbilled,
                         "status": (
                             "interrupted"
                             if isinstance(e, asyncio.CancelledError)

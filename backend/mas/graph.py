@@ -456,6 +456,9 @@ def signature(project, graph):
         )
     }
     fields["graph"] = semantic(graph)
+    for flag in ("require_delegation", "require_code_tests"):
+        if project.get(flag):
+            fields[flag] = True
     if project.get("context_input_tokens") is not None:
         fields["context_input_tokens"] = project["context_input_tokens"]
     if project.get("delivery_mode") in {"required", "code"}:

@@ -389,4 +389,4 @@ def write_report_index(store, project):
                     lines.append(
                         f"- [{n['definition']['title']} · 第{n.get('round',1)}轮 · {attempt}](../{path}) · {n.get('status','unknown')}"
                     )
-    (folder / "index.md").write_text("\n\n".join(lines) + "\n", encoding="utf-8")
+    (folder / "index.md").write_bytes(("\n\n".join(lines) + "\n").encode("utf-8"))

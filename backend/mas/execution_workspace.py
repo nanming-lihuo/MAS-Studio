@@ -2,8 +2,8 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
+from .files import safe_temporary
 from .store import uid
 
 
@@ -14,5 +14,5 @@ def execution_workspace(run_root, preserve=False):
         root.mkdir(parents=True, exist_ok=False)
         yield root
     else:
-        with TemporaryDirectory(prefix=".delivery-", dir=run_root) as temporary:
-            yield Path(temporary)
+        with safe_temporary(prefix=".delivery-", directory=run_root) as temporary:
+            yield temporary

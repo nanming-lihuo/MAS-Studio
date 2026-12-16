@@ -14,6 +14,7 @@ from mas.files import (
     file_bytes,
     materialize_workspace,
     snapshot,
+    virtualize_workspace,
     workspace_hash,
 )
 from mas.git_objects import MARKER, OBJECT_STORE, manifest
@@ -121,3 +122,34 @@ def test_archive_only_releases_exact_delivery_checkout(tmp_path):
     assert file_bytes(checkout, "product.py") == b"value = 1\r\n"
     with zipfile.ZipFile(io.BytesIO(export_project(tmp_path))) as archive:
         assert archive.read("versions/delivery/product.py") == b"value = 1\r\n"
+
+
+def test_cleanup_guard_failure_does_not_abort_workspace_freeze(tmp_path, monkeypatch):
+    repository = tmp_path / OBJECT_STORE
+    checkout = tmp_path / "run" / "workspace"
+    checkout.mkdir(parents=True)
+    (checkout / "product.py").write_text("value = 1\n", encoding="utf-8")
+
+    def refuse(path, *args, **kwargs):
+        raise SystemExit(1)
+
+    monkeypatch.setattr("mas.files.shutil.rmtree", refuse)
+    assert virtualize_workspace(checkout, repository)
+    assert (checkout / MARKER).is_file()
+    assert not (checkout / "product.py").exists()
+    assert file_bytes(checkout, "product.py") == b"value = 1\r\n"
+
+
+def test_safe_temporary_cleanup_tolerates_delete_guard(tmp_path, monkeypatch):
+    from mas.files import safe_temporary
+
+    def refuse(path, *args, **kwargs):
+        raise SystemExit(1)
+
+    monkeypatch.setattr("mas.files.shutil.rmtree", refuse)
+    with safe_temporary(prefix=".delivery-", directory=tmp_path) as folder:
+        (folder / "output.txt").write_text("kept", encoding="utf-8")
+        created = folder
+    # Cleanup is best-effort: a guard may leave the folder behind, but it must
+    # never escape as SystemExit and terminate the worker process.
+    assert created.exists() and (created / "output.txt").read_text(encoding="utf-8") == "kept"

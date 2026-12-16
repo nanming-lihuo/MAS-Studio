@@ -18,7 +18,7 @@ from mas import delivery, executors
 from mas.budgets import amend
 from mas.node_draft import NodeDraft
 from mas.resources import Resources
-from mas.providers import ProviderFailure
+from mas.providers import ModelOutputError, ProviderFailure
 
 
 @pytest.fixture
@@ -217,6 +217,25 @@ def test_secrets_and_snapshot_hash(tmp_path):
     write_batch(tmp_path, {"service.py": "answer=2"})
     assert workspace_hash(tmp_path) != old
     assert digest(b"abc") == digest("abc")
+
+
+def test_oversized_text_file_cannot_diverge_from_candidate_snapshot(tmp_path):
+    from mas import git_objects
+    from mas.files import snapshot
+
+    project = tmp_path / "project"
+    workspace = project / "workspace"
+    heavy = "汉" * 170_000
+    assert len(heavy) <= 500_000 < len(heavy.encode("utf-8"))
+    with pytest.raises(DomainError, match="500KB"):
+        write_batch(workspace, {"report.md": heavy})
+    assert not (workspace / "report.md").exists()
+
+    write_batch(workspace, {"report.md": "汉" * 100_000 + "\n"})
+    repository = project / ".mas-git-objects"
+    git_objects.initialize(repository)
+    byte_hash, _entries = snapshot(workspace, project / "snapshot", repository)
+    assert workspace_hash(workspace) == byte_hash
 
 
 def test_material_provenance():
@@ -3306,8 +3325,294 @@ def test_on_demand_chief_may_add_tests_but_not_overwrite(store, tmp_path):
         assert "实现者不得修改测试" in str(raised.value)
         with pytest.raises(DomainError) as raised:
             runner.validate_implementation_files(
-                definition, {"docs/plan.md": "text\n"}
+                definition, {"docs/architecture.md": "text\n"}
             )
-        assert "不得修改测试或阶段文档" in str(raised.value)
+        assert "实现者不得修改阶段文档" in str(raised.value)
+        runner.validate_implementation_files(
+            definition, {"docs/report.md": "结果报告\n"}
+        )
 
     asyncio.run(exercise())
+
+
+def test_implementation_documents_boundaries(store, tmp_path):
+    """Implementation owns only new/own delivery docs; stage docs stay protected."""
+    runner = build_runner(store, tmp_path)
+    definition = next(
+        n for n in runner.data()["graph"]["nodes"] if n["kind"] == "implementation"
+    )
+    record = runner.new_node(definition)
+
+    # Upstream stage documents stay protected even before they exist on disk.
+    with pytest.raises(DomainError, match="阶段文档"):
+        runner.validate_implementation_files(definition, {"docs/architecture.md": "# fake\n"})
+    with pytest.raises(DomainError, match="阶段文档"):
+        runner.validate_implementation_files(definition, {"docs/test-cases.md": "# fake\n"})
+
+    # A new, undeclared delivery document is allowed.
+    runner.validate_implementation_files(definition, {"docs/report.md": "# 结果\n"})
+
+    # A foreign document already on disk cannot be overwritten.
+    (runner.work / "docs").mkdir(exist_ok=True)
+    (runner.work / "docs" / "notes.md").write_bytes(b"existing notes\n")
+    with pytest.raises(DomainError, match="阶段文档"):
+        runner.validate_implementation_files(definition, {"docs/notes.md": "# overwrite\n"})
+
+    # The same implementation lineage may keep editing the delivery doc it published.
+    store.patch(
+        record["id"],
+        {"file_changes": [{"path": "docs/report.md", "status": "added"}]},
+    )
+    (runner.work / "docs" / "report.md").write_bytes(b"# old\n")
+    runner.validate_implementation_files(definition, {"docs/report.md": "# new\n"})
+
+    # A rework round may keep editing the delivery doc its predecessor published.
+    rework = {**definition, "id": "fix_1", "rework_of": record["id"]}
+    runner.new_node(rework)
+    runner.validate_implementation_files(rework, {"docs/report.md": "# fixed\n"})
+
+    # A report node in the graph claims docs/report.md as its stage document.
+    graph = runner.data()["graph"]
+    runner.update(graph={**graph, "nodes": [*graph["nodes"], {
+        "id": "report", "kind": "report", "title": "报告", "role": "写报告",
+        "agent_id": "writer", "depends_on": [], "owned_files": [],
+    }]})
+    with pytest.raises(DomainError, match="阶段文档"):
+        runner.validate_implementation_files(definition, {"docs/report.md": "# new\n"})
+
+
+def test_platform_writes_canonical_lf_bytes(tmp_path):
+    """Disk bytes equal validated UTF-8 text: no CRLF expansion, byte-based size."""
+    from mas.files import normalize_file_texts, normalize_newlines, written_size
+
+    text = "第一行\n第二行\n"
+    write_batch(tmp_path, {"a.md": text, "crlf.txt": "x\r\ny\r\n"})
+    assert (tmp_path / "a.md").read_bytes() == text.encode("utf-8")
+    assert b"\r\n" not in (tmp_path / "a.md").read_bytes()
+    assert written_size(text) == len(text.encode("utf-8"))
+    assert written_size("汉" * 100) == 300
+    assert (tmp_path / "crlf.txt").read_bytes() == b"x\r\ny\r\n"
+    assert normalize_newlines("x\r\ny\r\n") == "x\ny\n"
+    assert normalize_file_texts(
+        {"files": {"a.md": "1\r\n2\r\n"}, "summary": "ok"}
+    )["files"]["a.md"] == "1\n2\n"
+
+
+def test_scratch_directory_is_ephemeral_during_checks(store, tmp_path):
+    from mas.files import SCRATCH_DIR, text_files, validate_files
+
+    runner = build_runner(store, tmp_path)
+    files = {
+        "service.py": "value = 1\n",
+        "tests/test_scratch.py": (
+            "import unittest\nfrom pathlib import Path\n"
+            "class TestScratch(unittest.TestCase):\n"
+            " def test_scratch_output(self):\n"
+            "  Path('scratch').mkdir(exist_ok=True)\n"
+            "  Path('scratch/out.csv').write_text('a,b\\n', encoding='utf-8')\n"
+            "  self.assertTrue(Path('scratch/out.csv').exists())\n"
+        ),
+    }
+    write_batch(runner.work, files)
+    record = runner.new_node(
+        next(
+            node
+            for node in runner.data()["graph"]["nodes"]
+            if node["kind"] == "implementation"
+        )
+    )
+    result = asyncio.run(
+        runner.check_development_draft(
+            record, {"action": "regression", "files": {}}, submission=True
+        )
+    )
+    assert result["passed"] is True
+    assert result["integrity_changes"] == []
+    assert not (runner.work / SCRATCH_DIR).exists()
+
+    (runner.work / SCRATCH_DIR).mkdir()
+    (runner.work / SCRATCH_DIR / "out.csv").write_text("a,b\n", encoding="utf-8")
+    assert not any(SCRATCH_DIR in part.parts for part in text_files(runner.work))
+    with pytest.raises(DomainError, match="scratch/"):
+        validate_files({f"{SCRATCH_DIR}/out.csv": "a,b\n"})
+
+
+def test_implementation_cannot_pre_submit_scratch(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    definition = next(
+        node
+        for node in runner.data()["graph"]["nodes"]
+        if node["kind"] == "implementation"
+    )
+    runner.validate_implementation_files(definition, {"service.py": "value = 1\n"})
+    with pytest.raises(DomainError, match="scratch/"):
+        runner.validate_implementation_files(definition, {"scratch/out.csv": "a,b\n"})
+
+
+def test_todo_write_replaces_whole_node_list_and_validates(store, tmp_path):
+    runner = build_runner(store, tmp_path)
+    record = runner.new_node(
+        next(
+            node
+            for node in runner.data()["graph"]["nodes"]
+            if node["kind"] == "implementation"
+        )
+    )
+    todos = [
+        {"content": "读取数据", "status": "completed"},
+        {"content": "实现脚本", "status": "in_progress"},
+        {"content": "撰写报告", "status": "pending"},
+    ]
+    result = runner.update_todo(record, todos)
+    assert result["counts"] == {"pending": 1, "in_progress": 1, "completed": 1}
+    assert runner.store.get(record["id"])["data"]["todos"] == todos
+
+    for bad in (
+        [
+            {"content": "x", "status": "pending"},
+            {"content": "x", "status": "completed"},
+        ],
+        [
+            {"content": "a", "status": "in_progress"},
+            {"content": "b", "status": "in_progress"},
+        ],
+        [{"content": "", "status": "pending"}],
+        [{"content": "ok", "status": "done"}],
+        [{"content": "ok", "status": "pending", "extra": 1}],
+        [],
+    ):
+        assert "error" in runner.update_todo(record, bad)
+    assert runner.store.get(record["id"])["data"]["todos"] == todos
+    assert runner.update_todo(record, {"todos": todos[:1]})["counts"]["completed"] == 1
+
+
+def test_todo_write_flows_through_runner_model(store, tmp_path, monkeypatch):
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(
+        node
+        for node in runner.data()["graph"]["nodes"]
+        if node["kind"] == "implementation"
+    )
+    record = runner.ensure_node(definition, 1)
+    replies = [
+        {
+            "todo_write": [
+                {"content": "实现加法", "status": "in_progress"},
+                {"content": "自检回归", "status": "pending"},
+            ]
+        },
+        {
+            "files": {"service.py": "def add(a,b): return a+b\n"},
+            "summary": "implemented",
+        },
+    ]
+    prompts = []
+
+    async def generate(*args, **kwargs):
+        prompts.append(args[3])
+        index = min(len(prompts) - 1, len(replies) - 1)
+        return {"text": json.dumps(replies[index]), "call_id": f"c{len(prompts)}"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    value = asyncio.run(Runner.model(runner, record, "fixture", "task"))
+    assert value["files"]["service.py"] == "def add(a,b): return a+b\n"
+    assert runner.store.get(record["id"])["data"]["todos"] == replies[0]["todo_write"]
+    assert '"todo_write"' in prompts[0]
+
+
+def test_todo_write_may_share_a_reply_with_the_final_submission(store, tmp_path, monkeypatch):
+    runner = build_runner(store, tmp_path, Runner)
+    definition = next(
+        node
+        for node in runner.data()["graph"]["nodes"]
+        if node["kind"] == "implementation"
+    )
+    record = runner.ensure_node(definition, 1)
+    todos = [
+        {"content": "实现加法", "status": "completed"},
+        {"content": "自检回归", "status": "completed"},
+    ]
+    reply = {
+        "todo_write": todos,
+        "files": {"service.py": "def add(a,b): return a+b\n"},
+        "summary": "implemented",
+    }
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps(reply), "call_id": "c1"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    value = asyncio.run(Runner.model(runner, record, "fixture", "task"))
+    assert value["files"]["service.py"] == "def add(a,b): return a+b\n"
+    assert value["summary"] == "implemented"
+    assert "todo_write" not in value
+    assert runner.store.get(record["id"])["data"]["todos"] == todos
+
+
+def test_expert_opinion_output_can_include_optional_todos(store, tmp_path, monkeypatch):
+    runner = build_runner(store, tmp_path, Runner)
+    definition = runner.data()["graph"]["nodes"][0]
+    record = runner.ensure_node(definition, 1)
+    reply = {
+        "summary": "核查完成",
+        "todos": [
+            {"content": "核对公式", "status": "completed"},
+            {"content": "复核数值", "status": "completed"},
+        ],
+    }
+
+    async def generate(*args, **kwargs):
+        return {"text": json.dumps(reply, ensure_ascii=False), "call_id": "expert-1"}
+
+    monkeypatch.setattr(runner.providers, "generate", generate)
+    value = asyncio.run(
+        Runner.model(runner, record, "fixture", "task", opinion_only=True)
+    )
+    assert value == {"summary": "核查完成"}
+    saved = runner.store.get(record["id"])["data"]
+    assert saved["todos"] == reply["todos"]
+    assert any(
+        event["type"] == "node.todos_updated" and event["node_id"] == record["id"]
+        for event in runner.store.events(runner.id)
+    )
+
+    reply["todos"] = [{"content": "核对公式", "status": "done"}]
+    # A new expert turn arrives as a user message in the same session; the
+    # previous rejected reply must not be replayed as a pending answer.
+    from mas.node_session import NodeSession
+    NodeSession(runner.store, record, runner.providers.secrets()).append(
+        "user", "平台格式校验未通过：todos 状态无效，请重新返回 summary",
+        kind="validation_error",
+    )
+    with pytest.raises(ModelOutputError):
+        asyncio.run(
+            Runner.model(runner, record, "fixture", "task", opinion_only=True)
+        )
+    assert runner.store.get(record["id"])["data"]["todos"] == [
+        {"content": "核对公式", "status": "completed"},
+        {"content": "复核数值", "status": "completed"},
+    ]
+
+
+def test_orphaned_running_run_is_recovered_after_worker_exit(tmp_path):
+    store = Store(tmp_path / "orphan.sqlite3")
+    project = store.create("project", {"name": "Fixture"})
+    run = store.create("run", {"status": "running"}, project_id=project["id"])
+    node = store.create("node", {"status": "running"}, parent_id=run["id"])
+    call = store.create("call", {"status": "running"}, parent_id=run["id"])
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO jobs(run_id,state,owner,lease_until) VALUES(?,'done','dead-worker',0)",
+            (run["id"],),
+        )
+    queued = store.create("run", {"status": "queued"}, project_id=project["id"])
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO jobs(run_id,state) VALUES(?,'queued')", (queued["id"],)
+        )
+    store.recover()
+    assert store.get(run["id"])["data"]["status"] == "interrupted"
+    assert store.get(node["id"])["data"]["status"] == "interrupted"
+    assert store.get(call["id"])["data"]["status"] == "interrupted"
+    # A queued run whose job is still waiting must stay queued for a worker.
+    assert store.get(queued["id"])["data"]["status"] == "queued"
