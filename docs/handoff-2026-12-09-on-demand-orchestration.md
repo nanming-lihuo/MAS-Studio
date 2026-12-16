@@ -226,3 +226,42 @@
 - 统计项目 `1a9ff735bd0b4c39` 的冻结输入为空。针对明确要求目录已有数据的任务，启动和恢复检查空输入。孤立的 regression 标签仍不执行，要求重发合法请求。旧保护只在同一草稿有完整拒绝和复验记录时解除。
 - Anthropic 自动输出根据模型、上下文和可用预算确定请求上限。内部摘要单独限额。用量汇总与预算结算统一，未确认预留和缓存另列。切换项目时防止旧的调用详情和运行响应覆盖新页面。
 - 隔离验证覆盖模拟模型与真实本地测试命令。后端联合专项 78 项通过，核心及会话 271 项中 267 项首次通过，沙箱内失败的 4 项超时和取消用例在本机独立临时目录复验通过。前端 36 项、隔离构建及浏览器回归通过。未做全量回归、真实供应商验收或正式部署。
+
+## 2026-12-16 专家只读环境、运行时容错与两轮综合实跑（已推送 `2af6767`）
+
+用户要求继续打磨平台，并设计两轮能暴露问题的真实需求做综合验证；全部修复已随提交 `2af6767` 推送 `origin/main`。
+
+### 专家环境放开与恢复预算
+
+- 只读专家（`opinion_only`）改走 `Resources.complete` 只读工具循环：可用 `read`/`find`/`search` 查看运行资料与主节点当前草稿覆盖层，另可用 `todo_write`，仍不能修改文件、提交、自检或再委派；最终只接受 `{"summary","todos"}`。输出上限跟随运行预算（不再固定 8192/16384），压缩调用 `request_output` 放宽到 `min(8192, output_reserve)`。
+- 专家步数预算跟随 `max_node_steps`（原固定 `max_resource_rounds` 仅 4 轮，专家读 12 轮即失败）；预算类失败归为 `limit`，不再标记 `recoverable`，避免主节点对已耗尽预算的专家无效恢复重试。
+- `Runner.tool_lock` 由运行级全局锁改为按节点锁 `tool_lock_for(node_id)`，修复委派持锁等专家、专家 `read` 再等同一把锁的死锁（运行 `d7e3fd9d897a48c7` 曾卡住约 25 分钟）；新增回归测试 `test_expert_read_inside_delegate_does_not_deadlock_tool_lock`。
+
+### 草稿自检与编排协议
+
+- 草稿节点上的 `check` 自动路由为 `draft.run`；`draft.run` 容忍与草稿/工作区一致的内联 `files`，不一致时报错并提示先 `draft edit`（新增 `test_draft_run_protocol.py`）。
+- 委派引用 `file:` 时合并 `NodeDraft` 当前草稿覆盖层 ref，读取回执哈希仍校验。
+- `todo_write` 整表替换待办，可与单个工具动作或最终提交同条附带（先应用待办再处理其余），其它工具与终态混用仍拒绝。
+
+### 运行时容错与恢复接口
+
+- 宿主机沙箱的批量删除保护会在清理目录时抛出 `SystemExit(1)`，两次直接终止 worker：一次是 `release_workspace()` 清理 `.virtualize-backup-*`，一次是交付实跑 `TemporaryDirectory` 清理含 54 个文件的 `.delivery-*` 目录（超过阈值 50）。
+- 修复：`files.py` 新增 `discard_tree()` / `safe_temporary()`，捕获 `OSError` 与 `SystemExit`，全仓库 `TemporaryDirectory` 统一替换；`run_job` 与 worker 轮询捕获 `SystemExit`；`purge.py` 将 `SystemExit` 转为 `DomainError`。清理失败只留下被 gitignore 的备份目录，不再报废运行或进程。
+- `store.recover()` 增加孤儿运行回收：worker 硬退出后运行可能停在 `running` 而 job 已 `done`，启动时把这类运行及其 `running` 节点/调用标记为 `interrupted`，之后可正常恢复；等待中的 `queued` 运行不受影响。
+- `/api/runs/{id}/control` 增加字段校验，未知字段返回 400。此前传错字段名（`retry_steps`，正确为 `retry_unknown_tools`）被静默忽略，导致被中断的只读自检工具一直被安全门禁拦截、主节点反复重试。
+
+### 前端布局
+
+- 协作拓扑右栏待办由常驻展开改为顶部摘要条 + 下拉浮层（默认折叠，偏好存 `localStorage` `mas.inspector.todo-open`），避免展开 350px 挤压助手面板；「当前运行自动分析」改为可折叠卡片；聊天区 `min-height` 48px、输入框 `min-height` 64px。
+
+### 两轮真实运行（均 `passed` 并完成交付验收）
+
+| 实验 | 项目 / 运行 | 结果 | 备注 |
+|---|---|---|---|
+| 交付实跑 + 显式委派（销售统计） | `56c09d3004f54798` / `2f0a8556be744823` | 83 次调用，2 个只读委派 completed；交付 `analysis.py` → `results.csv`（395 字节），交付快照 `343ee485…` | 期间两次 worker 崩溃中断，修复后恢复并完成交付实跑与验收 |
+| 综合订单回款对账 | `fe2044f085044a7e` / `efba3fef43994b89` | 62 次调用，4 个只读委派 completed；交付 `reconcile.py` → `reconciliation.csv`（808 字节）/ `reconciliation.json`（3,240 字节），交付快照 `598a552f…` | 数据含取消单、空金额、重复 `payment_id`、拆单、容差、币种不一致与孤儿付款；期间暴露专家轮次上限与恢复误标问题，修复后通过 |
+
+### 验证
+
+- 后端全量 **1076 passed（669 秒，failed 0 / skipped 0）**；前端 **47/47 passed** 与构建通过。
+- 提交 `2af6767` 已推送 `https://github.com/nanming-lihuo/MAS-Studio.git`（`main`）。
