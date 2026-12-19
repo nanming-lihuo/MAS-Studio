@@ -5,7 +5,6 @@
 /check.cmd
 /docs/acceptance.md
 /docs/controller.md
-/scripts/manage.py
 /scripts/control_check.py
 /scripts/live_acceptance.py
 /scripts/live_attachment_check.py

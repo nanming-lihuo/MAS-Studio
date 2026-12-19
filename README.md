@@ -26,12 +26,10 @@ MAS Studio 是一个在本地运行的**通用多智能体成果生产工场（U
 
 ## 快速启动
 
-在仓库根目录打开 PowerShell。平台后端使用项目约定的 Python 环境；Node.js 用于构建前端生产资产：
+从 GitHub 克隆后，在仓库根目录准备 Python（3.12，例如本机 conda 环境）与 Node.js（含 npm）即可运行；模型 Key 不需要写进仓库，启动后在页面里配置。
 
 ```powershell
-$projectPython = "E:/pipInstallingCollection/conda-env-environment/ml_learning/python.exe"
-
-# 安装后端依赖
+# 安装后端依赖（用你本机的 Python 3.12 解释器，示例路径可替换）
 & $projectPython -m pip install -r backend/requirements.txt
 
 # 构建前端生产资产
@@ -44,7 +42,7 @@ Pop-Location
 & $projectPython scripts/manage.py start
 ```
 
-管理本安装的服务请用 `& $projectPython scripts/manage.py stop`。不要直接运行裸 `python`、另起 Uvicorn 进程或操作其他安装；服务会由本地 API 提供前端资产。浏览器打开 **[http://127.0.0.1:8877](http://127.0.0.1:8877)**。
+`scripts/manage.py` 默认使用启动它的 Python；若本机存在项目约定的 conda 环境会优先使用，也可用环境变量覆盖：`MAS_PYTHON`（解释器路径）、`MAS_PORT`（默认 8877）、`MAS_DATA_DIR`（默认仓库内 `data/`）。停止服务请用 `& $projectPython scripts/manage.py stop`。不要直接运行裸 `python`、另起 Uvicorn 进程或操作其他安装；服务会由本地 API 提供前端资产。浏览器打开 **[http://127.0.0.1:8877](http://127.0.0.1:8877)**。
 
 在「设置 → 模型服务」填写并保存模型服务地址、Key 和模型 ID，再测试连接。[模型配置说明](docs/model-settings.md)。
 
