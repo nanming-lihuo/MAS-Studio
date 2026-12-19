@@ -44,7 +44,7 @@ Pop-Location
 
 `scripts/manage.py` 默认使用启动它的 Python；若本机存在项目约定的 conda 环境会优先使用，也可用环境变量覆盖：`MAS_PYTHON`（解释器路径）、`MAS_PORT`（默认 8877）、`MAS_DATA_DIR`（默认仓库内 `data/`）。停止服务请用 `scripts/manage.py stop`。不要直接运行裸 `python`、另起 Uvicorn 进程或操作其他安装；服务会由本地 API 提供前端资产。浏览器打开 **[http://127.0.0.1:8877](http://127.0.0.1:8877)**。
 
-支持的平台：Windows 与 Linux（GitHub Actions 在 `windows-latest` 与 `ubuntu-latest` 上运行后端全量 `pytest`、前端构建与单测）；macOS 未在 CI 中单独验证。凭据加密在 Windows 使用 DPAPI，在 Linux/macOS 使用本地 Fernet 密钥 `data/.vault-key`。Linux/macOS 下把上面命令中的 `& $projectPython` 换成 `python3` 即可；「在资源管理器中显示」与 PowerPoint COM 预览仅 Windows 可用。
+支持的平台：Windows、Linux 与 macOS（GitHub Actions 在 `windows-latest`、`ubuntu-latest`、`macos-latest` 上运行后端全量 `pytest`、前端构建与单测）。凭据加密在 Windows 使用 DPAPI，在 Linux/macOS 使用本地 Fernet 密钥 `data/.vault-key`。Linux/macOS 下把上面命令中的 `& $projectPython` 换成 `python3` 即可；「在资源管理器中显示」与 PowerPoint COM 预览仅 Windows 可用。
 
 在「设置 → 模型服务」填写并保存模型服务地址、Key 和模型 ID，再测试连接。[模型配置说明](docs/model-settings.md)。
 

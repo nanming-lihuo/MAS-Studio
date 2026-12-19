@@ -30,7 +30,7 @@
 - **专家失败处理**：只读专家走 `read`/`find`/`search` 只读工具循环（另可用 `todo_write`），可查看运行资料与主节点当前草稿覆盖层，不能修改文件、提交、自检或再委派；输出上限跟随运行预算，最终仍只接受 `{"summary","todos"}`。输出格式不合法时在同一专家节点/会话内纠正一次；失败或未知时主智能体可按类型恢复同一专家节点及其会话（供应商/额度/资源 5 次、未知 3 次、格式 2 次、其他 1 次），恢复消耗预算，不自动无限重试；预算类失败（`limit`）不再标记为可恢复。连接阶段超时（请求体未发出）按已知未计费失败处理并自动重试一次，不计入“结果未知”。工具锁按节点隔离（`tool_lock_for`），委派中的专家读取不会与主节点互锁。
 - **草稿与自检协议**：带草稿的节点只走 `draft.run`；`{"check":{…}}` 在草稿节点自动路由为 `draft.run`；`draft.run` 容忍与草稿/工作区一致的内联 `files`，不一致时提示先 `draft edit`。委派引用 `file:` 时合并 `NodeDraft` 当前草稿覆盖层。`todo_write` 整表替换待办，可与单个工具动作或最终提交同条附带，其它工具与终态混用仍拒绝。
 - **运行时容错**：临时目录与备份目录清理统一走 `discard_tree()` / `safe_temporary()`，宿主机批量删除保护抛出的 `SystemExit` 或 `OSError` 不再终止 worker；`run_job` 与 worker 轮询捕获 `SystemExit`。worker 异常退出后，`store.recover()` 会把仍为 `running`/`queued` 但 job 已结束或无 job 的孤儿运行标记为 `interrupted` 以便恢复。恢复接口 `/api/runs/{id}/control` 对未知字段返回 400（工具重试确认字段为 `retry_unknown_tools`）。
-- **拉取与跨平台**：`scripts/manage.py` 随仓库提供并支持 `MAS_PYTHON` / `MAS_PORT` / `MAS_DATA_DIR`，全新克隆按 README 安装依赖、构建前端后即可启动。GitHub Actions 在 `windows-latest` 与 `ubuntu-latest` 双平台运行后端全量测试、前端构建与单测；macOS 未单独验证。「在资源管理器中显示」与 PowerPoint COM 预览仅 Windows；凭据加密 Windows 用 DPAPI、其他平台用 `data/.vault-key`（Fernet）。
+- **拉取与跨平台**：`scripts/manage.py` 随仓库提供并支持 `MAS_PYTHON` / `MAS_PORT` / `MAS_DATA_DIR`，全新克隆按 README 安装依赖、构建前端后即可启动。GitHub Actions 在 `windows-latest`、`ubuntu-latest`、`macos-latest` 三平台运行后端全量测试、前端构建与单测。「在资源管理器中显示」与 PowerPoint COM 预览仅 Windows；凭据加密 Windows 用 DPAPI、其他平台用 `data/.vault-key`（Fernet）。
 - **输出兼容**：支持 `<think>` 包裹和只读 XML 工具调用方言的窄范围归一化；写操作、混入散文或不完整块仍拒绝，原始网关输出保留。
 - **交付与确认**：交付会更新工作区哈希；拓扑页区分“当前工作区已确认”和“该执行版本已确认并运行”，但再次运行仍要求当前确认签名有效。
 - **实时活动区**：节点详情按时间展示模型调用、工具参数/结果、文件写入、检查和委派事件，带耗时与结果摘要；载荷对工具观察做压缩，不把完整大文件内容发给前端。
@@ -57,7 +57,8 @@
 
 ## 验证口径
 
-- 2026-12-19 双平台 CI（提交 `4c8c019`）：GitHub Actions `windows-latest` 与 `ubuntu-latest` 两个任务均 **success**——后端全量 `pytest`、前端 `npm ci` + `npm run build` + `npm test` 双平台通过；期间修正两处仅在 Linux 失败的测试断言（`/reveal` 在非 Windows 返回 422；快照还原文件换行归一化）。macOS 未验证。
+- 2026-12-19 三平台 CI（提交 `aa36225`）：GitHub Actions 增加 `macos-latest` 后，`macos-latest`（15:21 UTC）与 `ubuntu-latest`（15:21 UTC）均 **success**——后端全量 `pytest`、前端 `npm ci` + `npm run build` + `npm test` 通过；`windows-latest` 由 `4c8c019` 已验证通过。此前 `4c8c019` 修正两处仅在 Linux 失败的测试断言（`/reveal` 在非 Windows 返回 422；快照还原文件换行归一化）。CI 注解只有 Node 20 弃用与 macOS 队列容量提示，不是测试失败。
+- 2026-12-19 双平台 CI（提交 `4c8c019`）：GitHub Actions `windows-latest` 与 `ubuntu-latest` 两个任务均 **success**——后端全量 `pytest`、前端 `npm ci` + `npm run build` + `npm test` 双平台通过；期间修正两处仅在 Linux 失败的测试断言（`/reveal` 在非 Windows 返回 422；快照还原文件换行归一化）。
 - 2026-12-16 最终核查（提交 `2af6767`）：后端全量 **1076 项全部通过（669 秒，失败 0、跳过 0）**；前端 **47 项单测**与构建通过。同日两轮真实运行（交付实跑实验 `2f0a8556be744823`、订单对账实验 `efba3fef43994b89`）均 `passed` 并完成交付验收。
 - 2026-12-12 最终核查（提交 `dad54bc`）：后端全量 **922 项全部通过（822 秒，失败 0、跳过 0）**，其中交付实跑、前端交付角标与基线验证均已按环境阻断口径覆盖；前端 **32 项单测**与 `npm run build` 通过。此后按用户决定不再继续修改。
 - 2026-12-11 后端全量：**910 项全部通过（864 秒，失败 0、跳过 0）**。该次运行的进程退出码非零，原因是自动化沙箱拦住了 pytest 收尾时对 66 个临时目录的批量删除（阈值 50），不是用例失败；逐用例计数与 `[progress] finished 910/910 ... failed 0, skipped 0` 一致。
