@@ -24,29 +24,63 @@ MAS Studio 是一个在本地运行的**通用多智能体成果生产工场（U
 
 本机运行链路见[系统概览](docs/system-overview.md)，操作示例见[执行与交付流程](docs/workflow.md)，验收边界见[可靠性说明](docs/reliability-status.md)。
 
-## 快速启动
+## 本地部署教程
 
-从 GitHub 克隆后，在仓库根目录准备 Python（3.12，例如本机 conda 环境）与 Node.js（含 npm）即可运行；模型 Key 不需要写进仓库，启动后在页面里配置。
+支持从源码在 **Windows、Linux 和 macOS** 上部署。先准备 **Git、Python 3.12、Node.js 24（含 npm，与 CI 一致）**，并确保能下载 Python 和 npm 依赖。浏览器界面可以先启动，不需要模型 Key；实际调用模型时再配置。
+
+在 GitHub 仓库页面点 **Code → HTTPS**，复制地址，用 `git clone <复制的仓库地址>` 克隆，然后进入克隆目录。以下命令都在**仓库根目录**（能看到 `backend/`、`frontend/` 和 `scripts/`）运行。任选与你系统对应的一组；如果某一步报错，先解决再执行下一步。
+
+### Windows（PowerShell）
 
 ```powershell
-# 安装后端依赖（用你本机的 Python 3.12 解释器，示例路径可替换）
+$projectPython = if (Test-Path 'E:/pipInstallingCollection/conda-env-environment/ml_learning/python.exe') {
+    'E:/pipInstallingCollection/conda-env-environment/ml_learning/python.exe'
+} else {
+    py -3.12 -c "import sys; print(sys.executable)"
+}
+$env:MAS_PYTHON = $projectPython
+& $projectPython --version
+node --version
+npm --version
+
 & $projectPython -m pip install -r backend/requirements.txt
-
-# 构建前端生产资产
-Push-Location frontend
-npm ci
-npm run build
-Pop-Location
-
-# 启动本仓库安装
+npm --prefix frontend ci
+npm --prefix frontend run build
 & $projectPython scripts/manage.py start
 ```
 
-`scripts/manage.py` 默认使用启动它的 Python；若本机存在项目约定的 conda 环境会优先使用，也可用环境变量覆盖：`MAS_PYTHON`（解释器路径）、`MAS_PORT`（默认 8877）、`MAS_DATA_DIR`（默认仓库内 `data/`）。停止服务请用 `scripts/manage.py stop`。不要直接运行裸 `python`、另起 Uvicorn 进程或操作其他安装；服务会由本地 API 提供前端资产。浏览器打开 **[http://127.0.0.1:8877](http://127.0.0.1:8877)**。
+如果未安装 `py` 启动器，把 `$projectPython` 直接设为本机 Python 3.12 的 `python.exe` 完整路径，再从设置 `MAS_PYTHON` 的一行继续。上述 `E:/...` 仅用于已有该环境的维护机，不是新安装必须创建的目录。
 
-支持的平台：Windows、Linux 与 macOS（GitHub Actions 在 `windows-latest`、`ubuntu-latest`、`macos-latest` 上运行后端全量 `pytest`、前端构建与单测）。凭据加密在 Windows 使用 DPAPI，在 Linux/macOS 使用本地 Fernet 密钥 `data/.vault-key`。Linux/macOS 下把上面命令中的 `& $projectPython` 换成 `python3` 即可；「在资源管理器中显示」与 PowerPoint COM 预览仅 Windows 可用。
+### Linux / macOS（终端）
 
-在「设置 → 模型服务」填写并保存模型服务地址、Key 和模型 ID，再测试连接。[模型配置说明](docs/model-settings.md)。
+```bash
+PYTHON_BIN="$(python3.12 -c 'import sys; print(sys.executable)')"
+export MAS_PYTHON="$PYTHON_BIN"
+"$PYTHON_BIN" --version
+node --version
+npm --version
+
+"$PYTHON_BIN" -m pip install -r backend/requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+"$PYTHON_BIN" scripts/manage.py start
+```
+
+如果已有 Python 3.12 环境，但命令名不是 `python3.12`，把第一行换成 `PYTHON_BIN=/你的解释器完整路径`。如果系统 Python 不允许用 pip 安装软件包（例如报 `externally-managed-environment`），请选用一个允许安装依赖的 Python 3.12 环境，不要强制修改系统 Python。
+
+### 验证启动与配置模型
+
+1. 看到 `MAS Studio ready` 后，在本机浏览器打开 **[http://127.0.0.1:8877](http://127.0.0.1:8877)**。如果显示 `already running`，说明该端口已有 MAS Studio 在响应，不代表这次启动了新克隆的代码。也可打开 [健康检查](http://127.0.0.1:8877/api/health) 查看 API 是否返回 JSON。
+2. 在「设置 → 模型服务」填写服务地址、模型 ID 和 Key，保存并测试连接。**测试连接会发起真实模型请求，可能计费。** 不要把 Key 写进仓库。[模型配置说明](docs/model-settings.md)
+3. API 默认只监听本机 `127.0.0.1`，并直接提供构建好的前端；无需另起前端开发服务器。Docker、Java、数据库等只在具体任务需要时另行配置；「在资源管理器中显示」和 PowerPoint COM 预览仅 Windows 可用。
+
+### 停止、更新与排障
+
+- **停止**：在仓库根目录，用启动时同一个终端和环境执行 `& $projectPython scripts/manage.py stop`（Windows）或 `"$PYTHON_BIN" scripts/manage.py stop`（Linux/macOS）。更新前先确认无活动任务并停止本安装；拉取新代码后重新安装依赖、构建前端并启动。
+- **端口或数据位置**：默认端口为 `8877`，数据目录为仓库内的 `data/`。端口被占用或需要隔离不同安装时，启动前设置 `MAS_PORT`、`MAS_DATA_DIR`，停止时保持同一组值，浏览器地址也改为对应端口。不要停止其他安装。凭据在 Windows 使用 DPAPI，在 Linux/macOS 使用数据目录下的本地 Fernet 密钥；不要提交凭据或密钥。
+- **启动失败**：先检查 `frontend/dist/index.html` 是否生成，再查看数据目录下的 `api.log`；确认安装依赖与启动用的是同一 Python。若浏览器能打开但模型连接失败，应检查供应商地址、模型 ID 和 Key，而不是重新部署平台。
+
+[GitHub Actions 配置](.github/workflows/checks.yml)覆盖 Windows、Ubuntu、macOS 的后端测试、前端构建与单测；它不是每种机器上从零部署或第三方服务联调的验收。
 
 ---
 
