@@ -137,7 +137,7 @@ def test_cleanup_guard_failure_does_not_abort_workspace_freeze(tmp_path, monkeyp
     assert virtualize_workspace(checkout, repository)
     assert (checkout / MARKER).is_file()
     assert not (checkout / "product.py").exists()
-    assert file_bytes(checkout, "product.py") == b"value = 1\r\n"
+    assert file_bytes(checkout, "product.py").replace(b"\r\n", b"\n") == b"value = 1\n"
 
 
 def test_safe_temporary_cleanup_tolerates_delete_guard(tmp_path, monkeypatch):

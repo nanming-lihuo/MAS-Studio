@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from io import BytesIO
 from zipfile import ZipFile
@@ -1464,10 +1465,16 @@ def test_file_catalog_preserves_paths_and_reveal_is_scoped(client, monkeypatch):
     response = client.post(
         "/api/projects/" + p["id"] + "/reveal", json={"path": "workspace/main.py"}
     )
-    response.raise_for_status()
-    assert called[0][0] == "explorer.exe" and called[0][-1] == str(
-        root / "workspace/main.py"
-    )
+    if os.name != "nt":
+        # The file-manager reveal action is Windows-only by design.
+        assert response.status_code == 422
+        assert "不支持打开资源管理器" in response.json()["detail"]
+        assert not called
+    else:
+        response.raise_for_status()
+        assert called[0][0] == "explorer.exe" and called[0][-1] == str(
+            root / "workspace/main.py"
+        )
     assert (
         client.post(
             "/api/projects/" + p["id"] + "/reveal", json={"path": "../outside.txt"}
